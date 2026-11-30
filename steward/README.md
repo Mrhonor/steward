@@ -152,6 +152,14 @@ From the repository root, use the Steward Python environment with pytest install
 python steward/scripts/pick_height_ab.py --corrected-commit fc6a9466a9 --out steward/var/pick-height-ab
 ```
 
+With the Ego Harness configured, use dataset mode to compare the committed baseline in A and the height check in B. Both batches use the same [scene split JSON](docs/robot-test-scenarios/scene-splits.v1.json), seed, time limit, and starting Ego profile. The default selection is all 23 training scenes and 8 validation scenes. Use `--manifest` with a subset or `--splits validation` for validation alone. `report.json` pairs the outcomes and available World scores by scene ID. The runner builds both variants in scratch directories.
+
+```sh
+python steward/scripts/pick_height_ab.py --dataset --splits train validation --workers 4 --out steward/var/pick-height-dataset --dry-run
+```
+
+Remove `--dry-run` to launch the robot batches. `--scenario-commit` selects a different local baseline revision that supports `steward batch` and has the original reach sequence.
+
 ## Windows
 
 Steward runs on Windows with the same commands: `uv sync` installs the `steward` executable under `.venv\Scripts`, and every `.sh` script has a PowerShell counterpart with the same name and arguments. If PowerShell refuses unsigned scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.

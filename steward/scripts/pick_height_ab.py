@@ -1,4 +1,4 @@
-"""Compare two Git-pinned pick implementations on one low tabletop puzzle piece."""
+"""Compare pick-height variants on the tabletop fixture or Steward dataset splits."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import tempfile
 
 STEWARD = Path(__file__).resolve().parents[1]
 SKILLS = Path("steward/src/steward/ego/skills.py")
+REACH = b'        self._reach_over(plan, target["p"][:2], pick_lift)\n'
 LOWERING = b'''        # Extending the arm can raise the lift for clearance.
         self._set_joint("lift", pick_lift)
         self._wait(self.config.settle_s)
@@ -30,13 +31,122 @@ def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def export_variant(archive: Path, checkout: Path) -> None:
+    """Extract a local Git snapshot into a private simulation directory."""
+    with tarfile.open(archive) as source:
+        source.extractall(checkout, filter="data")
+
+
+def compare_dataset(git: list[str], args: argparse.Namespace) -> int:
+    """Run both pick variants with the same batch plan and pair results by scenario ID."""
+    revision = subprocess.check_output([*git, "rev-parse", "--verify", "--end-of-options",
+                                        f"{args.scenario_commit}^{{commit}}"], encoding="ascii").strip()
+    output = args.out.resolve()
+    manifest = args.manifest.resolve()
+    if not args.dry_run:
+        output.mkdir(parents=True, exist_ok=False)
+
+    with tempfile.TemporaryDirectory(prefix="ab-", dir=STEWARD if args.dry_run else output) as directory:
+        scratch = Path(directory)
+        archive = scratch / "source.tar"
+        subprocess.run([*git, "archive", "--format=tar", f"--output={archive}", revision, "steward"], check=True)
+        jobs = {}
+        plans = {}
+        for label in ("A", "B"):
+            checkout = scratch / label
+            export_variant(archive, checkout)
+            skills = checkout / SKILLS
+            source = skills.read_bytes()
+            if source.count(REACH) != 1 or LOWERING in source:
+                raise SystemExit("the dataset commit must contain a single reach call without the height correction")
+            if label == "B":
+                corrected = source.replace(REACH, REACH + LOWERING, 1)
+                compile(corrected, str(skills), "exec")
+                skills.write_bytes(corrected)
+            project = checkout / "steward"
+            overrides = {"PYTHONPATH": str(project / "src"), "PYTHONSAFEPATH": "1"}
+            command = [sys.executable, "-m", "steward.cli", "--root", str(output / label), "batch",
+                       "--manifest", str(manifest), "--splits", *args.splits, "--workers", str(args.workers),
+                       "--seed", str(args.seed), "--timeout-s", str(args.timeout_s)]
+            plans[label] = json.loads(subprocess.check_output([*command, "--dry-run"], cwd=project,
+                                                             env=os.environ | overrides, encoding="utf-8"))
+            jobs[label] = command, project, overrides
+
+        if plans["A"] != plans["B"]:
+            raise SystemExit("the two versions produced different dataset plans")
+        plan = {"gitCommit": revision, "variants": {"A": "baseline", "B": "post-extension height check"},
+                **plans["A"]}
+        if args.dry_run:
+            print(json.dumps(plan, indent=2))
+            return 0
+
+        from steward.batch import _copy_harness
+        from steward.world.chat import load_env_file
+
+        modules = (STEWARD / "dsh/node_modules").resolve(strict=True)
+        profile = args.robot_harness.resolve()
+        if not (profile / "profiles/ego/package.json").is_file():
+            raise SystemExit(f"Ego profile missing in {profile}")
+        baseline = scratch / "harness"
+        _copy_harness(profile, baseline)
+        model_env = load_env_file(STEWARD / ".env")
+        selected = output / "scenes.json"
+        write_json(selected, {"version": 1, **plan["splits"]})
+        results = {}
+        codes = []
+        for label, (command, project, overrides) in jobs.items():
+            link = project / "dsh/node_modules"
+            if os.name == "nt":
+                from _winapi import CreateJunction
+
+                CreateJunction(str(modules), str(link))
+            else:
+                link.symlink_to(modules, target_is_directory=True)
+            command[command.index("--manifest") + 1] = str(selected)
+            exit_code = subprocess.call([*command, "--robot-harness", str(baseline)], cwd=project,
+                                        env=os.environ | model_env | overrides)
+            if exit_code == 130:
+                return exit_code
+            summaries = list((output / label / "batches").glob("*/summary.json"))
+            if len(summaries) != 1:
+                raise SystemExit(f"batch {label} produced no final summary; see {output / label}")
+            rows = json.loads(summaries[0].read_text(encoding="utf-8"))["results"]
+            results[label] = {row["scenario"]: row for row in rows}
+            codes.append(exit_code)
+
+        scenes = {scene: split for split, names in plan["splits"].items() for scene in names}
+        if any(rows.keys() != scenes.keys() for rows in results.values()):
+            raise SystemExit("batch summaries differ from the selected dataset scenes")
+        report = output / "report.json"
+        write_json(report, plan | {"results": [{"scenario": scene, "split": split,
+                                               **{label: rows[scene] for label, rows in results.items()}}
+                                              for scene, split in scenes.items()]})
+        print(report)
+        return int(any(codes))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory for the report, patch and logs")
-    parser.add_argument("--corrected-commit", required=True,
+    parser.add_argument("--corrected-commit",
                         help="local Git commit containing the height check and the tabletop test fixture")
+    parser.add_argument("--dataset", action="store_true", help="run the dataset A/B instead of the tabletop fixture")
+    parser.add_argument("--scenario-commit", default="HEAD", help="dataset baseline Git commit (default: HEAD)")
+    parser.add_argument("--manifest", type=Path, default=STEWARD / "docs/robot-test-scenarios/scene-splits.v1.json")
+    parser.add_argument("--splits", choices=("train", "validation"), nargs="+", default=("train", "validation"))
+    parser.add_argument("--workers", type=int, default=2, help="concurrent scenes per batch (default: 2)")
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--timeout-s", type=float, default=900)
+    parser.add_argument("--robot-harness", type=Path, default=STEWARD / "var/dsh/robot-1")
+    parser.add_argument("--dry-run", action="store_true", help="validate the dataset plan without launching workers")
     args = parser.parse_args()
     git = ["git", "--no-replace-objects", "-C", str(STEWARD.parent)]
+    if args.dataset:
+        if args.corrected_commit:
+            parser.error("--corrected-commit is for the tabletop fixture; use --scenario-commit for the dataset")
+        raise SystemExit(compare_dataset(git, args))
+    if args.dry_run or not args.corrected_commit:
+        parser.error("the tabletop fixture requires --corrected-commit; --dry-run requires --dataset")
     corrected = subprocess.check_output([*git, "rev-parse", "--verify", "--end-of-options",
                                          f"{args.corrected_commit}^{{commit}}"], encoding="ascii").strip()
     output = args.out.resolve()
@@ -49,8 +159,7 @@ def main() -> None:
         patch_name = "without-lowering.patch"
         for label in ("A", "B"):
             checkout = scratch / label
-            with tarfile.open(archive) as source_archive:
-                source_archive.extractall(checkout, filter="data")
+            export_variant(archive, checkout)
             skills = checkout / SKILLS
             source = skills.read_bytes()
             if source.count(LOWERING) != 1:

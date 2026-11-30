@@ -152,6 +152,14 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 python steward/scripts/pick_height_ab.py --corrected-commit fc6a9466a9 --out steward/var/pick-height-ab
 ```
 
+配置好 Ego Harness 后，可用数据集模式比较 A 组的已提交基线和 B 组的伸臂后高度校验。两组使用相同的[场景划分 JSON](docs/robot-test-scenarios/scene-splits.v1.json)、种子、时限和初始 Ego 配置。默认运行全部 23 个训练场景和 8 个验证场景。用 `--manifest` 指定子集，或用 `--splits validation` 只跑验证集。`report.json` 按场景 ID 配对两组结果和可用的 World 评分。两个变体均在临时目录中构建。
+
+```sh
+python steward/scripts/pick_height_ab.py --dataset --splits train validation --workers 4 --out steward/var/pick-height-dataset --dry-run
+```
+
+移除 `--dry-run` 即可启动机器人批跑。可用 `--scenario-commit` 指定支持 `steward batch` 且保留原伸臂顺序的其他本地基线提交。
+
 ## Windows
 
 Windows 上使用同样的命令：`uv sync` 把 `steward` 可执行文件装在 `.venv\Scripts` 下，每个 `.sh` 脚本都有同名、同参数的 PowerShell 版本。如果 PowerShell 拒绝运行未签名脚本，先执行一次 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。
