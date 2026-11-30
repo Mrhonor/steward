@@ -144,6 +144,14 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
+## Compare pick height
+
+From the repository root, use the Steward Python environment with pytest installed. Pass a local Git revision that contains the post-extension height check and the tabletop test fixture. The runner exports that revision into scratch directories, removes the check from trial A, and reports both trials' planned and measured heights and grasp outcomes in `report.json`.
+
+```sh
+python steward/scripts/pick_height_ab.py --corrected-commit fc6a9466a9 --out steward/var/pick-height-ab
+```
+
 ## Windows
 
 Steward runs on Windows with the same commands: `uv sync` installs the `steward` executable under `.venv\Scripts`, and every `.sh` script has a PowerShell counterpart with the same name and arguments. If PowerShell refuses unsigned scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.

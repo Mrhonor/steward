@@ -144,6 +144,14 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
+## 抓取高度对照测试
+
+在仓库根目录使用已安装 pytest 的 Steward Python 环境。指定包含伸臂后高度校验和桌面测试用例的本地 Git 提交。脚本把该版本导出到临时目录，移除 A 组的高度校验，并在 `report.json` 中记录两组的规划高度、实测高度和抓取结果。
+
+```sh
+python steward/scripts/pick_height_ab.py --corrected-commit fc6a9466a9 --out steward/var/pick-height-ab
+```
+
 ## Windows
 
 Windows 上使用同样的命令：`uv sync` 把 `steward` 可执行文件装在 `.venv\Scripts` 下，每个 `.sh` 脚本都有同名、同参数的 PowerShell 版本。如果 PowerShell 拒绝运行未签名脚本，先执行一次 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。
