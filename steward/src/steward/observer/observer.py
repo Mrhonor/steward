@@ -3,7 +3,8 @@
 Telemetry arrives one-way from robots. Each snapshot is first checked with ``validate_ego``; a
 snapshot carrying World State identifiers is recorded as a leak and not scored. Scoring
 associates ES entities to World State entities (or environment links) by nearest oriented
-bounding box center within a gate, ignoring category so that category accuracy can be measured,
+bounding box center within a gate, matching environment observations only to environment truth
+and other observations only to non-environment truth. Within each group it favors the same category,
 then reports recall, false positives, position error, NEES and self-localisation error. Results
 never flow back to robots.
 
@@ -86,6 +87,8 @@ class Observer:
         pairs = []
         for i, e in enumerate(es_objs):
             for j, g in enumerate(gt):
+                if (e["role"] == "environment") != g["env"]:
+                    continue
                 d = float(np.linalg.norm(np.asarray(e["pose"]["value"]["p"]) - np.asarray(g["center"])))
                 if d <= (self.gate_m * 2 if g["env"] else self.gate_m):
                     mismatch = 0.0 if e["category"]["value"] == g["category"] else 0.15
