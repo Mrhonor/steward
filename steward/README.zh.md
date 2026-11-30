@@ -144,21 +144,15 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
-## 抓取高度对照测试
+## Git 版本 A/B 测试
 
-在仓库根目录使用已安装 pytest 的 Steward Python 环境。指定包含伸臂后高度校验和桌面测试用例的本地 Git 提交。脚本把该版本导出到临时目录，移除 A 组的高度校验，并在 `report.json` 中记录两组的规划高度、实测高度和抓取结果。
-
-```sh
-python steward/scripts/pick_height_ab.py --corrected-commit fc6a9466a9 --out steward/var/pick-height-ab
-```
-
-配置好 Ego Harness 后，可用数据集模式比较 A 组的已提交基线和 B 组的伸臂后高度校验。两组使用相同的[场景划分 JSON](docs/robot-test-scenarios/scene-splits.v1.json)、种子、时限和初始 Ego 配置。默认运行全部 23 个训练场景和 8 个验证场景。用 `--manifest` 指定子集，或用 `--splits validation` 只跑验证集。`report.json` 按场景 ID 配对两组结果和可用的 World 评分。两个变体均在临时目录中构建。
+从仓库根目录使用，在 [A/B 配置 TOML](config/examples/batch-ab.toml) 中填写 `[a].commit` 和 `[b].commit`。两个提交都需支持 `steward batch`。运行器将两个提交分别导出到临时目录，并验证两组使用相同的场景、种子和时限。
 
 ```sh
-python steward/scripts/pick_height_ab.py --dataset --splits train validation --workers 4 --out steward/var/pick-height-dataset --dry-run
+steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
 ```
 
-移除 `--dry-run` 即可启动机器人批跑。可用 `--scenario-commit` 指定支持 `steward batch` 且保留原伸臂顺序的其他本地基线提交。
+去掉 `--dry-run` 后，两组会顺序复用本机已安装的 Ego Harness。两个提交的 `steward/dsh` 必须与其一致。默认选择训练集和验证集。设置 `splits = ["validation"]` 可只跑验证集。结果在数据根目录的 `ab/` 下按场景配对写入 `report.json`。
 
 ## Windows
 

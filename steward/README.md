@@ -144,21 +144,15 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
-## Compare pick height
+## Compare Git revisions
 
-From the repository root, use the Steward Python environment with pytest installed. Pass a local Git revision that contains the post-extension height check and the tabletop test fixture. The runner exports that revision into scratch directories, removes the check from trial A, and reports both trials' planned and measured heights and grasp outcomes in `report.json`.
-
-```sh
-python steward/scripts/pick_height_ab.py --corrected-commit fc6a9466a9 --out steward/var/pick-height-ab
-```
-
-With the Ego Harness configured, use dataset mode to compare the committed baseline in A and the height check in B. Both batches use the same [scene split JSON](docs/robot-test-scenarios/scene-splits.v1.json), seed, time limit, and starting Ego profile. The default selection is all 23 training scenes and 8 validation scenes. Use `--manifest` with a subset or `--splits validation` for validation alone. `report.json` pairs the outcomes and available World scores by scene ID. The runner builds both variants in scratch directories.
+From the repository root, set `[a].commit` and `[b].commit` in a [TOML comparison config](config/examples/batch-ab.toml). Both commits must provide `steward batch`. The runner exports each commit to its own temporary directory and validates that both versions select the same scenes, seed, and time limit.
 
 ```sh
-python steward/scripts/pick_height_ab.py --dataset --splits train validation --workers 4 --out steward/var/pick-height-dataset --dry-run
+steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
 ```
 
-Remove `--dry-run` to launch the robot batches. `--scenario-commit` selects a different local baseline revision that supports `steward batch` and has the original reach sequence.
+Remove `--dry-run` to run the two batches sequentially with the installed Ego Harness. Both commits must match its `steward/dsh` tree. The default selects training and validation. Set `splits = ["validation"]` to run validation alone. `report.json` pairs each scene's results under the data root's `ab/` directory.
 
 ## Windows
 

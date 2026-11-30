@@ -1,0 +1,14 @@
+version = 1
+manifest = "../../docs/robot-test-scenarios/scene-splits.v1.json"
+splits = ["train", "validation"]
+workers = 4
+seed = 17
+timeout_s = 900
+
+# These revisions have the same runtime and illustrate config validation.
+# Substitute the local baseline and candidate commits for an experiment.
+[a]
+commit = "e286905ef1a1887c2ac4c20059e2f1b7cbe54351"
+
+[b]
+commit = "3b481d0373badbefb16cc7513855b3e9686b692f"

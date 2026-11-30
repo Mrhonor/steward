@@ -1018,8 +1018,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=str(DEFAULT_ROOT), help="Steward data root (assets, scenes, runs)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     from steward.batch import register_batch
+    from steward.batch_ab import register_batch_ab
 
     register_batch(sub)
+    register_batch_ab(sub)
     usd = sub.add_parser("import-usd", help="import a USD robot and create an inspection scenario")
     usd.add_argument("source", help="USD file (.usd/.usda/.usdc/.usdz)")
     usd.add_argument("--name", default="usd-robot", help="new asset/scenario name")
