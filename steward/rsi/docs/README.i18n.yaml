@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write steward/rsi/docs/README.md
+/four-role-dataset-round:
+  en: bf73781f1d36092b
+  zh: ad5127e5f38f14a2
+/four-role-dataset-round/run-a-multi-round-experiment:
+  en: 289dc03a07ac7ff5
+  zh: 5f6f6c104d8bca38
+/four-role-dataset-round/run-one-round-from-recorded-evidence:
+  en: aebe0ff20c66e78a
+  zh: ae3dcaa2d6fde7cb
+/four-role-dataset-round/evolver-code-edits:
+  en: 788d4ce10f0fd6cf
+  zh: ebffd96b1c140699
+/four-role-dataset-round/a-b-evaluation:
+  en: 3d366069809c4a19
+  zh: 706ed33587441558

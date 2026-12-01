@@ -11,6 +11,8 @@ This optional package is the loop that came out of iterating on the toy airplane
 3. **Try the car, or another task.** The car kit sits on the second table of the same scene: set `[task].name = "car"` and run the same loop.
 4. **Make it general.** Put several tasks into the loop and keep only the changes that help all of them. Skills that carry over to many tasks are general skills. Hold out some unseen tasks that take no part in the iteration and use them only for checking.
 
+See the [four-role dataset round](docs/README.md) to iterate on scored Steward scenarios using batch A/B evidence.
+
 ## Two models, two keys
 
 | Role | What it does | Where its key goes |

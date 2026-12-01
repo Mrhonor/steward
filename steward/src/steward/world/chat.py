@@ -362,6 +362,7 @@ class _Agent:
     session_id: str | None = None
     busy: bool = False
     turn_error: str | None = None
+    turn_tool_calls: int = 0
     proc: subprocess.Popen | None = None
     cancelled: bool = False
     # What the harness is waiting on during a busy turn: ``llm`` while the model answers,
@@ -467,6 +468,7 @@ class HarnessChat:
                 raise HttpError(409, f"{agent.label} is still working on the previous message")
             agent.busy = True
             agent.turn_error = None
+            agent.turn_tool_calls = 0
             self._set_wait(agent, "llm")
             entry = self._add(key, "user", text)
             first = agent.session_id is None
@@ -478,6 +480,11 @@ class HarnessChat:
         with self._lock:
             agent = self.agents[key]
             return agent.busy, agent.turn_error, agent.session_id
+
+    def tool_calls(self, key: str) -> int:
+        """Return observed tool calls in the latest turn, including entries trimmed from chat history."""
+        with self._lock:
+            return self.agents[key].turn_tool_calls
 
     def reset(self, key: str) -> dict:
         agent = self.agents.get(key)
@@ -747,6 +754,7 @@ class HarnessChat:
                 last_text = event["text"].strip()
                 self._add(agent.key, "assistant", last_text)
             elif kind == "tool_call":
+                agent.turn_tool_calls += 1
                 tool = event.get("tool")
                 self._add(agent.key, "tool", "", tool=tool, input=event.get("input"), status="running",
                           call_id=event.get("callId"))

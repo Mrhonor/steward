@@ -190,6 +190,8 @@ def _chat_config(args):
     _dsh_bin = STEWARD_DIR / "dsh" / "node_modules" / ".bin"
     # Windows cannot exec the POSIX sh launcher; dsh.CMD is the npm-generated cmd wrapper
     _dsh = _dsh_bin / ("dsh.CMD" if os.name == "nt" and (_dsh_bin / "dsh.CMD").exists() else "dsh")
+    if getattr(args, "batch_report", None) and os.environ.get("STEWARD_RSI_DSH"):
+        _dsh = Path(os.environ["STEWARD_RSI_DSH"])
     return ChatConfig(dsh=_dsh, cwd=STEWARD_DIR,
                       env_file=STEWARD_DIR / ".env", world_home=Path(world) if world else None,
                       robot_home=Path(robot) if robot else None, ego_api=getattr(args, "ego_api", None),
@@ -332,8 +334,12 @@ class _EgoProcess:
                 cmd += ["--apply-localization"]
         # The child writes its piped stdout in the locale encoding (GBK on Chinese Windows) unless told
         # otherwise; the reader decodes UTF-8, so a locale decode error cannot kill it and backpressure the child.
+        ego_env = os.environ | {"PYTHONIOENCODING": "utf-8"}
+        if getattr(args, "batch_report", None) and (source := ego_env.pop("STEWARD_RSI_EGO_SOURCE", None)):
+            ego_env.update(PYTHONPATH=source, PYTHONSAFEPATH="1")
+            ego_env.pop("STEWARD_RSI_VARIANTS", None)
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                                     errors="replace", env=os.environ | {"PYTHONIOENCODING": "utf-8"},
+                                     errors="replace", env=ego_env,
                                      start_new_session=True)
         first = self.proc.stdout.readline()
         if not first:
@@ -473,6 +479,13 @@ class EgoSupervisor:
 
 
 def cmd_up(args) -> int:
+    if args.batch_report is not None and os.environ.get("STEWARD_RSI_VARIANTS"):
+        from steward.authoring.rsi_variants import load_variants
+        from steward.authoring.service import AuthoringService, _build_robot_test
+
+        variant = load_variants().get(args.scenario)
+        if variant is not None:
+            _build_robot_test(AuthoringService(args.root), args.scenario, variant)
     run_dir = Path(args.root) / "runs" / time.strftime("%Y%m%d-%H%M%S")
     # The robot port serves from construction; the console's WCA opens only once the Ego APIs are
     # attached, so the console never asks for an Ego-State view no robot provides yet.

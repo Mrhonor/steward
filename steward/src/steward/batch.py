@@ -42,14 +42,16 @@ def register_batch(subparsers) -> None:
 
 
 def load_splits(path: Path = MANIFEST, *, require_complete: bool = True) -> dict[str, list[str]]:
-    """Read unique built-in scene IDs from a version 1 manifest, optionally requiring every built-in."""
+    """Read unique built-in and ephemeral RSI scene IDs from a version 1 manifest."""
     from steward.authoring.service import BUILTIN_SCENARIOS
+    from steward.authoring.rsi_variants import load_variants
 
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("expected a version 1 scene split manifest")
     splits = {}
     used = set()
+    available = BUILTIN_SCENARIOS.keys() | load_variants().keys()
     for name in SPLITS:
         if not require_complete and name not in data:
             continue
@@ -57,7 +59,7 @@ def load_splits(path: Path = MANIFEST, *, require_complete: bool = True) -> dict
         if not isinstance(scenes, list) or (require_complete and not scenes):
             raise ValueError(f"split {name!r} must be an array of scene IDs")
         for scene in scenes:
-            if not isinstance(scene, str) or scene not in BUILTIN_SCENARIOS:
+            if not isinstance(scene, str) or scene not in available:
                 raise ValueError(f"unknown built-in scene in {name}: {scene!r}")
             if scene in used:
                 raise ValueError(f"duplicate scene ID: {scene}")
@@ -281,4 +283,6 @@ def score_episode(host, pump, report: Path) -> None:
     goal = host.goal_progress()
     if outcome["status"] == "unscored" and goal is not None:
         outcome["status"] = "passed" if goal["complete"] else ("violated" if goal.get("failed") else "incomplete")
+    if os.environ.get("STEWARD_RSI_MEASURE") and outcome["status"] in {"passed", "incomplete", "violated"}:
+        outcome["toolCalls"] = host.chat.tool_calls("robot")
     _write_json(report, outcome | {"goal": goal, "simTimeS": host.sim.time})
