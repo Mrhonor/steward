@@ -35,13 +35,10 @@
   "test_perception_services.py": null,
   "test_phase.py": [
     "test_every_phase_level_names_its_module_choices",
-    "test_a_named_level_outranks_the_scenarios_declared_one_for_every_later_episode",
-    "test_phase1_exploration_builds_an_accurate_ego_state_from_rgbd"
+    "test_switching_the_phase_level_changes_the_sensors_and_the_robot_follows",
+    "test_a_named_level_outranks_the_scenarios_declared_one_for_every_later_episode"
   ],
-  "test_profile_launch.py": [
-    "test_run_ego_environment_matches_process_profile",
-    "test_cli_child_receives_selected_profile_and_requested_phase"
-  ],
+  "test_profile_launch.py": ["test_cli_child_receives_selected_profile_and_requested_phase"],
   "test_profile_runtime_surface.py": null,
   "test_robot_scenarios.py": [
     "test_fresh_catalog_offers_all_scenarios_and_loads_puzzles_individually",
