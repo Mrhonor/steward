@@ -2,7 +2,7 @@ name: Steward CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, codex/steward-basic-ci-validation]
   pull_request:
     branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
