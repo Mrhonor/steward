@@ -17,6 +17,8 @@ from steward.net import call
 from steward.world.chat import ChatConfig, HarnessChat
 from steward.world.server import StewardHost
 
+pytestmark = pytest.mark.steward_extension
+
 
 def test_cobot_mission_plan_marks_first_step_active():
     plan = _cobot_mission_plan("drive-screws", "拧螺丝", round_n=1)

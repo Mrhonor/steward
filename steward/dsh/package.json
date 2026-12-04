@@ -15,21 +15,26 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.5",
     "@deepseek-ai/dsh": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-llm": "0.2.1-rc.3",
     "@deepseek-ai/dsh-llm-replay": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.3",
     "@deepseek-ai/dsh-tools": "0.2.1-rc.3",
     "@deepseek-ai/schemastery": "3.18.5",
+    "@steward/dsh-ego": "workspace:*",
     "@steward/dsh-ego-reflection": "workspace:*",
     "@steward/dsh-ego-runtime-client": "workspace:*",
+    "@steward/dsh-novelanything": "workspace:*",
+    "@steward/dsh-novelanything-client": "workspace:*",
+    "@steward/dsh-rgbd-video-gen": "workspace:*",
+    "@steward/dsh-rgbd-video-gen-client": "workspace:*",
     "@steward/dsh-robot-safety": "workspace:*",
     "@steward/dsh-tool-ego": "workspace:*",
     "@steward/dsh-tool-ego-capabilities": "workspace:*",
+    "@steward/dsh-tool-novelanything": "workspace:*",
+    "@steward/dsh-tool-rgbd-video-gen": "workspace:*",
     "@steward/dsh-tool-world": "workspace:*",
     "@types/node": "^24.0.0",
-    "typescript": "^6.0.3",
-    "@steward/dsh-rgbd-video-gen-client": "workspace:*",
-    "@steward/dsh-tool-rgbd-video-gen": "workspace:*",
-    "@steward/dsh-novelanything-client": "workspace:*",
-    "@steward/dsh-tool-novelanything": "workspace:*"
+    "typescript": "^6.0.3"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

@@ -39,9 +39,10 @@ export async function fixture(t, overrides = {}) {
   const server = createServer(async (req, res) => {
     const call = { method: req.method, path: req.url, authorization: req.headers.authorization,
       contentType: req.headers['content-type'] }
-    calls.push(call)
     const json = (value, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
     try {
+      if (req.method === 'GET' && req.url === '/novelanything/ego/control') return json({ assemblyProfile: 'off' })
+      calls.push(call)
       if (req.url.startsWith('/novelanything/ego/') || req.url.startsWith('/novelanything/skill/')) {
         const chunks = []; for await (const chunk of req) chunks.push(chunk)
         call.body = Buffer.concat(chunks).toString()

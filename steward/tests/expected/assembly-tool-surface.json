@@ -146,6 +146,7 @@
             "pick",
             "place",
             "pour",
+            "wipe",
             "open",
             "close"
           ],
@@ -238,14 +239,21 @@
         },
         "on": {
           "type": "string",
-          "description": "place: id of the surface, screw-hole part, open drawer or larger bowl to put the held object on or in; pour: id of the surface."
+          "description": "place: id of the surface, screw-hole part, open drawer, box or larger bowl to put the held object on or in. A held lid lands on the box rim. wipe: id of the table or counter. pour: id of the surface."
         },
         "offset": {
           "type": "array",
           "items": {
             "type": "number"
           },
-          "description": "place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If something already lies at the requested spot, the free spot nearest it is used instead and the issues say where (the receipt plan.spot holds the spot used). During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit."
+          "description": "wipe: start [dx, dy] in metres from the surface centre. place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If something already lies at the requested spot, the free spot nearest it is used instead and the issues say where (the receipt plan.spot holds the spot used). During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit."
+        },
+        "endOffset": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "description": "wipe: end [dx, dy] in the same surface frame as offset. Hold the cloth and use an axis-aligned stroke from 0.06 to 0.26 m on the table or counter given in on."
         },
         "alignTo": {
           "type": "string",

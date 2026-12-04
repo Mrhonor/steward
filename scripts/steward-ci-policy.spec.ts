@@ -92,22 +92,45 @@ describe('Steward automatic CI policy', () => {
     }
   })
 
-  it('runs all Steward tests with coverage on master PRs, master pushes and manual dispatches', () => {
+  it('requires core and live SAM success while reporting extensions independently', () => {
     const { events, jobs } = workflow('ci-steward.yml')
     expect(events.push).toEqual({ branches: ['master'] })
-    expect(events.pull_request).toMatchObject({ branches: ['master'], types: expect.arrayContaining(['opened', 'synchronize', 'reopened']) })
+    expect(events.pull_request).toEqual({ branches: ['master'], types: ['opened', 'synchronize', 'reopened', 'ready_for_review'] })
+    expect(events.merge_group).toEqual({ types: ['checks_requested'] })
     expect(events).toHaveProperty('workflow_dispatch')
-    expect(Object.keys(jobs)).toEqual(['steward-tests'])
-    const job = jobs['steward-tests']
-    if (!isRecord(job) || !Array.isArray(job.steps)) throw new TypeError('Missing Steward test steps')
-    for (const event of ['push', 'pull_request', 'workflow_dispatch']) {
-      expect(admitted(job.if, 'Mrhonor/steward', event)).toBe(true)
+    for (const id of ['steward-core', 'steward-live-sam', 'steward-extensions']) {
+      const job = jobs[id]
+      if (!isRecord(job)) throw new TypeError(`Missing Steward job ${id}`)
+      expect(job.if).toBeUndefined()
+      expect(job.needs).toBeUndefined()
+      expect(job['continue-on-error']).toBeUndefined()
     }
-    expect(job.defaults).toEqual({ run: { shell: 'bash', 'working-directory': 'steward' } })
-    const test = job.steps.find(step => isRecord(step) && step.name === 'Run all Steward tests with coverage')
-    if (!isRecord(test)) throw new TypeError('Missing pytest coverage step')
-    expect(test.run).toContain('python -m pytest tests')
-    expect(test.run).toContain('--cov=steward --cov-branch')
-    expect(test['continue-on-error']).toBeUndefined()
+    expect(jobs['steward-checks-passed']).toMatchObject({
+      name: 'steward checks passed',
+      needs: ['steward-core', 'steward-live-sam'],
+      if: '${{ always() }}',
+    })
+    const verdict = jobs['steward-checks-passed']
+    if (!isRecord(verdict) || !Array.isArray(verdict.steps)) throw new TypeError('Missing Steward verdict step')
+    const verdictStep = verdict.steps.filter(isRecord)[0]
+    expect(verdictStep?.env).toEqual({
+      CORE_RESULT: '${{ needs.steward-core.result }}',
+      LIVE_SAM_RESULT: '${{ needs.steward-live-sam.result }}',
+    })
+    expect(verdictStep?.run).toContain('test "$CORE_RESULT" = success && test "$LIVE_SAM_RESULT" = success')
+
+    const liveSam = jobs['steward-live-sam']
+    if (!isRecord(liveSam) || !Array.isArray(liveSam.steps)) throw new TypeError('Missing live SAM steps')
+    const samStep = liveSam.steps.filter(isRecord).find(step => step.name === 'Verify live SAM segmentation with the Steward client')
+    expect(samStep?.run).toBe('uv run --locked --group dev python -m pytest tests/sam_live.py --steward-suite=core -ra')
+    expect(samStep?.if).toBeUndefined()
+    expect(samStep?.['continue-on-error']).toBeUndefined()
+    const extensions = jobs['steward-extensions']
+    if (!isRecord(extensions) || !Array.isArray(extensions.steps)) throw new TypeError('Missing Steward extension steps')
+    const runs = extensions.steps.filter(isRecord).map(step => step.run)
+    for (const command of ['python -m pytest rsi/tests', 'python -m pytest tests --steward-suite=extensions',
+      'node --test test/*.test.mjs']) {
+      expect(runs).toContainEqual(expect.stringContaining(command))
+    }
   })
 })

@@ -44,6 +44,8 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 
 控制台的“当前思考”为每个分块标明模型步骤，用分隔线区分正文和后续工具调用，并突出最近一步。突出显示表示最近记录的步骤，不代表模型仍在生成。每段不超过2000字符时原样显示，超出时保留末尾2000字符、标明已截断，并提供展开／收起入口。全文通过 `GET /console/thinking?robot=<id>&entry=<id>` 按需读取；同一记录的展开状态在轮询刷新时保留，离开可见记录窗口后清除。读取失败保留预览并提供重试；场景重置后，旧会话也不能通过全文接口读取。
 
+聊天回合预算包含向 Harness 进程发送提示词的时间。操作员取消机器人回合时，Steward 会先请求停止动作，再交还机器人控制权。
+
 机器人头部有两台 RGB-D 相机：`head_camera` 看前方，`wide_camera` 是短焦广角相机，看身前台面与夹爪；两台都进入感知，见 [steward.md 13.8](../steward.md#138-机器人本体的双相机)。
 
 在 `phase1-sam` 下，控制台的「SAM 分割结果」面板显示每台相机最近完成的感知关键帧，叠加彩色实例掩码、类别分数和采集时的仿真时间。结果取自合并和裁剪后的 SAM 输出，不含深度补充和剥离；实例编号仅属于本帧，不是持久轨迹编号。读取预览不会调用 SAM。分割失败时保留最近完成的图像并显示错误；切换感知模式或重置 Episode 时清空。`GET /ego/segmentation?camera=head_camera` 提供预览，由 `/console/segmentation?robot=w:robot-1&camera=head_camera` 转发；`after=<frame-id>` 省略未变化的图像像素。
@@ -153,6 +155,16 @@ steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
 ```
 
 去掉 `--dry-run` 后，两组会顺序复用本机已安装的 Ego Harness。两个提交的 `steward/dsh` 必须与其一致。默认选择训练集和验证集。设置 `splits = ["validation"]` 可只跑验证集。结果在数据根目录的 `ab/` 下按场景配对写入 `report.json`。
+
+## CI 测试集
+
+在 GitHub 的 `master` 分支保护中，将 Actions 检查 `steward checks passed` 设为 PR 合入必需项。默认测试集覆盖 Steward 的 HTTP 和运行时接口、内置场景、感知阶段及机器人资产，包括随库提供的 AgileX 网格和原生 USD 导入。toy 测试集运行[装配测试清单](tests/assembly_profile_tests.json)中的专用用例。两个测试集和真实 SAM 检查都必须通过，跳过或预期失败也会阻止合入。
+
+基础场景测试检查加载、仿真推进、任务下发和框架行为。要求机器人完成清障和家务任务的评估在 `Steward extensions` 中运行。
+
+真实 SAM 检查会向[配置中的 SAM 服务](config/perception-services.toml)发送一张合成图，要求 Steward 客户端解码出尺寸与原图一致的非空掩码。客户端在请求掩码时还会请求提示词标签和置信度分数。服务不可达或响应不兼容都会阻止合入。基础测试也验证 Python NovelAnything 客户端调用 `/api/health` 并要求响应明确报告就绪。
+
+`Steward extensions` 独立报告可选 Python 用例、RSI、Steward Harness 和 Skill 的测试结果。可选 Python 用例使用 `steward_extension` 标记，该检查在分支保护中设为可选。使用真实 SAM 的定位实验和真实 Skill 测试仍需手动启用。[Steward CI 工作流](../.github/workflows/ci-steward.yml)
 
 ## Windows
 

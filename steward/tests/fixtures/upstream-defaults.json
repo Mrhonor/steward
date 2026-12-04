@@ -957,7 +957,7 @@
                   ],
                   "pose": {
                     "p": [
-                      0.12,
+                      0.24000000000000002,
                       0.0,
                       0.8275
                     ],
@@ -1222,8 +1222,8 @@
                     ],
                     "q": [
                       0.7071067811865476,
-                      -0.0712635935413297,
-                      0.7035065744082112,
+                      -0.07126359354132972,
+                      0.7035065744082113,
                       0.0
                     ]
                   },
@@ -1263,8 +1263,8 @@
                     ],
                     "q": [
                       0.7071067811865476,
-                      -0.1924674300755976,
-                      -0.6804089126107145,
+                      -0.19246743007559763,
+                      -0.6804089126107146,
                       0.0
                     ]
                   },
@@ -1805,8 +1805,8 @@
                     ],
                     "q": [
                       0.7071067811865476,
-                      -0.0712635935413297,
-                      0.7035065744082112,
+                      -0.07126359354132972,
+                      0.7035065744082113,
                       0.0
                     ]
                   },
@@ -1846,8 +1846,8 @@
                     ],
                     "q": [
                       0.7071067811865476,
-                      -0.1924674300755976,
-                      -0.6804089126107145,
+                      -0.19246743007559763,
+                      -0.6804089126107146,
                       0.0
                     ]
                   },
@@ -2299,7 +2299,7 @@
             "origin": {
               "value": {
                 "p": [
-                  0.16,
+                  0.28,
                   0.0,
                   1.5
                 ],
@@ -3511,6 +3511,11 @@
         "flip_drop_max": 0.2,
         "elevated_grasp_floor": 0.72,
         "min_require_tilt": 0.35,
+        "drawer_entry_pitch": 0.0,
+        "drawer_entry_lift": 0.85,
+        "drawer_grasp_raise": 0.035,
+        "drawer_grasp_backoff": 0.035,
+        "drawer_entry_backoff": 0.05,
         "tilted_carry_floor": 0.95,
         "receipt_ttl": 60.0,
         "dock_gap": 0.07,
@@ -3539,6 +3544,10 @@
         "park_spacing": 0.5,
         "blind_support_risk": 0.15,
         "phantom_pick_cost": 0.5,
+        "min_target_existence": 0.4,
+        "tighten_seat_radius": 0.03,
+        "tighten_clearance": 0.02,
+        "tighten_turns": 2,
         "nesting_risk_each": 0.15,
         "nesting_risk_cap": 0.35,
         "graspable_max_m": 0.35,
@@ -3561,6 +3570,20 @@
         "drive_press_clearance": 0.015,
         "drive_hold_s": 1.5,
         "drive_stand_roll": 1.5707963267948966,
+        "drive_max_tilt": 0.3490658503988659,
+        "drive_roll_candidates": [
+          1.35,
+          1.25
+        ],
+        "drive_yaw_offsets": [
+          0.0,
+          0.7853981633974483,
+          -0.7853981633974483,
+          1.5707963267948966,
+          -1.5707963267948966,
+          2.356194490192345,
+          -2.356194490192345
+        ],
         "insert_max_attempts": 3
       },
       "motion": {
@@ -3605,10 +3628,25 @@
           -0.025,
           0.025
         ],
+        "grasp_probe_xy_top": [
+          0.06,
+          -0.06,
+          0.05,
+          -0.05,
+          0.035,
+          -0.035
+        ],
+        "grasp_probe_z_top": [
+          -0.015,
+          -0.03,
+          -0.045,
+          -0.06,
+          0.02
+        ],
         "settle_s": 0.4,
         "grasp_wait_s": 0.1,
         "release_wait_s": 0.15,
-        "release_joint_tol": 0.002,
+        "release_joint_tol": 0.01,
         "release_settle_s": 0.6,
         "insert_release_wait_s": 0.75,
         "insert_clear_dz": 0.05,
@@ -3668,7 +3706,10 @@
           "unknown"
         ],
         "min_alternative": 0.05
-      }
+      },
+      "localization_config": null,
+      "localization_apply": false,
+      "localization_interval_s": 1.0
     },
     "fasten": {
       "radial": 0.02,
@@ -4329,36 +4370,36 @@
     "drove screw with driver"
   ],
   "default_ast_sha256": {
-    "steward/src/steward/assets/generators.py": "8f1dcabc6c98f74b17329aa50480131d1ff5ff71372f96e4fcaece5b8629fb1e",
-    "steward/src/steward/authoring/service.py": "d61f64594581431da972d096c06a4f6fc0478cdd001ee921fb7c46fcceb5ebe2",
-    "steward/src/steward/chores.py": "bb6531b2012ba2b820cbd2fb40212ea34811118df92061331c77b595c66caa00",
+    "steward/src/steward/assets/generators.py": "4cc332f87d8873e28213d91164844711a3e885ab3dd9b8746e61de971b7b2810",
+    "steward/src/steward/authoring/service.py": "71c8e47978f0690e1f0fa7e1bdaf0810849d3a105b16713152a6bd519e91c8fd",
+    "steward/src/steward/chores.py": "d89c405c9e931fa47dedd4e8299149f24374fdc8e8bd87ccdf17a1099fdee2f2",
     "steward/src/steward/diagnosis.py": "86a18143a7bf69c0a8513a1bde4ee633c13576cfd153c5ac7421ea328d4aeb4b",
     "steward/src/steward/ego/assemble.py": "cdc5ef9abe6cd873bc5b130ce6732d62273db88ed7d77f8c3ccacbabfbbda87a",
     "steward/src/steward/ego/assembly_motion.py": "8c0a85381311d2a2b98d5624e0759c2cd4f27ee7789904c0c6718b61665c97c3",
     "steward/src/steward/ego/classify.py": "775df9643f963ecd0b5e2c3714e3bd12f748bb30b2cc34d4982da194029fa076",
-    "steward/src/steward/ego/cobot_arm.py": "4a41f886be669b2e82474dbb4355b3c1e520082231c279a63871f2d496f36f3f",
-    "steward/src/steward/ego/cobot_skills.py": "7e7cb4d1223d5896e64b2da529a194c87f7f4dff7648adeee83654fe06a45033",
-    "steward/src/steward/ego/esim.py": "527d2278920ccc5fdc402805dc005c563299a0bd6bc216fb8f1a3d9c05de58d6",
-    "steward/src/steward/ego/estimator.py": "c5f93885af483fbc01cfa074b983f1cf72d436ee9b9b18d3ef23af86dee32379",
+    "steward/src/steward/ego/cobot_skills.py": "e30e65d31d81d8069535577658ec183cd5cb2642769b6ca5b2d190567d883e2e",
+    "steward/src/steward/ego/esim.py": "602845e227689fd9c082d8198830d1f63e63095d150ca967802501e0fd5be0f6",
+    "steward/src/steward/ego/estimator.py": "2057e88382d2fcd28338529aaa9abf6236479f7d379bc94b29a396b47e5343e2",
     "steward/src/steward/ego/fasten.py": "22dc14409249d15522e71e9fe668e56d92ed3861ccbf97a7f277675aa590b2db",
     "steward/src/steward/ego/fasten_geometry.py": "31393cfcb888fa266e2c179507f218b3be1ff760d2e63ab4fae4c3b0e4e4051e",
-    "steward/src/steward/ego/fasten_plan.py": "7f662a28466884a38e5db5b107f6f02333148170206ef62dabd81008e0357b83",
+    "steward/src/steward/ego/fasten_plan.py": "f69d72ab095971d043b3e142ee9268e1c05b989026d219cd8e0ce18e16dc3b42",
     "steward/src/steward/ego/fasten_release.py": "308a79f7bbe247f3044033899c997db662ad453a9165798859a857a34a1910f4",
-    "steward/src/steward/ego/fasten_simple.py": "ada5b6bf86d8ae4966ee432778bb0e9987ce1d22aaa331703c90bc694706a43b",
-    "steward/src/steward/ego/kinematics.py": "116ffc3a912156b510a68184917b70b428620397d819e01799578a673de8f813",
-    "steward/src/steward/ego/priors.py": "4b3793c187d0ba7a81c33bc05bc49104c4fbdbc30205b52de38cf1cd2ccf56aa",
+    "steward/src/steward/ego/fasten_simple.py": "a5c0e544fed732b74c96f2bf7e906cfbabd621f614a6f3ef457fbe2bf9bda7e3",
+    "steward/src/steward/ego/kinematics.py": "eb44837237cd6245b860d7496c14ed5535a19b12818987f5d6928f0e5f884433",
+    "steward/src/steward/ego/piper_arm.py": "52c1ee52fddca64df023d02147d2820e08e3cfa84d3335e7d29527b01bf68075",
+    "steward/src/steward/ego/priors.py": "f6ca1fca7c5885444cb5abc12210630f5c2aea7fec65c0b173f0989b44e1d3bd",
     "steward/src/steward/ego/providers/geometric_masks.py": "c86d674fa06cca6c3562af28323550d9ac25ead73cecef0489af8b3485894cf4",
-    "steward/src/steward/ego/runtime.py": "8cc50a3368a8a45c61fc385de8adda98ecf48e1e12858a5891dfc7f4c667f2c9",
-    "steward/src/steward/ego/segmenter.py": "d6ab627f2be0ef76c52dc34478b6b7820a3bf5b52f0708e3b89878def40f486d",
-    "steward/src/steward/ego/server.py": "4f6b1bf254fa18067b843d44168bd1f64ccee5b6f1e2ddead7c140e87569da9b",
-    "steward/src/steward/ego/skills.py": "e5ce0ab7ae1a5a9cd62d37d1f5eb1e4c6eaef2e9bbfae9f6d1e03d1d76c767b2",
+    "steward/src/steward/ego/runtime.py": "b8a1724ac57366a97984fc67029d90d307b96ee2ce9d6feb4eb27c89c2b027a7",
+    "steward/src/steward/ego/segmenter.py": "438762d949e4a3a9f7b391784c417c20b0deff0f07885c40f9f4ae7437bf080d",
+    "steward/src/steward/ego/server.py": "0cb21d1a738ba879e1b0eb5a22b86930866af3dcd828e49240cb3d6f4bef5d1f",
+    "steward/src/steward/ego/skills.py": "34ced6f91a7cbe393a100eb1e50c9e1598eadbb2a986545e596aa176404c3f08",
     "steward/src/steward/ego/stationary_assembly.py": "5a44e53ed3d6acf879bede6694bd0294d418fb6b904ebda0185db94a332cbdb0",
     "steward/src/steward/net.py": "3514a0d95b5654f4ea43b846a8f04313fc08c08f582c861e8fb4caa1b5a33d51",
-    "steward/src/steward/scene/mjcf.py": "f4fc4fe532aa4ed3e264363fa616cf76bd0603a5afcd0402089e491cc374d46f",
-    "steward/src/steward/world/chat.py": "c8c6dee6080c5fd8eb4ac957e76a9841767862f4b4929f8755cb66a2f0218ed4",
+    "steward/src/steward/scene/mjcf.py": "83e5aeee9493f630cfa52e5b64cb76524071567e975f8db4eecb08d19acc090f",
+    "steward/src/steward/world/chat.py": "b86c4bd2fbf30ceebb320602bf2534223b48eb86a9d67d7f69ba5245e9c80aa1",
     "steward/src/steward/world/fastening.py": "ece7576844ef6a6db57467bcf94ee9ca66985c26615a6d21ee1f1e23552aa4ed",
     "steward/src/steward/world/sensor_cameras.py": "131f092df91b9ac2ce06700027e9b391c6031f7c3ed0d7356a004e94efd210dd",
-    "steward/src/steward/world/sim.py": "488f65847832e528bd633d81e580bfbbc779864c65824e92892664a5b0ff992f",
+    "steward/src/steward/world/sim.py": "f159b5062b062d4cdfbe4ef067f2d93c5f5c13622ee3f3571f5420fcf276a969",
     "steward/src/steward/world/world_view.py": "66e653ac4a137d341cb2bbbe3d7fec50e5e128c7660e611bb96363719d696be9"
   },
   "harness": {
@@ -4509,6 +4550,7 @@
               "pick",
               "place",
               "pour",
+              "wipe",
               "open",
               "close"
             ],
@@ -4563,20 +4605,35 @@
             "type": "string",
             "description": "assembly/fastening/flip_assembly: supported body id; for a newly released body use releasedReference.entity and inspect its low-confidence frame."
           },
+          "arm": {
+            "type": "string",
+            "enum": [
+              "L",
+              "R"
+            ],
+            "description": "Dual-arm body: select the physical arm for prediction and execution. Omit to retain the working arm (initially L). Each gripper retains its own object load; release a drawer handle before switching arms."
+          },
           "target": {
             "type": "string",
             "description": "pick: id of the object to grasp; open/close: id of the drawer; drive_screw: id of the seated toy_screw to tighten."
           },
           "on": {
             "type": "string",
-            "description": "place / insert_screw_into_hole: id of the surface, screw-hole part, open drawer or larger bowl to put the held object on or in; pour: id of the surface."
+            "description": "place / insert_screw_into_hole: id of the surface, screw-hole part, open drawer, box or larger bowl to put the held object on or in. A held lid lands on the box rim. wipe: id of the table or counter. pour: id of the surface."
           },
           "offset": {
             "type": "array",
             "items": {
               "type": "number"
             },
-            "description": "place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If something already lies at the requested spot, the free spot nearest it is used instead and the issues say where (the receipt plan.spot holds the spot used). During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit."
+            "description": "wipe: start [dx, dy] in metres from the surface centre. place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If something already lies at the requested spot, the free spot nearest it is used instead and the issues say where (the receipt plan.spot holds the spot used). During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit."
+          },
+          "endOffset": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "description": "wipe: end [dx, dy] in the same surface frame as offset. Hold the cloth and use an axis-aligned stroke from 0.06 to 0.26 m on the table or counter given in on."
           },
           "alignTo": {
             "type": "string",

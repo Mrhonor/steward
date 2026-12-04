@@ -37,8 +37,16 @@ class NovelAnythingClient:
         self.config = config or NovelAnythingConfig()
 
     def ready(self) -> bool:
-        r = requests.get(f"{self.config.base_url.rstrip('/')}/health/ready", timeout=15)
-        return r.ok and (r.json().get("status") in ("ready", "ok", True) or r.ok)
+        """Return whether the service's health response reports readiness."""
+        response = requests.get(f"{self.config.base_url.rstrip('/')}/api/health", timeout=15)
+        if not response.ok:
+            return False
+        try:
+            health = response.json()
+        except ValueError:
+            return False
+        status = health.get("status") if isinstance(health, dict) else None
+        return status is True or status in ("ready", "ok")
 
     def submit(self, payload: dict[str, Any]) -> str:
         """Submit a job; ``payload`` follows the service's novel-view schema."""

@@ -147,6 +147,7 @@ def test_default_shared_code_matches_upstream():
     assert {p.relative_to(ROOT).as_posix() for p in paths} == set(upstream_reference()['default_ast_sha256'])
 
 
+@pytest.mark.steward_extension
 def test_harness_default_and_profile_match_reference_sources():
     import shutil
     node = shutil.which('node')

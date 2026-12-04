@@ -6,6 +6,8 @@ import pytest
 
 from steward.diagnosis import classify_failure, diagnose
 
+pytestmark = pytest.mark.steward_extension
+
 
 @pytest.mark.parametrize(("message", "cause"), [
     ("no table in the ego state", "perception-missing"),

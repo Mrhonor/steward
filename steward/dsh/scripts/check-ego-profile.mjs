@@ -21,7 +21,7 @@ const ego = { assemblyProfile: async () => profile, predict: async (skill, param
 await plugin.apply({ ego, tools: { register(tool) { tools.push(tool); return () => {} } } })
 const prediction = tools.find(tool => tool.name === 'ego_predict')
 const common = ['regrasp_upright', 'assemble_onto', 'fasten_onto', 'seat_screw', 'drive_screw', 'flip_assembly',
-  'navigate', 'pick', 'place', 'pour', 'open', 'close']
+  'navigate', 'pick', 'place', 'pour', 'wipe', 'open', 'close']
 const expectedSkills = [...common, profile === 'toy' ? 'complete_assembly' : 'insert_screw_into_hole'].sort()
 const skills = prediction?.parameters?.properties?.skill?.enum
 if (!Array.isArray(skills) || JSON.stringify([...skills].sort()) !== JSON.stringify(expectedSkills)

@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from steward.net import HttpError, call
+from steward.phases import PHASES
 from steward.world.server import StewardHost
 
 
@@ -42,6 +43,26 @@ def test_episode_load_and_reset_over_wca_run_on_main_thread(kitchen_root, tmp_pa
         reset = _pump_while(host, lambda: call("POST", f"{wca}/wca/episode", {"action": "reset"}))
         assert reset["value"] == {"reset": True}
         assert call("GET", f"{wca}/wca/status")["t"] < 5.0
+    finally:
+        host.stop()
+
+
+@pytest.mark.parametrize("level", PHASES)
+def test_phase_switch_updates_the_robot_sensor_interface(kitchen_root, tmp_path, level):
+    host = StewardHost(kitchen_root, scenario="phase0-kitchen", run_dir=tmp_path,
+                       misnames={"cup": "picture"}).start()
+    try:
+        result = call("POST", f"{host.wca.url}/wca/phase", {"level": level})
+        assert result["level"] == level
+        assert {phase["level"] for phase in result["levels"]} == set(PHASES)
+        robot = host.robot_servers["w:robot-1"].url
+        frame = call("GET", f"{robot}/sensors")
+        assert (frame.get("imaging"), frame.get("masks"), "detections" in frame) == {
+            "phase0": (None, None, True),
+            "phase0-misnamed": (None, None, True),
+            "phase1": ("rgbd", True, False),
+            "phase1-sam": ("rgbd", False, False),
+        }[level]
     finally:
         host.stop()
 

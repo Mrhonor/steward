@@ -25,9 +25,12 @@ from steward.world.sim import PerceptionConfig, WorldSim
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
-@pytest.mark.parametrize("mode", ["baseline", "drift", pytest.param("segmented", marks=pytest.mark.skipif(
-    os.environ.get("STEWARD_SAM_LOCALIZATION_E2E") != "1" and os.environ.get("STEWARD_LOCALIZATION_EXPERIMENT") != "1",
-    reason="opt in to segmented room-loop requests"))])
+@pytest.mark.parametrize("mode", ["baseline", "drift", pytest.param("segmented", marks=[
+    pytest.mark.steward_extension,
+    pytest.mark.skipif(
+        os.environ.get("STEWARD_SAM_LOCALIZATION_E2E") != "1" and os.environ.get("STEWARD_LOCALIZATION_EXPERIMENT") != "1",
+        reason="opt in to segmented room-loop requests"),
+])])
 def test_room_loop_localization(kitchen_root, tmp_path, seed, mode):
     case_started = time.perf_counter()
     drift = mode != "baseline"

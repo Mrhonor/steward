@@ -464,7 +464,10 @@ def test_observation_override_precedes_history_based_size_guard(tmp_path, monkey
 def test_write_failure_is_advisory_and_keeps_existing_snapshot(tmp_path, monkeypatch):
     rt = populate(runtime()); path = save(rt, tmp_path, monkeypatch)
     original = path.read_bytes()
-    monkeypatch.setattr(mem.os, 'replace', lambda *args: (_ for _ in ()).throw(OSError('write failed')))
+    def fail_publish(*args):
+        raise OSError('write failed')
+
+    monkeypatch.setattr(mem, '_publish_checkpoint', fail_publish)
     pending = rt._memory_checkpoint.save('release_completed', force=True)
     rt._memory_checkpoint.flush() if hasattr(rt._memory_checkpoint, 'flush') else None
     assert pending is None or not pending.exists()

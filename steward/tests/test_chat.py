@@ -265,7 +265,7 @@ def test_a_task_given_anew_stops_the_running_turn_and_starts_a_new_conversation(
     assert calls == ["acquire", "stop", "release", "acquire", "release"]
 
 
-@pytest.mark.parametrize("scenario_name", ["phase0-kitchen", "test-pack-through-gate"])
+@pytest.mark.parametrize("scenario_name", ["phase0-kitchen", "phase0-chores", "test-pack-through-gate"])
 def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads_or_resets(
     kitchen_root, tmp_path, scenario_name,
 ):
@@ -329,10 +329,8 @@ def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads
 
 
 def test_a_turn_ended_by_the_budget_reports_a_designed_stop_not_a_failure(tmp_path):
-    """The wall-clock budget ends long turns by design: ``_terminate`` kills the harness process, and
-    on Windows that exit is non-zero with a stderr tail holding only the node startup warning, which
-    used to be reported as a run failure and alarmed the operator. A budget timeout (like an operator
-    cancel) must read as a designed end: no error entry, no failure alert."""
+    """A launcher with unread input cannot block the turn budget. A budget stop produces a system
+    message without a failure alert even when the process exits with a nonzero status."""
     script = _launcher(tmp_path, "time.sleep(30)\n")
     calls = []
 
@@ -344,7 +342,7 @@ def test_a_turn_ended_by_the_budget_reports_a_designed_stop_not_a_failure(tmp_pa
     try:
         chat = HarnessChat(ChatConfig(dsh=script, cwd=tmp_path, env_file=tmp_path / ".env", robot_home=_home(tmp_path, "robot-1", "ego"),
                                       ego_api=ego.url, timeout_s=0.4), lambda: "unused")
-        chat.send("robot", "慢慢来")
+        chat.send("robot", "慢慢来" + "x" * (1024 * 1024))
         _wait_idle(chat, "robot")
     finally:
         ego.stop()

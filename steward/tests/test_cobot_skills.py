@@ -8,6 +8,8 @@ from steward.assets.generators import bowl, building, dining_table, plate
 from steward.ego.cobot_skills import CobotSkills, MotionConfig
 from steward.world.sim import WorldSim
 
+pytestmark = pytest.mark.steward_extension
+
 # The left arm's tabletop band on the mobile twin, measured by scanning tool-down IK: the arm
 # reaches x 0.38-0.60 ahead of its mount at y +-0.25 (y = 0 sits between the arms); the mounts
 # stand ARM_MOUNT_X ahead of the chassis centre, which is the origin here.

@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -16,10 +18,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  steward-tests:
-    name: steward checks passed
+  steward-core:
+    name: Steward core (${{ matrix.suite }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: core
+            profile: "off"
+          - suite: toy
+            profile: toy
     defaults:
       run:
         shell: bash
@@ -30,6 +40,8 @@ jobs:
       LIBGL_ALWAYS_SOFTWARE: "1"
       PYTHONFAULTHANDLER: "1"
       PYTHONUNBUFFERED: "1"
+      STEWARD_ASSEMBLY_PROFILE: ${{ matrix.profile }}
+      STEWARD_TEST_AGILEX_USD: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,11 +65,11 @@ jobs:
             libosmesa6 libgl1 libegl1 libglfw3
 
       - name: Install locked Steward dependencies
-        run: uv sync --locked --group dev
+        run: uv sync --locked --group dev --extra usd
 
       - name: Verify CPU offscreen rendering
         run: |
-          uv run --locked python - <<'PY'
+          uv run --locked --extra usd python - <<'PY'
           import mujoco
 
           model = mujoco.MjModel.from_xml_string(
@@ -71,13 +83,15 @@ jobs:
               assert image.shape == (64, 64, 3), image.shape
           PY
 
-      - name: Run all Steward tests with coverage
+      - name: Run Steward core tests with coverage
         env:
           COVERAGE_FILE: ${{ runner.temp }}/steward-test-results/.coverage
+          STEWARD_TEST_SUITE: ${{ matrix.suite }}
         run: |
+          set -o pipefail
           report_dir="$RUNNER_TEMP/steward-test-results"
           mkdir -p "$report_dir"
-          uv run --locked python -m pytest tests -ra --durations=25 \
+          uv run --locked --extra usd python -m pytest tests --steward-suite="$STEWARD_TEST_SUITE" -ra --durations=25 \
             --cov=steward --cov-branch --cov-report=term-missing \
             --cov-report=xml:"$report_dir/coverage.xml" \
             --cov-report=html:"$report_dir/htmlcov" \
@@ -90,14 +104,123 @@ jobs:
           COVERAGE_FILE: ${{ runner.temp }}/steward-test-results/.coverage
         run: |
           if [ -f "$COVERAGE_FILE" ]; then
-            uv run --locked python -m coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+            uv run --locked --extra usd python -m coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload Steward test reports
         if: ${{ always() }}
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: steward-test-results
+          name: steward-test-results-${{ matrix.suite }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/steward-test-results/
           if-no-files-found: warn
           retention-days: 7
+
+  steward-live-sam:
+    name: Steward live SAM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: steward
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.23"
+          python-version: "3.11"
+
+      - name: Verify live SAM segmentation with the Steward client
+        run: uv run --locked --group dev python -m pytest tests/sam_live.py --steward-suite=core -ra
+
+  steward-checks-passed:
+    name: steward checks passed
+    needs: [steward-core, steward-live-sam]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both core suites and live SAM to succeed
+        shell: bash
+        env:
+          CORE_RESULT: ${{ needs.steward-core.result }}
+          LIVE_SAM_RESULT: ${{ needs.steward-live-sam.result }}
+        run: |
+          printf 'Core tests: %s\nLive SAM: %s\n' "$CORE_RESULT" "$LIVE_SAM_RESULT"
+          test "$CORE_RESULT" = success && test "$LIVE_SAM_RESULT" = success
+
+  steward-extensions:
+    name: Steward extensions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: steward
+    env:
+      MUJOCO_GL: osmesa
+      PYOPENGL_PLATFORM: osmesa
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      PYTHONFAULTHANDLER: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v5.0.0
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.23"
+          python-version: "3.11"
+
+      - name: Install CPU rendering libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libosmesa6 libgl1 libegl1 libglfw3
+
+      - name: Install locked Steward dependencies
+        id: steward-deps
+        run: uv sync --locked --group dev
+
+      - name: Run RSI tests
+        env:
+          PYTHONPATH: rsi/src
+        run: uv run --locked python -m pytest rsi/tests -ra
+
+      - name: Build the Steward Harness
+        id: harness-build
+        if: ${{ !cancelled() && steps.steward-deps.outcome == 'success' }}
+        working-directory: steward/dsh
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Run optional Steward Python tests
+        if: ${{ !cancelled() && steps.harness-build.outcome == 'success' }}
+        env:
+          STEWARD_LOCALIZATION_EXPERIMENT: "1"
+        run: uv run --locked python -m pytest tests --steward-suite=extensions -ra
+
+      - name: Run Steward Harness and Skill tests
+        if: ${{ !cancelled() && steps.harness-build.outcome == 'success' }}
+        working-directory: steward/dsh
+        run: node --test test/*.test.mjs
+
+      - name: Run toy Harness tests
+        if: ${{ !cancelled() && steps.harness-build.outcome == 'success' }}
+        working-directory: steward/dsh
+        env:
+          STEWARD_ASSEMBLY_PROFILE: toy
+        run: node --test test/assembly-continuation.test.mjs test/profile-interface.test.mjs

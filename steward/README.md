@@ -44,6 +44,8 @@ Focus either preview with a click or Tab: WASD moves the shared view horizontall
 
 The console's current-thinking panel labels each block with its model step, separates the text from subsequent tool calls, and highlights the latest step. The highlight identifies the latest recorded step, not whether the model is still generating. Blocks up to 2,000 characters appear unchanged; longer blocks show the last 2,000 characters with a truncation label and expand/collapse controls. Full text loads on demand from `GET /console/thinking?robot=<id>&entry=<id>`; expansion survives polling for the same entry and clears when that entry leaves the visible window. A failed load retains the preview and offers retry; episode resets exclude old sessions from full-text reads too.
 
+The chat turn budget includes sending the prompt to the Harness process. When the operator cancels a robot turn, Steward requests a motion stop before handing back robot control.
+
 The robot has two head RGB-D cameras: `head_camera` looks ahead; the short-focal-length `wide_camera` sees the nearby worktop and gripper. Both contribute to perception; see [steward.md 13.8](../steward.md#138-机器人本体的双相机).
 
 In `phase1-sam`, the console's SAM segmentation panel shows each camera's latest completed keyframe with coloured instance masks, category scores and source simulation time. It uses the merged and cropped SAM results before depth filling and peeling; instance numbers belong to that frame, not persistent tracks. Preview reads do not invoke SAM. Failures retain the last completed image with an error; phase changes and episode resets clear it. `GET /ego/segmentation?camera=head_camera` serves the preview, relayed by `/console/segmentation?robot=w:robot-1&camera=head_camera`; `after=<frame-id>` omits unchanged image pixels.
@@ -153,6 +155,16 @@ steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
 ```
 
 Remove `--dry-run` to run the two batches sequentially with the installed Ego Harness. Both commits must match its `steward/dsh` tree. The default selects training and validation. Set `splits = ["validation"]` to run validation alone. `report.json` pairs each scene's results under the data root's `ab/` directory.
+
+## CI test suites
+
+On pull requests to `master`, require the GitHub Actions check `steward checks passed` in branch protection. The default suite covers the Steward HTTP and runtime interfaces, shipped scenarios, perception phases and robot assets, including the bundled AgileX meshes and native USD import. The toy suite runs the profile-specific tests in [the assembly test manifest](tests/assembly_profile_tests.json). Both suites and the live SAM check must pass without skips or expected failures.
+
+Core scenario tests check loading, simulation, task dispatch and framework behavior. Chores evaluations that require the robot to clear obstacles and complete the task run in `Steward extensions`.
+
+The live SAM check sends a synthetic image to the [configured SAM service](config/perception-services.toml) and requires the Steward client to decode a nonempty mask at the original image size. The client requests prompt labels and confidence scores alongside the masks. An outage or incompatible response blocks merging. The core suite also checks that the Python NovelAnything client probes `/api/health` and requires a ready response.
+
+`Steward extensions` reports independent results for optional Python tests, RSI, and the Steward Harness and Skill tests. Mark optional Python cases with `steward_extension` and leave this check optional in branch protection. Live SAM localization experiments and live Skill tests remain opt-in. [Steward CI workflow](../.github/workflows/ci-steward.yml)
 
 ## Windows
 

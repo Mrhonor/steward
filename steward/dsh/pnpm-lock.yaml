@@ -14,24 +14,39 @@ importers:
       '@deepseek-ai/dsh':
         specifier: 0.2.1-rc.3
         version: 0.2.1-rc.3(4cdd21f3d4c5a7de1315fe7776a7afb9)
+      '@deepseek-ai/dsh-llm':
+        specifier: 0.2.1-rc.3
+        version: 0.2.1-rc.3(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-llm-replay':
         specifier: 0.2.1-rc.3
         version: 0.2.1-rc.3(32dd5a5a8ddd14b1de42d64fc0889bb8)
+      '@deepseek-ai/dsh-system-prompt':
+        specifier: 0.2.1-rc.3
+        version: 0.2.1-rc.3(@deepseek-ai/cordis@4.0.5)(@deepseek-ai/dsh-llm@0.2.1-rc.3(@deepseek-ai/cordis@4.0.5))(@deepseek-ai/dsh-scope@0.2.1-rc.3(@deepseek-ai/cordis@4.0.5))
       '@deepseek-ai/dsh-tools':
         specifier: 0.2.1-rc.3
         version: 0.2.1-rc.3(216a232736cc22d421973382c4e97320)
       '@deepseek-ai/schemastery':
         specifier: 3.18.5
         version: 3.18.5
+      '@steward/dsh-ego':
+        specifier: workspace:*
+        version: link:packages/dsh-ego
       '@steward/dsh-ego-reflection':
         specifier: workspace:*
         version: link:packages/dsh-ego-reflection
       '@steward/dsh-ego-runtime-client':
         specifier: workspace:*
         version: link:packages/dsh-ego-runtime-client
+      '@steward/dsh-novelanything':
+        specifier: workspace:*
+        version: link:packages/dsh-novelanything
       '@steward/dsh-novelanything-client':
         specifier: workspace:*
         version: link:packages/dsh-novelanything-client
+      '@steward/dsh-rgbd-video-gen':
+        specifier: workspace:*
+        version: link:packages/dsh-rgbd-video-gen
       '@steward/dsh-rgbd-video-gen-client':
         specifier: workspace:*
         version: link:packages/dsh-rgbd-video-gen-client

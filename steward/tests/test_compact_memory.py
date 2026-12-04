@@ -130,7 +130,8 @@ def test_background_failure_does_not_interrupt_run_and_can_recover(tmp_path, mon
     with monkeypatch.context() as patch:
         if failure == 'serialize': patch.setattr(m, '_serialize', fail)
         elif failure == 'write': patch.setattr(mem.tempfile, 'NamedTemporaryFile', fail)
-        else: patch.setattr(mem.os, 'fsync' if failure == 'fsync' else 'replace', fail)
+        elif failure == 'fsync': patch.setattr(mem.os, 'fsync', fail)
+        else: patch.setattr(mem, '_publish_checkpoint', fail)
         pending = m.save('release_completed', force=True)
         assert pending is not None
         rt.estimator.stamp += 1.

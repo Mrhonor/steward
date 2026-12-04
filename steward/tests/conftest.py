@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -7,10 +8,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from steward.assembly_profile import enabled
 from steward.authoring.service import AuthoringService, build_default_kitchen
 
 
+ASSEMBLY_TESTS = frozenset(json.loads(Path(__file__).with_name("assembly_profile_tests.json").read_text()))
+
+
 def pytest_addoption(parser):
+    parser.addoption("--steward-suite", choices=("core", "toy", "extensions"),
+                     help="select a Steward CI test suite")
     group = parser.getgroup("Steward localization")
     group.addoption("--localization-experiment", action="store_true", help="enable odometry drift and localization feedback")
     group.addoption("--odom-drift", action="store_true", help="inject cumulative odometry drift into test worlds")
@@ -18,6 +25,36 @@ def pytest_addoption(parser):
     group.addoption("--localization-config", help="TOML used by opted-in localization feedback")
     group.addoption("--localization-mask-source", choices=("simulation", "sam"), default="simulation",
                     help="semantic input for opted-in localization feedback (default: simulation)")
+
+
+def pytest_configure(config):
+    suite = config.getoption("--steward-suite")
+    if suite and enabled() != (suite == "toy"):
+        profile = "toy" if suite == "toy" else "off"
+        raise pytest.UsageError(f"--steward-suite={suite} requires STEWARD_ASSEMBLY_PROFILE={profile}")
+
+
+def pytest_collection_modifyitems(config, items):
+    suite = config.getoption("--steward-suite")
+    if suite is None:
+        return
+    selected, deselected = [], []
+    for item in items:
+        target = "toy" if item.path.name in ASSEMBLY_TESTS else "core"
+        if item.get_closest_marker("steward_extension") is not None:
+            target = "extensions"
+        (selected if target == suite else deselected).append(item)
+    items[:] = selected
+    config.hook.pytest_deselected(items=deselected)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if exitstatus != pytest.ExitCode.OK or session.config.getoption("--steward-suite") not in ("core", "toy"):
+        return
+    terminal = session.config.pluginmanager.get_plugin("terminalreporter")
+    if any(terminal.stats.get(outcome) for outcome in ("skipped", "xfailed", "xpassed")):
+        terminal.write_line("Every selected Steward core test must pass without skipping or xfail.", red=True)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture(autouse=True)
@@ -108,11 +145,7 @@ def pytest_ignore_collect(collection_path, config):
     The tests import profile-specific classes and functions, so selection must
     happen before module imports rather than marking already collected items.
     """
-    import json
-    from pathlib import Path
-    from steward.assembly_profile import enabled
-
-    if enabled():
-        return None
-    files = set(json.loads(Path(__file__).with_name("assembly_profile_tests.json").read_text()))
-    return True if collection_path.name in files else None
+    name = collection_path.name
+    if config.getoption("--steward-suite") == "toy" and collection_path.match("test_*.py") and name not in ASSEMBLY_TESTS:
+        return True
+    return True if name in ASSEMBLY_TESTS and not enabled() else None

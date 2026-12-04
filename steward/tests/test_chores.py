@@ -236,6 +236,7 @@ def test_a_stalled_motion_is_detected_within_the_window():
     assert not any(sparse.stuck(float(k), 0.5) for k in range(1, 5)), "a few coarse updates are not a stall"
 
 
+@pytest.mark.steward_extension
 def test_a_chair_blocking_the_sideboard_is_moved_out_of_the_way_before_the_drawer_swap(kitchen_root, tmp_path):
     host = StewardHost(kitchen_root, scenario="phase0-chores", speed=6.0, seed=3, run_dir=tmp_path).start()
     record = AuthoringService(kitchen_root).library.get("chair")
@@ -2550,6 +2551,7 @@ def test_a_round_without_progress_triggers_self_rescue_then_a_diagnosed_operator
     assert "Ego State 里没有餐桌" in report["diagnosis"]
 
 
+@pytest.mark.steward_extension
 def test_one_chores_round_is_confirmed_by_world_state(kitchen_root, tmp_path):
     host = StewardHost(kitchen_root, scenario="phase0-chores", speed=10.0, seed=5, run_dir=tmp_path).start()
     runtime = EgoRuntime(RobotLink(host.robot_servers["w:robot-1"].url), steward_bot().to_dict())

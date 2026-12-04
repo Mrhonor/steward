@@ -184,17 +184,21 @@ class Sam3Client:
     def segment(self, png: bytes, prompts: list[str], threshold: float) -> list[tuple[str, float, np.ndarray]]:
         """Every detection as ``(prompt, score, mask)``, the mask a boolean array of the image's size.
 
-        A connection failure (the blocked domain resets it or answers with a block page) moves on to
-        the service's next base URL, starting from the one that answered last; an error status from
-        the service itself is not retried."""
+        Request prompt and score metadata alongside the service's default masks. Connection failures
+        and non-service replies try the next URL, starting with the last URL whose reply decoded
+        successfully. Service errors and invalid replies raise ``SegmenterError``."""
         boundary = uuid.uuid4().hex
-        options = json.dumps({"prompts": [{"text": p} for p in prompts], "threshold": threshold})
+        options = json.dumps({
+            "prompts": [{"text": p} for p in prompts],
+            "threshold": threshold,
+            "outputs": ["prompt", "scores"],
+        })
         body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"frame.png\"\r\n"
                 f"Content-Type: image/png\r\n\r\n").encode() + png + \
                (f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{options}\r\n"
                 f"--{boundary}--\r\n").encode()
-        urls = self.service.urls
-        order = [self._base, *(u for u in urls if u != self._base)]
+        preferred = self._base
+        order = [preferred, *(u for u in self.service.urls if u != preferred)]
         failures = []
         for base in order:
             method, url = self.service.url(base, "segment")
@@ -214,7 +218,6 @@ class Sam3Client:
             if not kind.startswith("application/json"):
                 failures.append(f"{base}: {kind or 'no content type'} reply (not the service)")
                 continue
-            self._base = base
             break
         else:
             raise SegmenterError(f"{self.service.name}: no reachable URL ({'; '.join(failures)})")
@@ -223,16 +226,25 @@ class Sam3Client:
         except ValueError as exc:
             raise SegmenterError(f"{self.service.name}: malformed reply ({exc})") from None
         try:
-            return [(r["prompt"]["text"], float(score), _decode_mask(png_b64))
-                    for r in reply["results"] for score, png_b64 in zip(r["scores"], r["masks"], strict=True)]
+            detections = [(r["prompt"]["text"], float(score), _decode_mask(png_b64))
+                          for r in reply["results"] for score, png_b64 in zip(r["scores"], r["masks"], strict=True)]
         except (KeyError, TypeError, ValueError) as exc:
             raise SegmenterError(f"{self.service.name}: malformed reply ({type(exc).__name__}: {exc})") from None
+        self._base = base
+        return detections
 
 
-def _decode_mask(data: str) -> np.ndarray:
+def _decode_mask(data: object) -> np.ndarray:
+    if not isinstance(data, str):
+        raise TypeError("mask must be a base64 string")
     if data.startswith("data:"):
-        data = data.split(",", 1)[1]
-    return np.asarray(Image.open(io.BytesIO(base64.b64decode(data))).convert("L")) > 127
+        _, data = data.split(",", 1)
+    raw = base64.b64decode(data, validate=True)
+    try:
+        with Image.open(io.BytesIO(raw)) as mask:
+            return np.asarray(mask.convert("L")) > 127
+    except OSError as exc:
+        raise ValueError("mask is not a readable image") from exc
 
 
 def _png(rgb: np.ndarray) -> bytes:

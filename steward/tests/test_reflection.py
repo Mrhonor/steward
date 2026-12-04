@@ -8,6 +8,8 @@ from steward.ego.estimator import Track
 from steward.ego.runtime import EgoRuntime, RobotLink
 from steward.ego.reflection import Evidence, ReflectionConfig, candidates, mentioned, reflect, size_fit
 
+pytestmark = pytest.mark.steward_extension
+
 CFG = ReflectionConfig()
 WORDS = {"picture": ["photo", "picture"], "bowl": ["bowl"]}
 
@@ -17,7 +19,7 @@ def _obj(oid, category, extent, **extra):
             "position": [0.0, 0.0, 0.5], "lastSeenAgoS": 0.0, "categories": {category: 1.0}, **extra}
 
 
-# A puzzle box lid printed with a picture: the segmenter matched "photo", the shape has no prototype.
+# A puzzle box lid printed with a picture is larger than the picture size prior.
 LID = _obj("e:5", "picture", [0.46, 0.46, 0.02])
 BOWL = _obj("e:6", "bowl", [0.17, 0.17, 0.06])
 TABLE = _obj("e:2", "table", [1.2, 0.8, 0.75])
@@ -32,8 +34,8 @@ OBJECTS = [TABLE, LID, BOWL]
 def test_a_weakly_perceived_name_is_doubted_with_the_segmenter_words_behind_it():
     [lid] = candidates(OBJECTS, EVIDENCE, WORDS, CFG)
     assert lid["id"] == "e:5"
-    assert lid["doubts"] == ["the robot has no shape knowledge of a picture: the name comes from appearance alone",
-                             "only 55% sure it is a picture"]
+    assert lid["doubts"] == ["only 55% sure it is a picture",
+                             "its size 0.46x0.46x0.02 m is unlike a typical picture (0.24x0.24x0.00 m)"]
     assert lid["segmenter"] == {"picture": {"score": 0.8, "prompts": ["photo", "picture"]}}
     assert lid["perceived"] == {"picture": 0.55, "plate": 0.3, "unknown": 0.15}
 
@@ -101,7 +103,7 @@ def test_the_runtime_reads_naming_evidence_from_its_tracks():
     [entry] = [e for e in runtime.activity_since(0) if e["kind"] == "reflection"]
     assert entry["text"].split("\n") == [
         "ego_query：no box in the ego state", "归类：感知缺失：需要的物体不在 Ego State 里",
-        "候选（box）：e:3 picture 吻合 0.20（存疑：the robot has no shape knowledge of a picture: the name comes from appearance alone）"]
+        "候选（box）：e:3 picture 吻合 0.20（存疑：its size 0.46x0.46x0.02 m is unlike a typical picture (0.24x0.24x0.00 m)）"]
 
 
 def test_a_label_is_reported_with_what_perception_alone_calls_the_object():

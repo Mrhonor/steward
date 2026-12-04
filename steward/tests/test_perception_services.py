@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from steward import perception_services as ps
+from steward.ego.providers.novelanything_client import NovelAnythingClient, NovelAnythingConfig
 from steward.net import Binary, JsonServer
 
 VALID = {"title": '"t"', "kind": '"k"', "docs": '"d"', "health": '"/h"', "urls": '["http://h"]', "timeout_s": "5"}
@@ -58,3 +59,18 @@ def test_resolve_raises_when_nothing_answers():
                      urls=("http://127.0.0.1:9/svc",), endpoints={"x": ps.Endpoint("GET", "/x")})
     with pytest.raises(ConnectionError, match="svc: no reachable URL"):
         ps.resolve(svc, timeout=1)
+
+
+@pytest.mark.parametrize(("payload", "ready"), [
+    ({"status": "ready"}, True),
+    ({"status": "starting"}, False),
+    ({"model": "NovelAnything"}, False),
+    (Binary(b"<html>gateway</html>", "text/html"), False),
+])
+def test_novelanything_health_requires_a_ready_response(payload, ready):
+    server = JsonServer({("GET", "/novelanything/api/health"): lambda q, b: payload}).start()
+    try:
+        client = NovelAnythingClient(NovelAnythingConfig(base_url=f"{server.url}/novelanything/"))
+        assert client.ready() is ready
+    finally:
+        server.stop()

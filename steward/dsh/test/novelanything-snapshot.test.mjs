@@ -51,7 +51,7 @@ for (const mode of ['archive', 'side', 'depth', 'recording']) test(mode === 'sid
   ]
   if (!recording) patch.push({ id: 'llm-deepseek', disabled: true }, { id: 'llm-deepseek-account', disabled: true },
     { insert: [{ id: 'llm-replay', name: pathToFileURL(createRequire(cliPackage).resolve('@deepseek-ai/dsh-llm-replay')).href,
-      config: { providers: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', contextWindow: 128000 }] }] } }] })
+      config: { providers: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', contextWindow: 128000, reasoningEfforts: ['low'] }] }] } }] })
   const patchPath = join(f.root, 'snapshot.patch.json'); await writeFile(patchPath, JSON.stringify(patch))
   const output = await launch(['--profile', 'ego', '--patch', patchPath, '--json', sideCameras ? sideCameraPrompt : depthInputs ? depthInputPrompt : recorded ? recordingPrompt : prompt])
   const events = output.trim().split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))

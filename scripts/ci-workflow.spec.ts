@@ -21,8 +21,8 @@ describe('CI workflow', () => {
       ['ci.yml', 'node-24'], ['ci.yml', 'node-24-coverage'],
       ['ci.yml', 'node-24-consumers'], ['ci.yml', 'all-checks-passed'],
       ['ci-windows.yml', 'windows-coverage'],
-    ]) {
-      const job = workflowJob(loadWorkflow('.github/workflows/' + file), jobName!)
+    ] as const) {
+      const job = workflowJob(loadWorkflow('.github/workflows/' + file), jobName)
       if (typeof job.if !== 'string') throw new TypeError(`${jobName} must define an admission guard`)
       const expression = job.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
       for (const repository of ['deepseek-harness/deepseek-harness', 'Mrhonor/steward', 'hengliao1972/steward']) {
@@ -34,32 +34,40 @@ describe('CI workflow', () => {
     }
   })
 
-  it('runs every Steward test once with Python branch coverage and retains failure reports', () => {
+  it('runs both Steward core suites with Python branch coverage and separate failure reports', () => {
     const workflow = loadWorkflow('.github/workflows/ci-steward.yml')
     expect(workflowEvent(workflow, 'pull_request').branches).toEqual(['master'])
     expect(workflow.on).toHaveProperty('workflow_dispatch')
-    const job = workflowJob(workflow, 'steward-tests')
-    expect(job).toMatchObject({ name: 'steward checks passed', 'runs-on': 'ubuntu-24.04',
+    const job = workflowJob(workflow, 'steward-core')
+    expect(job).toMatchObject({ 'runs-on': 'ubuntu-24.04',
       defaults: { run: { shell: 'bash', 'working-directory': 'steward' } },
-      env: { MUJOCO_GL: 'osmesa', LIBGL_ALWAYS_SOFTWARE: '1' } })
+      env: { MUJOCO_GL: 'osmesa', LIBGL_ALWAYS_SOFTWARE: '1', STEWARD_TEST_AGILEX_USD: '1',
+        STEWARD_ASSEMBLY_PROFILE: '${{ matrix.profile }}' },
+      strategy: { 'fail-fast': false, matrix: { include: [{ suite: 'core', profile: 'off' }, { suite: 'toy', profile: 'toy' }] } } })
     if (!Array.isArray(job.steps)) throw new TypeError('Steward needs pytest and report steps')
     const steps = job.steps.filter(isRecord)
-    expect(steps).toContainEqual(expect.objectContaining({ run: 'uv sync --locked --group dev' }))
+    expect(steps).toContainEqual(expect.objectContaining({ run: 'uv sync --locked --group dev --extra usd' }))
     const tests = steps.filter(step => typeof step.run === 'string' && step.run.includes('python -m pytest'))
     expect(tests).toHaveLength(1)
     const test = tests[0]!
     expect(test['continue-on-error']).toBeUndefined()
-    expect(test.env).toEqual({ COVERAGE_FILE: '${{ runner.temp }}/steward-test-results/.coverage' })
-    for (const fragment of ['python -m pytest tests', '--cov=steward --cov-branch', '--cov-report=term-missing',
+    const coverageEnv = { COVERAGE_FILE: '${{ runner.temp }}/steward-test-results/.coverage' }
+    expect(test.env).toEqual({ ...coverageEnv, STEWARD_TEST_SUITE: '${{ matrix.suite }}' })
+    for (const fragment of ['set -o pipefail', 'python -m pytest tests --steward-suite="$STEWARD_TEST_SUITE"',
+      '--cov=steward --cov-branch', '--cov-report=term-missing',
       '--cov-report=xml:"$report_dir/coverage.xml"', '--cov-report=html:"$report_dir/htmlcov"',
       '--junitxml="$report_dir/pytest.xml"', '2>&1 | tee "$report_dir/pytest.log"']) {
       expect(test.run).toContain(fragment)
     }
     expect(test.run).not.toMatch(/--cov-fail-under|--ignore|--deselect|\|\| true/)
-    expect(steps).toContainEqual(expect.objectContaining({ name: 'Upload Steward test reports',
-      if: '${{ always() }}', with: expect.objectContaining({ path: '${{ runner.temp }}/steward-test-results/' }) }))
-    expect(steps).toContainEqual(expect.objectContaining({ name: 'Summarize Steward coverage', if: '${{ always() }}', env: test.env,
-      run: expect.stringContaining('coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"') }))
+    expect(steps.find(step => step.name === 'Upload Steward test reports')).toMatchObject({
+      if: '${{ always() }}',
+      with: { name: 'steward-test-results-${{ matrix.suite }}-${{ github.run_attempt }}',
+        path: '${{ runner.temp }}/steward-test-results/' },
+    })
+    const summary = steps.find(step => step.name === 'Summarize Steward coverage')
+    expect(summary).toMatchObject({ if: '${{ always() }}', env: coverageEnv })
+    expect(summary?.run).toContain('coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"')
     expect(readFileSync(resolve(root, 'steward/pyproject.toml'), 'utf8')).toContain('"pytest-cov>=')
   })
 

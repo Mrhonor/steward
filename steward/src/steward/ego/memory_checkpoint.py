@@ -416,6 +416,28 @@ def _sanitize_tracks(data, phase):
     return adjustments
 
 
+def _publish_checkpoint(temporary: Path, destination: Path) -> None:
+    """Replace the checkpoint with a flushed file and persist the rename before acknowledging it."""
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+
+        move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
+        move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        move.restype = wintypes.BOOL
+        replace_existing, write_through = 0x1, 0x8
+        if not move(str(temporary.absolute()), str(destination.absolute()), replace_existing | write_through):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
+
+    os.replace(temporary, destination)
+    descriptor = os.open(destination.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class Memory:
     def __init__(self, rt):
         self.rt = rt
@@ -600,10 +622,7 @@ class Memory:
             with tempfile.NamedTemporaryFile(mode='wb', dir=path, prefix='.memory-', suffix='.tmp', delete=False) as out:
                 temporary = Path(out.name)
                 out.write(blob); out.flush(); os.fsync(out.fileno())
-            os.replace(temporary, destination)
-            descriptor = os.open(path, os.O_RDONLY)
-            try: os.fsync(descriptor)
-            finally: os.close(descriptor)
+            _publish_checkpoint(temporary, destination)
             if periodic and self.keep is not None:
                 files = self._periodic_files.setdefault(row['run'], deque())
                 files.append(destination)

@@ -122,6 +122,7 @@ print(json.dumps(True))
     assert json.loads(subprocess.check_output([sys.executable, '-c', script], env=clean_env(profile), text=True))
 
 
+@pytest.mark.steward_extension
 def test_installed_harness_check_rejects_mismatched_environment_and_stale_plugin(tmp_path):
     node = shutil.which('node')
     if node is None:

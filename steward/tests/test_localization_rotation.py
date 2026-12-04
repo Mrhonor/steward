@@ -185,12 +185,14 @@ def test_large_reverse_turns_keep_prediction_when_no_targets(kitchen_root, tmp_p
     assert result["longestTimeWithoutAcceptedCorrectionS"] == pytest.approx(result["simulationSeconds"])
 
 
+@pytest.mark.steward_extension
 @pytest.mark.skipif(os.environ.get("STEWARD_LOCALIZATION_EXPERIMENT") != "1", reason="opt in to simulation mask experiment")
 def test_large_reverse_turns_with_simulated_masks(kitchen_root, tmp_path):
     result = _run_rotation(kitchen_root, tmp_path, 0, None, real_sam=False, simulated=True)
     assert result["acceptedCorrections"] > 0
 
 
+@pytest.mark.steward_extension
 @pytest.mark.skipif(os.environ.get("STEWARD_SAM_LOCALIZATION_E2E") != "1", reason="opt in to real SAM rotation requests")
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_large_reverse_turns_with_real_sam(kitchen_root, tmp_path, seed):

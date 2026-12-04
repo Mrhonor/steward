@@ -41,6 +41,7 @@ def _errors(rows, prefix):
     }
 
 
+@pytest.mark.steward_extension
 @pytest.mark.skipif(os.environ.get("STEWARD_LOCALIZATION_EXPERIMENT") != "1", reason="opt in to simulated mask experiment")
 def test_stationary_localization_with_and_without_time_bias(kitchen_root, tmp_path):
     from localization_experiment import capture_simulated

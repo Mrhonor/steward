@@ -36,3 +36,4 @@ packages = ["src/steward"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["steward_extension: optional Skill, Harness, or experimental integration"]

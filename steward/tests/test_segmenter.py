@@ -3,17 +3,23 @@ semantic fusion and keyframe gating, against a stand-in for the service."""
 
 from __future__ import annotations
 
-import time
+import base64
+from io import BytesIO
+import json
 from pathlib import Path
+import time
+from urllib.request import Request
 
 import numpy as np
+from PIL import Image
 import pytest
 
 from conftest import CAMERA_UP
+from steward import perception_services
 from steward.assets.generators import steward_bot
 from steward.ego.classify import fuse_semantics
 from steward.ego.runtime import EgoRuntime, RobotLink
-from steward.ego.segmenter import Segmentation, SegmenterConfig, SegmenterError, Segmenter, load_config
+from steward.ego.segmenter import Sam3Client, Segmentation, SegmenterConfig, SegmenterError, Segmenter, load_config
 from steward.world.server import StewardHost
 
 VOCAB = {"table": "table", "bowl": "bowl", "plate": "plate", "wall": "wall"}
@@ -23,6 +29,52 @@ def _box(shape, y0, y1, x0, x1) -> np.ndarray:
     mask = np.zeros(shape, dtype=bool)
     mask[y0:y1, x0:x1] = True
     return mask
+
+
+@pytest.fixture
+def sam_reply(monkeypatch):
+    def serve(reply):
+        def urlopen(request: Request, timeout: float):
+            assert request.get_method() == "POST"
+            assert request.full_url.endswith("/api/segment")
+            assert request.data is not None
+            options = json.loads(request.data.split(b'name="options"\r\n\r\n', 1)[1].split(b"\r\n", 1)[0])
+            body = BytesIO(json.dumps(reply(options)).encode())
+            body.headers = {"Content-Type": "application/json"}
+            return body
+
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        return Sam3Client(perception_services.load()["sam3"])
+
+    return serve
+
+
+def test_sam_requests_the_metadata_needed_to_decode_a_detection(sam_reply):
+    mask = _box((4, 6), 1, 3, 2, 4)
+    png = BytesIO()
+    Image.fromarray(mask).save(png, format="PNG")
+    encoded_mask = base64.b64encode(png.getvalue()).decode()
+
+    def reply(options):
+        assert options["prompts"] == [{"text": "cup"}]
+        assert options["threshold"] == 0.4
+        detection = {"masks": [encoded_mask]}
+        metadata = {"prompt": {"text": "cup"}, "scores": [0.9]}
+        detection.update({field: metadata[field] for field in options.get("outputs", ())})
+        return {"results": [detection]}
+
+    [(prompt, score, decoded)] = sam_reply(reply).segment(png.getvalue(), ["cup"], 0.4)
+    assert (prompt, score) == ("cup", 0.9)
+    np.testing.assert_array_equal(decoded, mask)
+
+
+@pytest.mark.parametrize("encoded_mask", [7, "data:image/png;base64", "bm90IGEgcG5n"])
+def test_sam_reports_malformed_mask_data_as_a_segmentation_failure(sam_reply, encoded_mask):
+    client = sam_reply(lambda options: {
+        "results": [{"prompt": {"text": "cup"}, "scores": [0.9], "masks": [encoded_mask]}],
+    })
+    with pytest.raises(SegmenterError, match="malformed reply"):
+        client.segment(b"synthetic", ["cup"], 0.4)
 
 
 class FakeClient:

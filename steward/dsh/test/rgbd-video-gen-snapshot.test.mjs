@@ -44,7 +44,7 @@ for (const temporal of [false, true]) test(temporal ? 'robot uses temporal evide
   ]
   if (!recording) patch.push({ id: 'llm-deepseek', disabled: true }, { id: 'llm-deepseek-account', disabled: true },
     { insert: [{ id: 'llm-replay', name: pathToFileURL(createRequire(cliPackage).resolve('@deepseek-ai/dsh-llm-replay')).href,
-      config: { providers: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', contextWindow: 128000 }] }] } }] })
+      config: { providers: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash', contextWindow: 128000, reasoningEfforts: ['low'] }] }] } }] })
   const patchPath = join(f.root, 'snapshot.patch.json')
   await writeFile(patchPath, JSON.stringify(patch))
   const composed = await launch(['--profile', profile, '--patch', patchPath, '--dump-config'], cwd, env)

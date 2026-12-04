@@ -72,6 +72,19 @@ def test_the_screen_hides_the_mug_until_the_robot_moves_to_the_side(tmp_path):
     assert mug_visible()
 
 
+@pytest.mark.parametrize("name", sorted(BUILTIN_SCENARIOS.keys() - ROBOT_TESTS.keys()))
+def test_other_builtin_scenarios_load_and_step(authoring, name):
+    authoring.ensure_scenario(name)
+    scenario = authoring.load_scenario(name)
+    sim = WorldSim(scenario["sceneState"], goal=scenario.get("goal"))
+    try:
+        assert set(sim.robots) == set(scenario["robots"])
+        sim.step_seconds(0.1)
+        assert sim.time > 0
+    finally:
+        sim.stop()
+
+
 @pytest.mark.parametrize("name", ROBOT_TESTS)
 def test_shipped_robot_scenario_builds_with_its_declared_body_and_task(authoring, name):
     entry = next(row for row in authoring.scenario_catalog() if row["name"] == name)

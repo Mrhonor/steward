@@ -12,6 +12,8 @@ from steward.net import HttpError
 from steward.world.console import _thinking, _thinking_homes, console_thinking_text
 from steward.world.thinking import session_files, thinking_state, thinking_text
 
+pytestmark = pytest.mark.steward_extension
+
 
 def _row(kind: str, time: int, data: dict | None = None) -> bytes:
     return (json.dumps({"type": kind, "time": time, "data": data or {}}, ensure_ascii=False) + "\n").encode("utf-8")
@@ -75,7 +77,7 @@ def test_preview_marks_only_truncated_text_and_full_read_retains_the_start(tmp_p
     assert thinking_text(homes, "robot-1", entry["id"]) == {"id": entry["id"], "text": text}
 
     with pytest.raises(KeyError):
-        thinking_text(homes, "robot-1", entry["id"], exclude=frozenset({str(path)}))
+        thinking_text(homes, "robot-1", entry["id"], exclude=frozenset(session_files(str(tmp_path))))
     with pytest.raises(KeyError):
         thinking_text(homes, "other-robot", entry["id"])
     with pytest.raises(KeyError):
@@ -98,7 +100,7 @@ def test_full_text_route_rejects_missing_ids_and_excluded_sessions(tmp_path, rob
     with pytest.raises(HttpError) as missing:
         console_thinking_text(host, "", "")
     assert missing.value.status == 400
-    host.stale_sessions = frozenset({str(path)})
+    host.stale_sessions = frozenset(session_files(str(tmp_path)))
     with pytest.raises(HttpError) as excluded:
         console_thinking_text(host, robot, entry["id"])
     assert excluded.value.status == 404

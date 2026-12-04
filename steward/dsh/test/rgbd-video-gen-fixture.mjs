@@ -60,6 +60,7 @@ export async function fixture(t, overrides = {}) {
   const server = createServer(async (req, res) => {
     try {
       const json = (value, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
+      if (req.method === 'GET' && req.url === '/ego/control') return json({ assemblyProfile: 'off' })
       const call = { method: req.method, path: req.url, key: req.headers['idempotency-key'], contentType: req.headers['content-type'] }
       calls.push(call)
       if (req.url.startsWith('/ego/') || req.url.startsWith('/skill/')) {
