@@ -127,6 +127,17 @@ describe('Steward automatic CI policy', () => {
     expect(samStep?.['continue-on-error']).toBeUndefined()
     const extensions = jobs['steward-extensions']
     if (!isRecord(extensions) || !Array.isArray(extensions.steps)) throw new TypeError('Missing Steward extension steps')
+    expect(extensions.env).toMatchObject({
+      MUJOCO_GL: 'egl',
+      PYOPENGL_PLATFORM: 'egl',
+      LIBGL_ALWAYS_SOFTWARE: '1',
+      STEWARD_TEST_AGILEX_USD: '1',
+    })
+    expect(extensions.steps.filter(isRecord).find(step => step.name === 'Run optional Steward Python tests'))
+      .toMatchObject({
+        if: "${{ !cancelled() && steps.steward-deps.outcome == 'success' }}",
+        run: 'uv run --locked --extra usd python -m pytest tests --steward-suite=extensions -ra',
+      })
     const runs = extensions.steps.filter(isRecord).map(step => step.run)
     for (const command of ['python -m pytest rsi/tests', 'python -m pytest tests --steward-suite=extensions',
       'node --test test/*.test.mjs']) {

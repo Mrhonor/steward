@@ -163,11 +163,12 @@ jobs:
         shell: bash
         working-directory: steward
     env:
-      MUJOCO_GL: osmesa
-      PYOPENGL_PLATFORM: osmesa
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
       LIBGL_ALWAYS_SOFTWARE: "1"
       PYTHONFAULTHANDLER: "1"
       PYTHONUNBUFFERED: "1"
+      STEWARD_TEST_AGILEX_USD: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,16 +190,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libosmesa6 libgl1 libegl1 libglfw3
+            libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri
 
       - name: Install locked Steward dependencies
         id: steward-deps
-        run: uv sync --locked --group dev
+        run: uv sync --locked --group dev --extra usd
 
       - name: Run RSI tests
         env:
           PYTHONPATH: rsi/src
-        run: uv run --locked python -m pytest rsi/tests -ra
+        run: uv run --locked --extra usd python -m pytest rsi/tests -ra
 
       - name: Build the Steward Harness
         id: harness-build
@@ -209,10 +210,10 @@ jobs:
           pnpm run build
 
       - name: Run optional Steward Python tests
-        if: ${{ !cancelled() && steps.harness-build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.steward-deps.outcome == 'success' }}
         env:
           STEWARD_LOCALIZATION_EXPERIMENT: "1"
-        run: uv run --locked python -m pytest tests --steward-suite=extensions -ra
+        run: uv run --locked --extra usd python -m pytest tests --steward-suite=extensions -ra
 
       - name: Run Steward Harness and Skill tests
         if: ${{ !cancelled() && steps.harness-build.outcome == 'success' }}

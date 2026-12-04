@@ -158,13 +158,13 @@ Remove `--dry-run` to run the two batches sequentially with the installed Ego Ha
 
 ## CI test suites
 
-On pull requests to `master`, require the GitHub Actions check `steward checks passed` in branch protection. The default suite covers the Steward HTTP and runtime interfaces, shipped scenarios, perception phases and robot assets, including the bundled AgileX meshes and native USD import. The toy suite runs the profile-specific tests in [the assembly test manifest](tests/assembly_profile_tests.json). Both suites and the live SAM check must pass without skips or expected failures.
+On pull requests to `master`, require the GitHub Actions check `steward checks passed` in branch protection. The [default test manifest](tests/core_tests.json) selects the Steward HTTP and runtime interfaces, shipped scenarios, perception phases and robot assets, including the bundled AgileX meshes and native USD import. The toy suite runs the profile-specific tests in [the assembly test manifest](tests/assembly_profile_tests.json). Both suites and the live SAM check must pass without skips or expected failures.
 
-Core scenario tests check loading, simulation, task dispatch and framework behavior. On Ubuntu, both suites use Mesa software EGL for offscreen rendering alongside the native USD plugin. Chores evaluations that require the robot to clear obstacles and complete the task run in `Steward extensions`.
+Core scenario tests check loading, simulation, task dispatch and framework behavior. Robot extensions and Skill execution tests run in `Steward extensions`. On Ubuntu, the Python test suites use Mesa software EGL for offscreen rendering alongside the native USD plugin.
 
 The live SAM check sends a synthetic image to the [configured SAM service](config/perception-services.toml) and requires the Steward client to decode a nonempty mask at the original image size. The client requests prompt labels and confidence scores alongside the masks. An outage or incompatible response blocks merging. The core suite also checks that the Python NovelAnything client probes `/api/health` and requires a ready response.
 
-`Steward extensions` reports independent results for optional Python tests, RSI, and the Steward Harness and Skill tests. Mark optional Python cases with `steward_extension` and leave this check optional in branch protection. Live SAM localization experiments and live Skill tests remain opt-in. [Steward CI workflow](../.github/workflows/ci-steward.yml)
+`Steward extensions` reports independent results for Python tests outside the required manifests, RSI, and the Steward Harness and Skill tests. Leave this check optional in branch protection. Live SAM localization experiments and live Skill tests remain opt-in. [Steward CI workflow](../.github/workflows/ci-steward.yml)
 
 ## Windows
 

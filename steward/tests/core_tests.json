@@ -1,0 +1,65 @@
+{
+  "sam_live.py": null,
+  "test_agilex.py": [
+    "test_missing_or_wrong_template_never_substitutes_another_robot",
+    "test_registered_body_keeps_usd_kinematics_and_supports_scenario_replacement"
+  ],
+  "test_agilex_assets.py": null,
+  "test_agilex_physics.py": [
+    "test_native_home_keeps_usd_precision_and_physical_shoulder_height",
+    "test_head_cameras_follow_lift_and_match_compiled_extrinsics",
+    "test_mesh_mask_covers_visible_body_without_removing_tableware"
+  ],
+  "test_assets.py": null,
+  "test_cameras.py": [
+    "test_each_camera_gives_its_own_frame_and_an_unknown_camera_is_refused",
+    "test_the_robot_port_names_its_cameras_and_refuses_others"
+  ],
+  "test_chat.py": [
+    "test_stopping_a_robot_turn_ends_the_run_and_releases_control",
+    "test_a_task_given_anew_stops_the_running_turn_and_starts_a_new_conversation",
+    "test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads_or_resets"
+  ],
+  "test_chores.py": ["test_scene_starts_with_items_in_both_drawers_and_tableware_on_the_table"],
+  "test_console_navigation.py": null,
+  "test_e2e.py": ["test_robot_port_exposes_no_world_state"],
+  "test_edit.py": null,
+  "test_embodiments.py": [
+    "test_the_catalog_offers_builtin_scenarios_of_every_body_before_they_are_built",
+    "test_loading_a_scenario_of_another_body_builds_it_and_switches_the_console",
+    "test_the_fixed_robot_port_goes_to_the_scenarios_first_robot_whatever_its_body",
+    "test_the_runtime_keeper_runs_one_process_of_the_right_kind_per_robot"
+  ],
+  "test_host.py": null,
+  "test_net.py": null,
+  "test_perception_services.py": null,
+  "test_phase.py": [
+    "test_every_phase_level_names_its_module_choices",
+    "test_a_named_level_outranks_the_scenarios_declared_one_for_every_later_episode",
+    "test_phase1_exploration_builds_an_accurate_ego_state_from_rgbd"
+  ],
+  "test_profile_launch.py": [
+    "test_run_ego_environment_matches_process_profile",
+    "test_cli_child_receives_selected_profile_and_requested_phase"
+  ],
+  "test_profile_runtime_surface.py": null,
+  "test_robot_scenarios.py": [
+    "test_fresh_catalog_offers_all_scenarios_and_loads_puzzles_individually",
+    "test_scene_splits_cover_the_catalog_with_scored_evaluation_tasks",
+    "test_other_builtin_scenarios_load_and_step",
+    "test_shipped_robot_scenario_builds_with_its_declared_body_and_task",
+    "test_world_endpoint_scores_an_edit_as_failed_and_the_robot_port_has_no_score"
+  ],
+  "test_segmenter.py": [
+    "test_sam_requests_the_metadata_needed_to_decode_a_detection",
+    "test_sam_reports_malformed_mask_data_as_a_segmentation_failure",
+    "test_the_shipped_settings_load_and_bad_settings_fail_loud"
+  ],
+  "test_task_wait.py": null,
+  "test_usd.py": null,
+  "test_views.py": ["test_the_host_renders_the_world_off_the_main_thread_and_relays_the_robot_rendered_ego_view"],
+  "test_world.py": [
+    "test_running_clock_restarts_after_reset_and_does_not_jump_on_speed_change",
+    "test_with_freeze_idle_the_world_steps_only_while_a_caller_waits_for_time_to_pass"
+  ]
+}

@@ -47,7 +47,8 @@ def test_registered_body_keeps_usd_kinematics_and_supports_scenario_replacement(
     monkeypatch.setenv('STEWARD_AGILEX_USD_CONFIG', str(imported_profile))
     model = robot_model('agilex-usd')
     assert embodiment_of(model) == 'agilex-usd'
-    assert _body_summary(model) == json.loads((FIXTURES.parent / 'expected/agilex-body.json').read_text())
+    snapshot = (FIXTURES.parent / 'expected/agilex-body.json').read_text(encoding='utf-8')
+    assert _body_summary(model) == json.loads(snapshot)
     original = robot_model('steward-bot')
     scenario = {'robots': [original['id']], 'sceneState': {'entities': [original]}}
     swapped = with_body(scenario, 'agilex-usd')['sceneState']['entities'][0]

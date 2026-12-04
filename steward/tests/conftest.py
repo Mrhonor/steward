@@ -12,7 +12,9 @@ from steward.assembly_profile import enabled
 from steward.authoring.service import AuthoringService, build_default_kitchen
 
 
-ASSEMBLY_TESTS = frozenset(json.loads(Path(__file__).with_name("assembly_profile_tests.json").read_text()))
+TESTS_DIR = Path(__file__).resolve().parent
+ASSEMBLY_TESTS = frozenset(json.loads((TESTS_DIR / "assembly_profile_tests.json").read_text(encoding="utf-8")))
+CORE_TESTS = json.loads((TESTS_DIR / "core_tests.json").read_text(encoding="utf-8"))
 
 
 def pytest_addoption(parser):
@@ -34,16 +36,34 @@ def pytest_configure(config):
         raise pytest.UsageError(f"--steward-suite={suite} requires STEWARD_ASSEMBLY_PROFILE={profile}")
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     suite = config.getoption("--steward-suite")
     if suite is None:
         return
     selected, deselected = [], []
+    remaining_core = {
+        (file, case)
+        for file, cases in CORE_TESTS.items() if file.startswith("test_")
+        for case in ([None] if cases is None else cases)
+    }
     for item in items:
-        target = "toy" if item.path.name in ASSEMBLY_TESTS else "core"
-        if item.get_closest_marker("steward_extension") is not None:
-            target = "extensions"
+        file = item.path.name
+        case = item.nodeid.split("::", 1)[1].split("[", 1)[0]
+        cases = CORE_TESTS.get(file, ())
+        target = "extensions"
+        if item.get_closest_marker("steward_extension") is None:
+            if file in ASSEMBLY_TESTS:
+                target = "toy"
+            elif cases is None or case in cases:
+                target = "core"
+                remaining_core.discard((file, None if cases is None else case))
         (selected if target == suite else deselected).append(item)
+    if suite == "core" and len(config.args) == 1:
+        collected_root = (config.invocation_params.dir / config.args[0]).resolve()
+        if collected_root == TESTS_DIR and remaining_core:
+            missing = sorted(f"{file}::{case}" if case else file for file, case in remaining_core)
+            raise pytest.UsageError("Missing Steward core tests: " + ", ".join(missing))
     items[:] = selected
     config.hook.pytest_deselected(items=deselected)
 
@@ -142,10 +162,13 @@ def kitchen_scene(kitchen_root) -> dict:
 def pytest_ignore_collect(collection_path, config):
     """Collect assembly extension tests only with their process profile enabled.
 
-    The tests import profile-specific classes and functions, so selection must
-    happen before module imports rather than marking already collected items.
+    Suite-specific module selection prevents unrelated test imports during collection.
     """
     name = collection_path.name
-    if config.getoption("--steward-suite") == "toy" and collection_path.match("test_*.py") and name not in ASSEMBLY_TESTS:
-        return True
+    if collection_path.match("test_*.py"):
+        suite = config.getoption("--steward-suite")
+        if suite == "core" and name not in CORE_TESTS:
+            return True
+        if suite == "toy" and name not in ASSEMBLY_TESTS:
+            return True
     return True if name in ASSEMBLY_TESTS and not enabled() else None
