@@ -35,8 +35,9 @@ jobs:
         shell: bash
         working-directory: steward
     env:
-      MUJOCO_GL: osmesa
-      PYOPENGL_PLATFORM: osmesa
+      # Mesa EGL defers software driver initialization until context creation, after USD plugin loading.
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
       LIBGL_ALWAYS_SOFTWARE: "1"
       PYTHONFAULTHANDLER: "1"
       PYTHONUNBUFFERED: "1"
@@ -62,7 +63,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libosmesa6 libgl1 libegl1 libglfw3
+            libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri
 
       - name: Install locked Steward dependencies
         run: uv sync --locked --group dev --extra usd

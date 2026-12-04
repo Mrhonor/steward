@@ -41,7 +41,7 @@ describe('CI workflow', () => {
     const job = workflowJob(workflow, 'steward-core')
     expect(job).toMatchObject({ 'runs-on': 'ubuntu-24.04',
       defaults: { run: { shell: 'bash', 'working-directory': 'steward' } },
-      env: { MUJOCO_GL: 'osmesa', LIBGL_ALWAYS_SOFTWARE: '1', STEWARD_TEST_AGILEX_USD: '1',
+      env: { MUJOCO_GL: 'egl', PYOPENGL_PLATFORM: 'egl', LIBGL_ALWAYS_SOFTWARE: '1', STEWARD_TEST_AGILEX_USD: '1',
         STEWARD_ASSEMBLY_PROFILE: '${{ matrix.profile }}' },
       strategy: { 'fail-fast': false, matrix: { include: [{ suite: 'core', profile: 'off' }, { suite: 'toy', profile: 'toy' }] } } })
     if (!Array.isArray(job.steps)) throw new TypeError('Steward needs pytest and report steps')

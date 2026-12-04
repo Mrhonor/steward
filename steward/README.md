@@ -160,7 +160,7 @@ Remove `--dry-run` to run the two batches sequentially with the installed Ego Ha
 
 On pull requests to `master`, require the GitHub Actions check `steward checks passed` in branch protection. The default suite covers the Steward HTTP and runtime interfaces, shipped scenarios, perception phases and robot assets, including the bundled AgileX meshes and native USD import. The toy suite runs the profile-specific tests in [the assembly test manifest](tests/assembly_profile_tests.json). Both suites and the live SAM check must pass without skips or expected failures.
 
-Core scenario tests check loading, simulation, task dispatch and framework behavior. Chores evaluations that require the robot to clear obstacles and complete the task run in `Steward extensions`.
+Core scenario tests check loading, simulation, task dispatch and framework behavior. On Ubuntu, both suites use Mesa software EGL for offscreen rendering alongside the native USD plugin. Chores evaluations that require the robot to clear obstacles and complete the task run in `Steward extensions`.
 
 The live SAM check sends a synthetic image to the [configured SAM service](config/perception-services.toml) and requires the Steward client to decode a nonempty mask at the original image size. The client requests prompt labels and confidence scores alongside the masks. An outage or incompatible response blocks merging. The core suite also checks that the Python NovelAnything client probes `/api/health` and requires a ready response.
 
