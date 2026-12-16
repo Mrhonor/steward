@@ -62,6 +62,29 @@ AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿�
 
 传入 `--misnames-config ''` 会禁用名称映射。缺少映射时切换到 `phase0-misnamed` 会被拒绝，当前世界和后续 Episode 保留原感知级别。
 
+## 外部 benchmark 场景
+
+Steward 依次使用 `--bench-root`、`STEWARD_BENCH_ROOT` 和挂载目录 `/mnt/sfs_steward/steward-benchmarks`。适配器以当前用户权限运行，请只指定可信目录。没有本地安装时，原命令会从 `https://linxlab-research.com/steward_data/` 下载固定版本的资源包。列举时只取目录信息，运行时下载选中的内置场景或该外部 benchmark 的共享资源，后者可能有数 GB。外部仿真器需要 Linux、Bash 以及当前 Python 环境中对应的原生依赖。
+
+Steward 使用随客户端发布的 SHA-256 校验下载文件，缓存位于 `$XDG_CACHE_HOME/steward/benchmarks`，默认是 `~/.cache/steward/benchmarks`。下载中断后重新执行原命令会复用已完成的包。缓存齐全时可离线运行。可按名称启动开放场景，它们不参与已固定的 v1 划分。
+
+```sh
+steward benchmark list
+steward up --scenario bench:puzzle-cat --split train
+steward up --scenario bench:open-fruit-sort
+steward benchmark list --split validation --benchmark robotwin
+steward up --scenario bench:robotwin --split validation --index 0
+steward up --scenario bench:steward --split test --all
+steward up --scenario bench:libero --bench-set task-id=2 --bench-set init=0
+steward up --scenario bench:libero --bench-mode ego --api-port 0 --segmentation-config ''
+```
+
+`--split train|validation|test` 加载 `config/benchmark-splits.v1.json`。各集合内部按场景以 60%、30%、10% 为目标划分，VLABench 整套保留给测试集。自带场景集合名为 `steward`。从筛选结果复制从零开始的 `index`，或用 `--all` 依次运行所选场景，默认运行第一项。结果记录清单的 SHA-256。按划分运行时不能改写固定参数。省略划分可手动选场景。这些命令选择并运行场景，不会训练模型。
+
+`list` 每行列出一个场景、可选参数和缺失路径。默认的 `smoke` 不调用模型，`smoke_passed` 只表示仿真和机器人接口通过检查。`serve` 在本机回环地址开放机器人接口，`ego` 连接对应的 Steward 本体并打印 Ego API 地址。两者均可用 Ctrl+C 停止。ALOHA 只支持 `smoke` 和 `serve`。安装对应本体、配置 Ego profile 和模型访问后，`agent` 会派发一条任务指令，再从 `eval.json` 读取评测器给出的布尔值 `success`，只有评测成功才记为 `passed`。`--bench-timeout` 默认 900 秒，限制冒烟测试或机器人启动时长。每次启动都会打印本次在 `<root>/batches/benchmarks` 下的独立目录，内含 `run.log` 和 `result.json`。
+
+新增 benchmark 时，独立安装适配器、Python 环境和资产，参照 [13 个示例](config/examples/benchmark-scenes.toml) 在 `scenarios/*.toml` 中添加文件，写入 `version = 1` 和唯一的 `[scene.NAME]`。填写 `body`、`python`、`port` 和 `smoke`，在 `requires` 中列出依赖路径，在 `params` 中用字符串声明参数默认值。命令数组和 `env` 可引用参数及 `{root}`、`{python}`、`{body}`。命令从安装目录运行。冒烟测试通过环境变量接收 `PORT`、`OUT`、`PYTHON` 和 `STEWARD_BODY`，成功时向 `$OUT/smoke.json` 写入 `{"pass":true}` 并以零退出。启动器会给机器人服务命令追加 `--port` 和 `--out`。服务就绪后须打印 `robot port up on 127.0.0.1:PORT`，并在 `/identity` 返回匹配的 `embodiment`。要支持智能体评测，还需在 `eval.json` 中提供 `lang` 或 `instruction` 及当前评测结果。
+
 ## Merom 全屋场景
 
 `merom-house` 加载随包提供的 `phyagentos_assets_new` 优化版全屋布局。环境使用米和 Z 轴向上坐标，包含 132 个固定实体和 1,163 个独立碰撞部件：105 个物体、15 段墙和 12 块地板。物体类别标明家具和物品种类；所有导入刚体保持固定。Cobot Magic 机器人从客厅 `(1.7, 7.2, 0)` m 处开始，朝向沙发一侧的 +Y 方向。计入踢脚线后，10 处门洞的净宽为 0.99–1.61 m。感知系统分别识别门洞两侧的墙段和上方的门楣，导航地图保留通行开口。不需要原始 USD 文件或 USD 解码器。

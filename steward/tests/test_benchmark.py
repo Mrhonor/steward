@@ -1,0 +1,179 @@
+"""Exercise the external scene catalog and real CLI routing without a simulator or model."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from steward import benchmark
+from steward.cli import main
+
+
+@pytest.fixture
+def catalog(tmp_path, monkeypatch):
+    monkeypatch.setenv("STEWARD_BENCH_ROOT", str(tmp_path))
+    directory = tmp_path / "scenarios"
+    directory.mkdir()
+    manifest = directory / "custom.toml"
+    manifest.write_text(f"""version = 1
+[scene.custom]
+body = "example"
+python = '{sys.executable}'
+params = {{ task = "move", seed = "0" }}
+port = ["{{python}}", "port.py", "--task", "{{task}}"]
+smoke = ["{{python}}", "smoke.py", "{{seed}}"]
+""", encoding="utf-8")
+    return manifest
+
+
+@pytest.fixture
+def partitions(catalog):
+    template = catalog.read_text(encoding="utf-8").splitlines(keepends=True)
+    catalog.write_text("".join(template) + "".join(template[1:]).replace("scene.custom", "scene.secret"),
+                       encoding="utf-8")
+    path = catalog.parent.parent / "config/benchmark-splits.v1.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"version": 1, "holdout": "secret", "benchmarks": {
+        "custom": {"train": [{"task": "stack"}, {"task": "lift"}],
+                   "validation": [{"task": "push"}], "test": [{"task": "turn"}]},
+        "secret": {"train": [], "validation": [], "test": [{"task": "hide"}]},
+    }}), encoding="utf-8")
+    return path
+
+
+def test_partition_selects_only_assigned_tasks_and_protects_holdout(partitions, capsys):
+    assert main(["benchmark", "list", "--split", "train"]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(r["index"], r["params"]["task"]) for r in rows] == [(0, "stack"), (1, "lift")]
+    assert main(["benchmark", "list", "--split", "test", "--benchmark", "secret"]) == 0
+    assert json.loads(capsys.readouterr().out)["holdout"]
+    assert main(["up", "--scenario", "bench:secret", "--split", "validation"]) == 2
+    assert main(["up", "--scenario", "bench:custom", "--split", "train", "--index", "2"]) == 2
+    assert main(["up", "--scenario", "bench:custom", "--split", "train", "--bench-set", "task=turn"]) == 2
+    assert "cannot override" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("group", ["secret", "custom"])
+def test_invalid_partition_rejected_even_when_listing_another_split(partitions, group):
+    data = json.loads(partitions.read_text())
+    data["benchmarks"][group]["train"].append({"task": "turn"})
+    partitions.write_text(json.dumps(data))
+    assert main(["benchmark", "list", "--split", "validation"]) == 2
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Split runs use POSIX adapters")
+def test_run_split_writes_one_result_per_scene_and_summary(partitions, tmp_path):
+    (tmp_path / "smoke.py").write_text(
+        'import os, pathlib\npathlib.Path(os.environ["OUT"], "smoke.json").write_text(\'{"pass":true}\')\n')
+    assert main(["--root", str(tmp_path), "up", "--split", "train", "--all"]) == 0
+    summary = next(tmp_path.glob("batches/benchmarks/train-*/summary.json"))
+    assert json.loads(summary.read_text())["total"] == 2
+    results = [json.loads(f.read_text()) for f in summary.parent.glob("*/result.json")]
+    assert sorted(r["params"]["task"] for r in results) == ["lift", "stack"]
+    assert all(r["manifestSha256"] == json.loads(summary.read_text())["manifestSha256"] for r in results)
+
+
+def test_all_example_scenarios_can_be_listed_without_installing_the_simulators(catalog, capsys):
+    source = Path(__file__).parents[1] / "config/examples/benchmark-scenes.toml"
+    shutil.copyfile(source, catalog)
+    assert main(["benchmark", "list"]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 13
+    assert [r["scenario"] for r in rows if r["portOnly"]] == ["bench:aloha"]
+    assert all(r["missing"] for r in rows)
+    assert main(["up", "--scenario", "bench:aloha", "--bench-mode", "agent"]) == 2
+    assert main(["up", "--scenario", "bench:libero"]) == 2
+
+
+def test_catalog_rejects_duplicate_names_and_malformed_manifests(catalog):
+    shutil.copyfile(catalog, catalog.with_name("other.toml"))
+    assert main(["benchmark", "list"]) == 2
+    original = catalog.read_text(encoding="utf-8").replace("scene.custom", "scene.other_name")
+    catalog.write_text(original.replace("version = 1", "version = true"), encoding="utf-8")
+    assert main(["benchmark", "list"]) == 2
+    catalog.write_text(original, encoding="utf-8")
+    assert main(["benchmark", "list"]) == 0
+
+
+def test_unexpected_robot_identity_stops_startup(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    (tmp_path / "run.log").write_text("robot port up on 127.0.0.1:1234 ready\n", encoding="utf-8")
+    monkeypatch.setattr(benchmark, "urlopen", lambda *a, **kw: BytesIO(b'{"embodiment":"other"}'))
+    with pytest.raises(benchmark.BenchmarkError, match="did not identify"):
+        benchmark._connect(SimpleNamespace(poll=lambda: None), tmp_path, 1234, "example", 2)
+
+
+@pytest.mark.parametrize("overrides", [["seed=-1"], ["seed=1", "seed=2"], ["task=../other"], ["out=x"]])
+def test_invalid_selectors_never_start_an_adapter(catalog, overrides):
+    args = [arg for pair in overrides for arg in ("--bench-set", pair)]
+    assert main(["up", "--scenario", "bench:custom", *args]) == 2
+
+
+def test_world_options_do_not_silently_switch_to_external_mode(catalog):
+    with pytest.raises(SystemExit) as exc:
+        main(["up", "--scenario", "phase0-kitchen", "--bench-mode", "smoke"])
+    assert exc.value.code == 2
+    assert main(["up", "--scenario", "bench:custom", "--phase", "phase0"]) == 2
+
+
+def test_score_needs_a_boolean_from_the_evaluator(tmp_path):
+    path = tmp_path / "eval.json"
+    path.write_text('{"success": "false"}', encoding="utf-8")
+    with pytest.raises(benchmark.BenchmarkError):
+        benchmark._score(tmp_path)
+    path.write_text('{"success": false}', encoding="utf-8")
+    assert benchmark._score(tmp_path)["success"] is False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="External adapters own a POSIX process group")
+def test_external_smoke_runs_once_in_a_clean_directory_and_requires_its_own_evidence(catalog, tmp_path, monkeypatch):
+    monkeypatch.setenv("EXAMPLE_SECRET_KEY", "private")
+    script = tmp_path / "smoke.py"
+    script.write_text("""import json, os, sys
+from pathlib import Path
+assert sys.argv[1] == "12" and "EXAMPLE_SECRET_KEY" not in os.environ
+Path(os.environ["OUT"], "smoke.json").write_text(json.dumps({"pass": True}))
+""", encoding="utf-8")
+    args = ["--root", str(tmp_path), "up", "--scenario", "bench:custom", "--bench-set", "seed=12"]
+    assert main(args) == 0
+    script.write_text("", encoding="utf-8")
+    assert main(args) == 1
+    script.write_text("import time; time.sleep(20)", encoding="utf-8")
+    assert main([*args, "--bench-timeout", "1"]) == 1
+    files = list(tmp_path.glob("batches/benchmarks/*/result.json"))
+    assert len(files) == 3
+    assert sorted(json.loads(f.read_text())["status"] for f in files) == ["error", "error", "smoke_passed"]
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_agent_dispatches_only_the_instruction_and_scores_after_teardown(tmp_path, monkeypatch, success):
+    from steward import cli
+    from steward.world import chat
+
+    events = []
+    config = SimpleNamespace(robot_home=tmp_path)
+    (tmp_path / "profiles/ego").mkdir(parents=True)
+    monkeypatch.setattr(cli, "_chat_config", lambda args: config)
+    monkeypatch.setattr(cli, "_segmenter", lambda *args: None)
+    api = SimpleNamespace(url="http://127.0.0.1:9999", stop=lambda: events.append("api"))
+    runtime = SimpleNamespace(stop=lambda: events.append("runtime"))
+    monkeypatch.setattr(cli, "_start_ego", lambda *a, **kw: (runtime, api))
+    evaluator = tmp_path / "eval.json"
+    evaluator.write_text('{"lang":"move","success":false}', encoding="utf-8")
+
+    def finish():
+        events.append("chat")
+        evaluator.write_text(json.dumps({"success": success}), encoding="utf-8")
+
+    driver = SimpleNamespace(send=lambda key, value: events.append((key, value)),
+                             turn_status=lambda key: (False, None, "session"), stop=finish)
+    monkeypatch.setattr(chat, "HarnessChat", lambda *args: driver)
+    args = SimpleNamespace(api_port=0, bind_wait=1, segmentation_config="", root=tmp_path)
+    result = benchmark._drive(args, SimpleNamespace(poll=lambda: None), tmp_path, "robot", "example", "agent")
+    assert result["status"] == ("passed" if success else "incomplete")
+    assert events == [("robot", "move"), "chat", "api", "runtime"]
