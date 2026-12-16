@@ -267,6 +267,15 @@ class AuthoringService:
     def load_scenario(self, name: str) -> dict:
         """Load the scene and the current task for a generated test of this revision."""
         path = self.root / "scenarios" / f"{name}.json"
+        if not path.exists() and (name.startswith("open-") or name.endswith("-open")):
+            from steward.benchmark_download import DownloadError, published_world
+
+            try:
+                if pair := published_world(name):
+                    record, scene = pair
+                    return json.loads(record.read_bytes()) | {"sceneState": json.loads(scene.read_bytes())}
+            except (DownloadError, OSError, ValueError) as exc:
+                raise AuthoringError(f"cannot load published World {name}: {exc}") from exc
         if not path.exists():
             raise AuthoringError(f"unknown scenario {name!r}")
         scenario = json.loads(path.read_text(encoding="utf-8"))

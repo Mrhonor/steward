@@ -1,0 +1,122 @@
+version = 1
+
+[scene.libero]
+body = "libero-mounted-panda"
+suite_bodies = { libero_object = "libero-mounted-panda-floor", libero_object_lan = "libero-mounted-panda-floor", libero_object_swap = "libero-mounted-panda-floor", libero_object_object = "libero-mounted-panda-floor", libero_object_task = "libero-mounted-panda-floor" }
+python = "envs/libero/bin/python"
+params = { suite = "libero_spatial", task-id = "0", init = "0" }
+requires = ["adapters/benchmarks/robot_ports/libero_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "config/libero/config.yaml", "sources/LIBERO-master/libero/libero/assets"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "libero_port", "--suite", "{suite}", "--task-id", "{task-id}", "--init", "{init}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "libero", "--suite", "{suite}", "--task-id", "{task-id}", "--init", "{init}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", PYTHONPATH = "{root}/sources/LIBERO-master", LIBERO_CONFIG_PATH = "{root}/config/libero" }
+
+[scene.libero-plus]
+body = "libero-mounted-panda"
+suite_bodies = { libero_object = "libero-mounted-panda-floor", libero_object_lan = "libero-mounted-panda-floor", libero_object_swap = "libero-mounted-panda-floor", libero_object_object = "libero-mounted-panda-floor", libero_object_task = "libero-mounted-panda-floor" }
+python = "envs/libero-plus/bin/python"
+params = { suite = "libero_spatial", task-id = "258", init = "0" }
+requires = ["adapters/benchmarks/robot_ports/libero_plus_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "config/libero-plus/config.yaml", "envs/magick/lib", "sources/LIBERO-plus/libero/libero/assets"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "libero_plus_port", "--suite", "{suite}", "--task-id", "{task-id}", "--init", "{init}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "libero_plus", "--suite", "{suite}", "--task-id", "{task-id}", "--init", "{init}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", PYTHONPATH = "{root}/sources/LIBERO-plus:{root}/envs/plus", LIBERO_CONFIG_PATH = "{root}/config/libero-plus", MAGICK_HOME = "{root}/envs/magick", LD_LIBRARY_PATH = "{root}/envs/magick/lib" }
+
+[scene.libero-pro]
+body = "libero-mounted-panda"
+suite_bodies = { libero_object = "libero-mounted-panda-floor", libero_object_lan = "libero-mounted-panda-floor", libero_object_swap = "libero-mounted-panda-floor", libero_object_object = "libero-mounted-panda-floor", libero_object_task = "libero-mounted-panda-floor" }
+python = "envs/libero-pro/bin/python"
+params = { suite = "libero_spatial_lan", task-id = "0", init = "0" }
+requires = ["adapters/benchmarks/robot_ports/libero_pro_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "config/libero-pro/config.yaml", "envs/pro/adapter/libero/pro.py", "sources/LIBERO-PRO/liberopro/liberopro/assets"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "libero_pro_port", "--suite", "{suite}", "--task-id", "{task-id}", "--init", "{init}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "libero_pro", "--suite", "{suite}", "--task-id", "{task-id}", "--init", "{init}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", PYTHONPATH = "{root}/sources/LIBERO-master:{root}/envs/pro", LIBERO_CONFIG_PATH = "{root}/config/libero-pro" }
+
+[scene.metaworld]
+body = "metaworld-sawyer"
+python = "envs/metaworld/bin/python"
+params = { task = "bin-picking-v3", variant = "0" }
+requires = ["adapters/benchmarks/robot_ports/metaworld_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "metaworld_port", "--task", "{task}", "--variant", "{variant}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "metaworld", "--task", "{task}", "--variant", "{variant}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml" }
+
+[scene.aloha]
+body = "aloha-vx300s"
+port_only = true
+python = "envs/aloha/bin/python"
+params = { task = "transfer_cube", seed = "0" }
+requires = ["adapters/benchmarks/robot_ports/aloha_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "envs/aloha/site/gym_aloha"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/aloha_port.py", "--task", "{task}", "--seed", "{seed}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "aloha", "--task", "{task}", "--seed", "{seed}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", PYTHONPATH = "{root}/envs/aloha/site" }
+
+[scene.calvin]
+body = "calvin-panda"
+python = "envs/calvin/bin/python"
+params = { job = "lift_red_block_table__r00" }
+requires = ["adapters/benchmarks/robot_ports/calvin_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "assets/calvin/jobs.json", "assets/calvin/calvin_policy_candidate/config/merged_config.yaml"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "calvin_port", "--jobs", "{root}/assets/calvin/jobs.json", "--job", "{job}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "calvin", "--jobs", "{root}/assets/calvin/jobs.json", "--job", "{job}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", PYTHONPATH = "{root}/sources/calvin_env:{root}/envs/calvin/site:{root}/envs/calvin/more", CALVIN_ENV_ROOT = "{root}/sources/calvin_env", CALVIN_BASE = "{root}/assets/calvin" }
+
+[scene.vlabench]
+body = "vlabench-franka"
+python = "envs/vlabench/bin/python"
+params = { track = "track_1_in_distribution", task = "select_toy", episode = "0" }
+requires = ["adapters/benchmarks/robot_ports/vlabench_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "sources/VLABench/VLABench/assets/obj", "sources/VLABench/VLABench/assets/scene"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "vlabench_port", "--track", "{track}", "--task", "{task}", "--episode", "{episode}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "vlabench", "--track", "{track}", "--task", "{task}", "--episode", "{episode}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", VLABENCH_ROOT = "{root}/sources/VLABench/VLABench", PYTHONPATH = "{root}/sources/VLABench:{root}/envs/vlabench/site:{root}/envs/aloha/site:{root}/envs/vb-extra:{root}/envs/vb-more:{root}/envs/calvin/more:{root}/envs/vb-addon" }
+
+[scene.maniskill2]
+body = "maniskill2-panda"
+python = "envs/maniskill2/bin/python"
+params = { env = "LiftCube-v0", seed = "0" }
+requires = ["adapters/benchmarks/robot_ports/maniskill2_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "envs/maniskill2/lib/python3.11/site-packages/sapien"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "maniskill2_port", "--env", "{env}", "--seed", "{seed}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "maniskill2", "--env", "{env}", "--seed", "{seed}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml" }
+
+[scene.maniskill3]
+body = "maniskill3-panda"
+python = "envs/maniskill3/bin/python"
+params = { env = "PickCube-v1", seed = "0" }
+requires = ["adapters/benchmarks/robot_ports/maniskill3_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "envs/maniskill3/lib/python3.11/site-packages/sapien"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/planar_bridge.py", "maniskill3_port", "--env", "{env}", "--seed", "{seed}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "maniskill3", "--env", "{env}", "--seed", "{seed}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", MS3_SIM_BACKEND = "cpu" }
+
+[scene.robotwin]
+body = "robotwin-aloha-agilex"
+python = "envs/robotwin/bin/python"
+params = { task = "place_empty_cup", key = "0" }
+requires = ["adapters/benchmarks/robot_ports/robotwin_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "sources/RoboTwin/assets/embodiments", "envs/robotwin/lib/python3.11/site-packages/sapien"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/robotwin_port.py", "--task", "{task}", "--key", "{key}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "robotwin", "--task", "{task}", "--key", "{key}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", RT_ROBOTWIN_ROOT = "{root}/sources/RoboTwin" }
+
+[scene.molmospaces]
+body = "molmospaces-franka"
+python = "envs/molmospaces/bin/python"
+params = { episode = "10" }
+requires = ["adapters/benchmarks/robot_ports/molmospaces_port.py", "adapters/benchmarks/robot_ports/run_smoke.sh", "assets/molmospaces/FrankaPickHardBench", "assets/nltk_data"]
+port = ["{python}", "-u", "adapters/benchmarks/robot_ports/molmospaces_port.py", "--bench-dir", "{root}/assets/molmospaces/FrankaPickHardBench", "--episode", "{episode}"]
+smoke = ["bash", "adapters/benchmarks/robot_ports/run_smoke.sh", "molmospaces", "--bench-dir", "{root}/assets/molmospaces/FrankaPickHardBench", "--episode", "{episode}"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", PYTHONPATH = "{root}/envs/molmo-site:{root}/envs/molmo-more", MLSPACES_ASSETS_DIR = "{root}/assets/molmospaces", NLTK_DATA = "{root}/assets/nltk_data" }
+
+[scene.robocasa]
+body = "robocasa-panda-omron"
+python = "envs/robocasa/bin/python"
+params = { task = "PickPlaceCounterToCabinet", split = "target", seed = "0" }
+requires = ["adapters/benchmarks/robocasa/robocasa_port.py", "adapters/benchmarks/robocasa/run_smoke.sh", "sources/robosuite/robosuite", "sources/robocasa/robocasa/models/assets/objects/lightwheel", "sources/robocasa/robocasa/models/assets/textures"]
+port = ["{python}", "-u", "adapters/benchmarks/robocasa/robocasa_port.py", "--task", "{task}", "--split", "{split}", "--seed", "{seed}"]
+smoke = ["bash", "adapters/benchmarks/robocasa/run_smoke.sh"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", MUJOCO_GL = "osmesa", PYOPENGL_PLATFORM = "osmesa", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", PYTHONPATH = "{root}/sources/robocasa:{root}/sources/robosuite:{root}/envs/rc-extra:{root}/envs/rc-pinned:{root}/envs/rc-site:{root}/envs/calvin/more:{root}/envs/aloha/site", TASK = "{task}", SPLIT = "{split}", SEED = "{seed}", RC_STEP_COUNT = "all" }
+
+[scene.simplerenv]
+body = "simplerenv-google-robot"
+python = "envs/simplerenv/bin/python"
+params = { key = "coke_h", idx = "0" }
+requires = ["adapters/benchmarks/simplerenv/simplerenv_port.py", "adapters/benchmarks/simplerenv/run_smoke.sh", "sources/SimplerEnv/ManiSkill2_real2sim/mani_skill2_real2sim", "envs/simplerenv/lib/python3.11/site-packages/sapien"]
+port = ["{python}", "-u", "adapters/benchmarks/simplerenv/simplerenv_port.py", "--key", "{key}", "--idx", "{idx}"]
+smoke = ["bash", "adapters/benchmarks/simplerenv/run_smoke.sh"]
+env = { TORCH_DEVICE_BACKEND_AUTOLOAD = "0", STEWARD_PROFILE_PATH = "{root}/adapters/embodiments/generated/{body}.yaml", PYTHONPATH = "{root}/sources/SimplerEnv:{root}/sources/SimplerEnv/ManiSkill2_real2sim", KEY = "{key}", IDX = "{idx}", SX_STEP_COUNT = "all" }

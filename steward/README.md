@@ -62,6 +62,29 @@ AgileX preserves its arm posture until docking succeeds. Placement checks the re
 
 Passing `--misnames-config ''` disables name mappings. A switch to `phase0-misnamed` without a mapping is rejected, and the running world and later episodes retain the previous phase.
 
+## External benchmark scenarios
+
+Steward uses `--bench-root`, then `STEWARD_BENCH_ROOT`, then the mounted catalog at `/mnt/sfs_steward/steward-benchmarks`. Only select trusted installations because adapters run with your permissions. Without an installation, the same commands fetch versioned packages from `https://linxlab-research.com/steward_data/`. Listing loads only catalog metadata. A run downloads the requested World or the selected external benchmark's shared resources, which can span several gigabytes. External simulators require Linux, Bash and their native dependencies in the active Python environment.
+
+Downloads are checked against SHA-256 values shipped with Steward and cached under `$XDG_CACHE_HOME/steward/benchmarks` (default `~/.cache/steward/benchmarks`). Rerun the command after an interruption to reuse completed packages. A complete cache works offline. The optional open Worlds are available by name outside the frozen v1 split.
+
+```sh
+steward benchmark list
+steward up --scenario bench:puzzle-cat --split train
+steward up --scenario bench:open-fruit-sort
+steward benchmark list --split validation --benchmark robotwin
+steward up --scenario bench:robotwin --split validation --index 0
+steward up --scenario bench:steward --split test --all
+steward up --scenario bench:libero --bench-set task-id=2 --bench-set init=0
+steward up --scenario bench:libero --bench-mode ego --api-port 0 --segmentation-config ''
+```
+
+`--split train|validation|test` loads `config/benchmark-splits.v1.json`. Each collection targets 60%, 30% and 10% by scene, with VLABench reserved for testing. Use `steward` for the built-in collection. Copy the zero-based `index` from the filtered list or use `--all` to run the selection sequentially. The default is the first entry. Results record the manifest SHA-256. Split runs reject changes to fixed selectors. Unfiltered runs allow manual selection. These commands select episodes for execution and do not train a model.
+
+Each line from `list` shows one scenario, its selectors and missing paths. Run the default `smoke` check to test the simulator and robot interface without a model. `smoke_passed` only confirms that check. Use `serve` to expose the robot on loopback or `ego` to connect its Steward body and print the Ego API URL. Stop either with Ctrl+C. ALOHA supports only `smoke` and `serve`. With a matching body, configured Ego profile and model access, `agent` submits one instruction and reads the evaluator's boolean `success` from `eval.json`. Only a successful evaluation yields `passed`. The default 900-second `--bench-timeout` covers smoke or robot startup. Each launch prints its own directory under `<root>/batches/benchmarks` with `run.log` and `result.json`.
+
+To register another benchmark, install the adapter, Python environment and assets separately. Add a file in `scenarios/*.toml` with `version = 1` and a unique `[scene.NAME]` following the [13 examples](config/examples/benchmark-scenes.toml). Set `body`, `python`, `port` and `smoke`. Declare prerequisite paths in `requires` and selector defaults as strings in `params`. Command arrays and `env` can reference selectors and `{root}`, `{python}`, `{body}`. Commands run from the installation directory. Smoke receives `PORT`, `OUT`, `PYTHON` and `STEWARD_BODY`, exits zero and writes `{"pass":true}` to `$OUT/smoke.json` on success. The port command receives appended `--port` and `--out` arguments, prints `robot port up on 127.0.0.1:PORT` when ready and serves the matching `embodiment` at `/identity`. For agent runs, publish `lang` or `instruction` and the current verdict in `eval.json`.
+
 ## Merom house
 
 `merom-house` loads the bundled, optimized full-house layout from `phyagentos_assets_new`. Its environment uses metres and Z-up, with 132 fixed entities and 1,163 separate collision pieces: 105 objects, 15 walls and 12 floor sections. Object categories describe the furniture and contents; all imported bodies remain fixed. A Cobot Magic robot starts in the living room at `(1.7, 7.2, 0)` m, facing +Y toward the sofa. The ten doorways have 0.99–1.61 m of clear width, including baseboards. Wall sections and the lintel above each doorway are perceived separately so the navigation map preserves the opening. Original USD files and a USD decoder are not required.

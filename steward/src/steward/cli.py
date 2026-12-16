@@ -8,6 +8,7 @@
     steward cobot-ego                run the Cobot Magic twin's Ego Runtime + Ego API (+ its scripted mission)
     steward up                       run the world, and each robot's Ego Runtime in a process of its body's kind
     steward batch                    run dataset splits with bounded process concurrency
+    steward benchmark list           list external benchmark scenarios and their episode selectors
     steward demo                     scripted "cup to table" mission, checked against World State
     steward shuttle                  carry objects around table → cabinet → sideboard, step by step
     steward chores                   sort tableware, stack it on the sideboard, swap drawer contents; repeat
@@ -1032,9 +1033,15 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     from steward.batch import register_batch
     from steward.batch_ab import register_batch_ab
+    from steward.benchmark import add_list_options, add_options, list_scenarios, run_scenario
 
     register_batch(sub)
     register_batch_ab(sub)
+    catalog = sub.add_parser("benchmark", help="inspect external benchmark scenarios")
+    catalog.add_argument("action", choices=["list"])
+    catalog.add_argument("--bench-root", type=Path)
+    add_list_options(catalog)
+    catalog.set_defaults(fn=list_scenarios)
     usd = sub.add_parser("import-usd", help="import a USD robot and create an inspection scenario")
     usd.add_argument("source", help="USD file (.usd/.usda/.usdc/.usdz)")
     usd.add_argument("--name", default="usd-robot", help="new asset/scenario name")
@@ -1098,6 +1105,8 @@ def main(argv: list[str] | None = None) -> int:
                            help="Ego API of the robot, for robot tasks from the console chat")
         if name == "up":
             p.add_argument("--api-port", type=int, default=7420)
+            add_options(p)
+            p.set_defaults(scenario=None)
             p.add_argument("--batch-report", type=Path, help=argparse.SUPPRESS)
             p.add_argument("--dispatch-task", action=argparse.BooleanOptionalAction, default=True,
                            help="start the robot's Ego Harness on the scenario's task, in a new conversation, "
@@ -1168,6 +1177,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-check", action="store_true", help="only list the services, without contacting them")
     p.set_defaults(fn=cmd_services)
     args = parser.parse_args(argv)
+    if args.cmd == "up":
+        if args.scenario is None and not args.split:
+            args.scenario = "phase0-chores"
+        if args.scenario is None or args.scenario.startswith("bench:"):
+            return run_scenario(args)
+        if (args.bench_root or args.bench_set or args.bench_mode or args.bench_timeout is not None
+                or args.split or args.all or args.index is not None):
+            parser.error("benchmark options require --scenario bench:NAME")
     if getattr(args, "localization_experiment", False):
         args.odom_drift = args.apply_localization = True
     if getattr(args, "apply_localization", False) and args.localization_config is None:
