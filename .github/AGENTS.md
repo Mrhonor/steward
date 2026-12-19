@@ -1,6 +1,6 @@
 # AGENTS.md — GitHub Actions
 
-The [Steward CI server](../steward/ci/README.md) receives GitHub webhooks for pull requests targeting `master` and for the merge queue. It publishes the required `steward checks passed` commit status. Reserve that name for the server.
+The [Steward CI server](../steward/ci/README.md) receives GitHub webhooks for pull requests targeting `master` and for the merge queue. It publishes the required `steward checks passed` commit status. For PRs it also publishes `Steward extensions` as an optional status. Reserve both names for the server.
 
 Keep [ci-steward.yml](workflows/ci-steward.yml) manual-only. Its x86 reference run requires both core suites and the live SAM check to pass. Each core suite uses locked dependencies and pytest branch coverage, preserves failures through the log pipeline, and uploads its own JUnit, log, XML and HTML reports. The live SAM check uses the configured service and the Steward client. Extensions report separately.
 

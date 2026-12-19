@@ -152,7 +152,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Steward extensions
+          - name: Steward extensions (manual)
             harness: true
             selection: not (test_cobot_ego.py or test_chores.py or test_puzzle.py)
           - name: Steward extensions (chores and puzzles)

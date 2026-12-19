@@ -1,4 +1,4 @@
-"""One isolated ARM test container at a time. Only the worker may invoke Docker."""
+"""One isolated ARM test container at a time. Only the execution services may invoke Docker."""
 
 from http.client import HTTPException
 import logging
@@ -28,13 +28,39 @@ def docker(*args, timeout=30):
     return result.stdout.strip()
 
 
-def cleanup():
+def cleanup(name=NAME, label=LABEL):
     """Remove only the CI-owned container, including after a worker crash."""
-    ids = docker("ps", "-aq", "--filter", f"name=^/{NAME}$", "--filter", f"label={LABEL}")
+    ids = docker("ps", "-aq", "--filter", f"name=^/{name}$", "--filter", f"label={label}")
     if ids:
         docker("rm", "-f", ids.decode("ascii"))
-        if docker("ps", "-aq", "--filter", f"name=^/{NAME}$", "--filter", f"label={LABEL}"):
+        if docker("ps", "-aq", "--filter", f"name=^/{name}$", "--filter", f"label={label}"):
             raise RuntimeError("The CI container was not removed")
+
+
+def start_container(name, label, image, mounts, *args):
+    volumes = [arg for src, dst in mounts.items() for arg in
+               ("--mount", f"type=bind,src={src},dst={dst},readonly")]
+    docker("run", "-d", "--name", name, "--label", label, "--pull", "never",
+           "--runtime", "runc", "--network", "none", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges", "--user", "65534:65534",
+           "--pids-limit", "512", "--cpus", "8", "--memory", "16g",
+           "--memory-swap", "16g", "--read-only", "--tmpfs",
+           "/tmp:rw,nosuid,nodev,exec,size=8g,mode=1777", "--shm-size", "256m",
+           "--log-driver", "local", "--log-opt", "max-size=4m", "--log-opt", "max-file=1",
+           "--log-opt", "compress=false",
+           *volumes, image, *args)
+
+
+def download(sha, folder):
+    if not jobs.SHA.fullmatch(sha):
+        raise ValueError("Invalid commit")
+    archive = Path(folder) / "source.tar.gz"
+    url = f"https://codeload.github.com/{jobs.REPO}/tar.gz/{sha}"
+    subprocess.run(["/usr/bin/curl", "-fsS", "--http1.1", "--max-filesize", "419430400",
+                    "--connect-timeout", "15", "--max-time", "300", "--retry", "1",
+                    "--output", str(archive), url], check=True, timeout=620)
+    archive.chmod(0o444)
+    return archive
 
 
 def execute(row):
@@ -42,12 +68,7 @@ def execute(row):
     if not jobs.SHA.fullmatch(sha) or not jobs.JOB.fullmatch(job_id):
         raise ValueError("invalid queue entry")
     with tempfile.TemporaryDirectory(dir=WORK) as folder:
-        archive = Path(folder) / "source.tar.gz"
-        url = f"https://codeload.github.com/{jobs.REPO}/tar.gz/{sha}"
-        subprocess.run(["/usr/bin/curl", "-fsS", "--http1.1", "--max-filesize", "419430400",
-                        "--connect-timeout", "15", "--max-time", "300", "--retry", "1",
-                        "--output", str(archive), url], check=True, timeout=620)
-        archive.chmod(0o444)
+        archive = download(sha, folder)
         response = Path(folder) / "sam.json"
         try:
             sam.fetch(response)
@@ -56,16 +77,7 @@ def execute(row):
             return "error", "Live SAM unavailable. Check the segmentation service"
         response.chmod(0o444)
         try:
-            docker("run", "-d", "--name", NAME, "--label", LABEL, "--pull", "never",
-                   "--runtime", "runc", "--network", "none", "--cap-drop", "ALL",
-                   "--security-opt", "no-new-privileges", "--user", "65534:65534",
-                   "--pids-limit", "512", "--cpus", "8", "--memory", "16g",
-                   "--memory-swap", "16g", "--read-only", "--tmpfs",
-                   "/tmp:rw,nosuid,nodev,exec,size=8g,mode=1777", "--shm-size", "256m",
-                   "--log-driver", "local", "--log-opt", "max-size=4m", "--log-opt", "max-file=1",
-                   "--log-opt", "compress=false",
-                   "--mount", f"type=bind,src={archive},dst=/source.tar.gz,readonly",
-                   "--mount", f"type=bind,src={response},dst=/sam.json,readonly", IMAGE)
+            start_container(NAME, LABEL, IMAGE, {archive: "/source.tar.gz", response: "/sam.json"})
             remaining = row["created"] + jobs.MAX_AGE - time.time()
             code = int(docker("wait", NAME, timeout=max(1, min(7200, remaining))))
             (WORK / (job_id + ".log")).write_bytes(docker("logs", NAME) + b"\n")

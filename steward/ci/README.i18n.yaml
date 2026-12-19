@@ -8,9 +8,12 @@
 /steward-ci-server/connect-the-repository:
   en: 0a3ffd55e25ae655
   zh: 93d46ef7eef84a21
+/steward-ci-server/optional-live-validation:
+  en: a7ca33680066d5f1
+  zh: 192bf75e1ae057df
 /steward-ci-server/execution-and-recovery:
-  en: ec917df6c9e201dd
-  zh: d015f87e0906d59e
+  en: 993d704598ca8017
+  zh: 6ea95b89ea9a00f7
 /steward-ci-server/server-maintenance:
-  en: 78005574015bccae
-  zh: 78b15007eaba778d
+  en: 674fba0ad8fa2ef4
+  zh: f6e24d9e32310834

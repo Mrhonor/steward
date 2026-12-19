@@ -98,4 +98,10 @@ def create_app(secret=None):
             abort(404)
         return jobs.get(job_id) or abort(404)
 
+    @app.get("/jobs/<job_id>/extensions")
+    def extensions(job_id):
+        if not jobs.JOB.fullmatch(job_id):
+            abort(404)
+        return jobs.extension_result(job_id) or abort(404)
+
     return app
