@@ -32,7 +32,8 @@ def episode(archive, key, job, group, index):
                   DATA / "bench": "/home/steward-benchmarks", DATA / "packages": "/packages"}
         with relay.serve(bridge / "api.sock", key) as usage:
             try:
-                worker.start_container(NAME, LABEL, IMAGE, mounts, group, str(index))
+                args = ["--bench-set", f"seed={cases.KITCHENS[index]}"] if group == "robocasa" else []
+                worker.start_container(NAME, LABEL, IMAGE, mounts, group, str(index), *args)
                 try:
                     code = int(worker.docker("wait", NAME, timeout=540))
                 except subprocess.TimeoutExpired:
@@ -58,6 +59,8 @@ def run_matrix(row, key, archive, results):
     for group, entries in cases.CASES.items():
         for index, task in entries.items():
             result = {"benchmark": group, "index": index, "task": task}
+            if group == "robocasa":
+                result["seed"] = cases.KITCHENS[index]
             try:
                 code, counts = episode(archive, key, row["id"], group, index)
                 result.update(counts, status=classify(code, counts))

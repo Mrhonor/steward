@@ -14,7 +14,15 @@ If you enable a merge queue, first configure a [GitHub App webhook](https://docs
 
 ## Optional live validation
 
-For each signed PR delivery, [Steward extensions](optional.py) runs [18 validation cases](cases.py) independently of the required check. Keep `Steward extensions` optional in branch protection. It uses the v2 validation partition, with zero-based indices 0, 1, 2, 5, 6, 7 for RoboTwin, 0, 6, 21, 22, 24, 25 for LIBERO and 6, 9, 11, 23, 50, 52 for RoboCasa. Review both the selectors and the pinned digest before changing the partition.
+For each signed PR delivery, [Steward extensions](optional.py) runs [18 validation cases](cases.py) independently of the required check. Keep `Steward extensions` optional in branch protection.
+
+Using [Steward’s scene labels](../src/steward/world/scene_taxonomy.json), these cases cover all 11 task types present across the three v2 validation groups. The worker checks the split digest, task identifiers and coverage before each episode. Indices start at zero.
+
+| Benchmark | Validation indices | Coverage |
+| --- | --- | --- |
+| RoboTwin | 0, 1, 2, 3, 6, 7 | Press a bell, hand over a microphone, lift two bottles, arrange a meal, match a mouse to its pad and shake a bottle. These cover all five task types. |
+| LIBERO | 1, 10, 11, 21, 22, 24 | Move two moka pots, store butter and close a drawer, lift a pan onto a cabinet, turn on a stove, select milk and locate a bowl between objects. Six task types span all five suites. |
+| RoboCasa | 6, 9, 11, 16, 41, 48 | Select a measuring cup, close a fridge drawer, serve a mug, wash produce, use a spatula and slide an oven rack. Six areas use distinct kitchen layouts with seeds 0, 1, 6, 10, 2, 4 in order. |
 
 On the server, run `sudo python3 /opt/steward-ci/configure_status.py --deepseek` in a private terminal and enter a dedicated DeepSeek API key. This restarts the optional service. A missing key produces an extension error. Update or reopen the PR after setup. PRs from forks can incur API charges. Each case allows up to eight DeepSeek requests with at most 4096 output tokens each and 24 SAM requests. Set a spending limit for this credential.
 

@@ -44,6 +44,35 @@ class ExtensionsTests(unittest.TestCase):
             with patch.dict(cases.CASES["robotwin"], {0: "different"}), self.assertRaises(ValueError):
                 cases.validate(raw)
 
+    def test_coverage_rejects_repeated_skills_areas_or_seeds(self):
+        labels, groups = [], {}
+        for group, entries in cases.CASES.items():
+            rows = [None] * (max(entries) + 1)
+            for index, task in entries.items():
+                rows[index] = [len(labels), 0]
+                labels.append(dict(template=f"{group}/{task}", task=len(labels), zone=index))
+            groups[group] = {"validation": rows}
+        taxonomy = dict(revision=cases.REVISION, groups=groups, labels=labels)
+        cases.validate_coverage(taxonomy)
+        with patch.dict(labels[-1], task=labels[-2]["task"]), self.assertRaises(ValueError):
+            cases.validate_coverage(taxonomy)
+        with patch.dict(labels[-1], zone=labels[-2]["zone"]), self.assertRaises(ValueError):
+            cases.validate_coverage(taxonomy)
+        with patch.dict(cases.KITCHENS, {9: cases.KITCHENS[6]}), self.assertRaises(ValueError):
+            cases.validate_coverage(taxonomy)
+        with patch.dict(labels[0], template="different"), self.assertRaises(ValueError):
+            cases.validate_coverage(taxonomy)
+
+    def test_kitchen_seed_must_match_the_reviewed_episode(self):
+        params = dict(task="PressChicken", split="pretrain", seed="2")
+        result = dict(mode="agent", scenario="bench:robocasa", split="validation", splitVersion="v2",
+                      index=41, params=params, manifestSha256=cases.REVISION,
+                      status="incomplete", eval={"success": False})
+        self.assertEqual(cases.outcome("robocasa", 41, result), 10)
+        params["seed"] = "0"
+        with self.assertRaises(ValueError):
+            cases.outcome("robocasa", 41, result)
+
     def test_score_requires_exact_episode_and_official_result(self):
         result = dict(mode="agent", scenario="bench:libero", split="validation", splitVersion="v2",
                       index=24, params={"suite": "libero_spatial", "task-id": "0", "init": "0"},
