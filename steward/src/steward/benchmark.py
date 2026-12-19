@@ -19,7 +19,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.request import urlopen
 
-from steward.benchmark_download import DownloadCache, DownloadError, installation
+from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation
 from steward.net import HttpError
 
 SPLITS = ("train", "validation", "test")
@@ -42,13 +42,20 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--bench-set", action="append", metavar="NAME=VALUE", help="override an episode selector")
     group.add_argument("--bench-timeout", type=int, help="startup or smoke timeout in seconds (default 900)")
     group.add_argument("--split", choices=SPLITS, help="select a benchmark partition")
+    _version_option(group)
     select = group.add_mutually_exclusive_group()
     select.add_argument("--index", type=int, help="zero-based scene within this benchmark and split (default 0)")
     select.add_argument("--all", action="store_true", help="run all selected split entries sequentially")
 
 
+def _version_option(parser):
+    parser.add_argument("--split-version", choices=tuple(SPLIT_PATHS),
+                        help="partition for --split (default v2, or v1 for v1-only installations)")
+
+
 def add_list_options(parser: argparse.ArgumentParser) -> None:
     """Allow listing the exact selectors used by a split run."""
+    _version_option(parser)
     parser.add_argument("--split", choices=SPLITS)
     parser.add_argument("--benchmark", help="benchmark name, or steward for the built-in collection")
 
@@ -57,10 +64,13 @@ def _catalog(args):
     path = args.bench_root or installation()
     cache = None if path else DownloadCache()
     root = cache.root if cache else Path(path).resolve()
-    catalogs = cache.catalog(args.split) if cache else sorted((root / "scenarios").glob("*.toml"))
+    version = getattr(args, "split_version", None)
+    if version and not args.split:
+        raise BenchmarkError("--split-version requires --split")
+    catalogs = cache.catalog(args.split, version) if cache else sorted((root / "scenarios").glob("*.toml"))
     scenes = {}
     for file in catalogs:
-        # The optional open collection postdates the frozen v1 partition.
+        # Open variants do not have independent split assignments.
         if args.split and file.name == "steward-open.toml":
             continue
         with file.open("rb") as stream:
@@ -109,7 +119,8 @@ def list_scenarios(args) -> int:
     try:
         root, scenes, cache = _catalog(args)
         if args.split:
-            rows = _select(root, scenes, args.split, args.benchmark)
+            rows = _select(root, scenes, args.split, args.benchmark,
+                           cache.split_version if cache else args.split_version)
             missing = {}
             for row in rows:
                 name = row["scenario"].removeprefix("bench:")
@@ -142,27 +153,56 @@ def _parameters(spec, overrides):
     return params
 
 
-def _select(root, scenes, split, benchmark):
-    """Validate the whole partition before returning any scene, including held-out selectors."""
-    path = root / "config/benchmark-splits.v1.json"
+def _roles(data, groups, scenes):
+    """Check exclusive collection roles before reading any split selectors."""
+    if "steward" in scenes:
+        raise BenchmarkError("steward is reserved for the built-in collection")
+    if data["version"] == 1:
+        holdout = data.get("holdout")
+        if not isinstance(holdout, str) or holdout not in groups or holdout == "steward":
+            raise BenchmarkError("expected one external holdout")
+        return {holdout}, set(), set()
+
+    def names(role):
+        entries = data.get(role)
+        if (not isinstance(entries, list)
+                or any(not isinstance(n, str) or n not in groups or n not in scenes for n in entries)
+                or len(set(entries)) != len(entries)):
+            raise BenchmarkError(f"invalid {role} in v2 split manifest")
+        return set(entries)
+
+    holdouts, archived, ports = names("holdouts"), names("archived"), names("port_only")
+    if holdouts & archived or holdouts & ports or archived & ports:
+        raise BenchmarkError("a benchmark cannot have multiple split roles")
+    if ports != {name for name, spec in scenes.items() if spec.get("port_only")}:
+        raise BenchmarkError("port_only must match the adapter catalog")
+    return holdouts, archived, ports
+
+
+def _select(root, scenes, split, benchmark, version=None):
+    """Validate every collection before returning any row, even for a single index."""
+    if version is None:
+        version = "v2" if os.path.lexists(root / SPLIT_PATHS["v2"]) else "v1"
+    path = root / SPLIT_PATHS[version]
     raw = path.read_bytes()
     data = json.loads(raw)
-    if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
-            or not isinstance(data.get("benchmarks"), dict) or not isinstance(data.get("holdout"), str)):
+    if (not isinstance(data, dict) or type(data.get("version")) is not int or f"v{data['version']}" != version
+            or not isinstance(data.get("benchmarks"), dict)):
         raise BenchmarkError(f"invalid benchmark split manifest: {path}")
-    groups, holdout = data["benchmarks"], data["holdout"]
-    if holdout not in groups or holdout == "steward" or "steward" in scenes:
-        raise BenchmarkError("expected one external holdout and a reserved steward collection")
+    groups = data["benchmarks"]
+    holdouts, archived, ports = _roles(data, groups, scenes)
     digest = hashlib.sha256(raw).hexdigest()
+    test_only = holdouts | ports
     seen, covered, rows = set(), set(), []
     for group, partitions in groups.items():
         if not isinstance(partitions, dict) or set(partitions) != set(SPLITS):
             raise BenchmarkError(f"expected train, validation and test arrays for {group}")
         for label in SPLITS:
             entries = partitions[label]
-            reserved = group == holdout and label != "test"
-            if not isinstance(entries, list) or bool(entries) == reserved:
-                raise BenchmarkError(f"invalid {label} partition for {group}, holdout is {holdout}")
+            empty = (group in archived or (group in test_only and label != "test")
+                     or (version == "v2" and group == "libero" and label == "test"))
+            if not isinstance(entries, list) or bool(entries) == empty:
+                raise BenchmarkError(f"invalid {label} partition for {group} in {version}")
             for index, entry in enumerate(entries):
                 if not isinstance(entry, dict) or not all(isinstance(v, str) for v in entry.values()):
                     raise BenchmarkError(f"invalid scene in {group}/{label}/{index}")
@@ -179,19 +219,25 @@ def _select(root, scenes, split, benchmark):
                 covered.add(name)
                 if (split is None or label == split) and benchmark in (None, group, name):
                     rows.append({"scenario": "bench:" + name, "benchmark": group, "split": label,
-                                 "holdout": group == holdout, "index": index, "params": params,
+                                 "splitVersion": version, "holdout": group in holdouts,
+                                 "index": index, "params": params,
                                  "fixed": sorted(fixed), "manifestSha256": digest})
-    if missing := scenes.keys() - covered:
+    if missing := scenes.keys() - covered - archived:
         raise BenchmarkError(f"unassigned benchmark scenes: {', '.join(sorted(missing))}")
     if not rows:
-        raise BenchmarkError(f"no scenes for {benchmark!r} in {split}, holdout {holdout} is test-only")
+        reason = ""
+        if benchmark in archived:
+            reason = " (archived)"
+        elif benchmark in test_only:
+            reason = " (test-only)"
+        raise BenchmarkError(f"no scenes for {benchmark!r} in {version}/{split}{reason}")
     return rows
 
 
 def console_catalog():
     """List validated split selectors and unpartitioned Worlds without installing simulator assets."""
     root, scenes, cache = _catalog(argparse.Namespace(bench_root=None, split=True))
-    rows = _select(root, scenes, None, None)
+    rows = _select(root, scenes, None, None, cache.split_version if cache else None)
     groups = {}
     for row in rows:
         group = row["benchmark"]
@@ -377,7 +423,11 @@ def run_scenario(args) -> int:
         name = args.scenario.removeprefix("bench:") if args.scenario else None
         mode = args.bench_mode or "smoke"
         if args.split:
-            rows = _select(root, scenes, args.split, name)
+            rows = _select(root, scenes, args.split, name, cache.split_version if cache else args.split_version)
+            if args.all and name is None and mode == "agent" and rows[0]["splitVersion"] == "v2":
+                rows = [row for row in rows if not scenes[row["scenario"].removeprefix("bench:")].get("port_only")]
+                if not rows:
+                    raise BenchmarkError("no agent-enabled episodes in this split")
             if not args.all:
                 if name is None:
                     raise BenchmarkError("select --scenario bench:NAME or use --all")
@@ -431,7 +481,8 @@ def run_scenario(args) -> int:
                 return status
             failed += status != 0
         if args.split:
-            summary = {"split": args.split, "total": len(rows), "failed": failed,
+            summary = {"split": args.split, "splitVersion": rows[0]["splitVersion"],
+                       "total": len(rows), "failed": failed,
                        "manifestSha256": rows[0]["manifestSha256"]}
             (runs / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(summary))

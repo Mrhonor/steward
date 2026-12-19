@@ -279,6 +279,18 @@ class MemoryFractionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     worker.memory_fraction()
 
+    def test_batch_budget_respects_the_worker_quota_and_explicit_limit(self):
+        npu = SimpleNamespace(get_device_properties=lambda _: SimpleNamespace(total_memory=64 * 1024**3))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("STEWARD_NPU_HBM_BUDGET_MB", None)
+            self.assertEqual(worker.batch_budget_bytes(npu, 0.4), int(0.4 * 64 * 1024**3))
+            os.environ["STEWARD_NPU_HBM_BUDGET_MB"] = "7680"
+            self.assertEqual(worker.batch_budget_bytes(npu, 0.4), 7680 * 1024**2)
+            self.assertEqual(worker.batch_budget_bytes(npu, 0.0625), 4 * 1024**3)
+            os.environ["STEWARD_NPU_HBM_BUDGET_MB"] = "0"
+            with self.assertRaises(ValueError):
+                worker.batch_budget_bytes(npu, 0.4)
+
     def test_pinned_fraction_survives_renderer_setting(self):
         calls = []
         npu = SimpleNamespace(set_per_process_memory_fraction=lambda fraction, device: calls.append((fraction, device)))

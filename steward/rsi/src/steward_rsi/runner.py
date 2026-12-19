@@ -27,6 +27,7 @@ from pathlib import Path
 
 from .config import Config
 from .openai_bridge import install_harness_model_patch
+from .world_icl.inference import Guidance, InferenceMemory, set_episode_context
 
 SCENARIO = "toy-assembly"
 PORT_STRIDE = 10
@@ -107,10 +108,12 @@ class EpisodePlan:
     up_cmd: list[str]
     task_file: Path
     harness_patch: str = ""  # home-level cordis.patch.yml written into the per-episode Harness copy
+    guidance: Guidance | None = None
 
     def to_dict(self) -> dict:
         """JSON-ready plan with secret-looking environment values redacted."""
         d = dataclasses.asdict(self)
+        d.pop("guidance")
         d["env_set"] = masked_env(self.env_set)
         return json.loads(json.dumps(d, default=str))
 
@@ -129,7 +132,9 @@ def device_env(cfg: Config, device: int) -> dict[str, str]:
 def plan(cfg: Config, round_dir: Path) -> list[EpisodePlan]:
     m = cfg.machine
     slots = len(m.devices) * m.episodes_per_device
-    plans = []
+    plans: list[EpisodePlan] = []
+    memory = InferenceMemory.load(cfg)
+    guidance = memory.select("toy_assembly", cfg.task.task_file.read_text(encoding="utf-8")) if memory else None
     for index, seed in enumerate(cfg.task.seeds):
         slot = index % slots
         device = m.devices[slot // m.episodes_per_device]
@@ -157,7 +162,8 @@ def plan(cfg: Config, round_dir: Path) -> list[EpisodePlan]:
             up += ["--segmentation-config", m.segmentation_configs[m.devices.index(device)]]
         plans.append(EpisodePlan(index=index, slot=slot, device=device, seed=seed, dir=ep_dir, root=root,
                                  harness_home=harness, ports=ports, env_set=env, env_unset=unset,
-                                 build_cmd=[*py, "build-toy-assembly"], up_cmd=up, task_file=cfg.task.task_file))
+                                 build_cmd=[*py, "build-toy-assembly"], up_cmd=up, task_file=cfg.task.task_file,
+                                 guidance=guidance))
     return plans
 
 
@@ -230,6 +236,7 @@ def stop_group(proc: subprocess.Popen, grace_s: float = STOP_GRACE_S) -> str:
 class Episode:
     def __init__(self, cfg: Config, p: EpisodePlan, recorder: Recorder, stop: threading.Event):
         self.cfg, self.p, self.recorder, self.stop = cfg, p, recorder, stop
+        self.guidance_path: Path | None = None
         self.meta: dict = {"seed": p.seed, "task": cfg.task.name, "device": p.device, "slot": p.slot,
                            "ports": p.ports, "startStateDir": str(cfg.task.start_state_dir or "") or None,
                            "backend": cfg.machine.backend, "wallLimitS": cfg.machine.wall_minutes * 60}
@@ -244,6 +251,7 @@ class Episode:
         env.update(self.p.env_set)
         for key in self.p.env_unset:
             env.pop(key, None)
+        set_episode_context(env, self.guidance_path)
         return env
 
     def spawn(self, cmd: list[str], log_name: str, role: str) -> subprocess.Popen:
@@ -279,6 +287,8 @@ class Episode:
     def run(self):
         p = self.p
         (p.dir / "logs").mkdir(parents=True, exist_ok=True)
+        if p.guidance:
+            self.guidance_path = p.guidance.save(p.dir, via_bridge=bool(p.harness_patch))
         self.save_meta(status="starting", startedAt=time.time())
         if self.cfg.run.isolate_harness:
             template = self.cfg.run.robot_harness_template

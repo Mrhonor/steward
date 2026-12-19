@@ -46,8 +46,8 @@ def memory_fraction():
 def pin_memory_fraction(npu, fraction, device=0):
     """Set ``fraction`` on ``device`` and make later ``set_per_process_memory_fraction`` calls keep it.
 
-    The T2 ``Renderer`` constructor sets 8/64 of the card, which is too small for large textured
-    scenes; ``npu`` is the ``torch.npu`` module.
+    Large textured scenes may need more than the standalone renderer's default budget.
+    ``npu`` is the ``torch.npu`` module.
     """
     setter = npu.set_per_process_memory_fraction
     setter(fraction, device)
@@ -58,6 +58,17 @@ def pin_memory_fraction(npu, fraction, device=0):
     npu.set_per_process_memory_fraction = keep
 
 
+def batch_budget_bytes(npu, fraction):
+    """Limit MuJoCo batch preflight to the worker quota and any smaller explicit HBM cap."""
+    quota = int(npu.get_device_properties(0).total_memory * fraction)
+    cap = os.environ.get("STEWARD_NPU_HBM_BUDGET_MB")
+    if cap is None:
+        return quota
+    if int(cap) <= 0:
+        raise ValueError("STEWARD_NPU_HBM_BUDGET_MB must be positive")
+    return min(quota, int(cap) * 1024**2)
+
+
 def main():
     started = time.perf_counter()
     sys.path.insert(0, str(paths.t2_source_dir()))
@@ -65,7 +76,9 @@ def main():
     import torch_npu  # noqa: F401
 
     torch.npu.set_device(0)
-    pin_memory_fraction(torch.npu, memory_fraction())
+    fraction = memory_fraction()
+    pin_memory_fraction(torch.npu, fraction)
+    budget = batch_budget_bytes(torch.npu, fraction)
     from proxy2real_render.pipeline import Renderer
     from proxy2real_render.scene import CameraView, Frame, pose7_to_mat
 
@@ -86,7 +99,8 @@ def main():
                 reply = {"ok": True, "timing": {"worker_import_s": imported}}
             elif message["op"] == "load":
                 if message["key"] not in scenes:
-                    shim = SimpleNamespace(benchmark="steward", geometry=Path(message["pack"]),
+                    shim = SimpleNamespace(benchmark="steward", hbm_budget_bytes=budget,
+                                           geometry=Path(message["pack"]),
                                            scene=Path(message["texpack"]), texture_store=None,
                                            poses=np.zeros((1, int(message["entities"]), 7)))
                     renderer = Renderer(shim, vendor)

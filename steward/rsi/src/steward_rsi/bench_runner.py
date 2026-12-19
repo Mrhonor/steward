@@ -32,6 +32,7 @@ from .config import Config, resolve_controller_key
 from .openai_bridge import (CONTROLLER_KEY_ENV, PROXY_PLACEHOLDER_KEY, BridgeConfig, OpenAIBridgeServer,
                             harness_model_patch)
 from .runner import PORT_STRIDE, check_round_dir, device_env, masked_env, stop_group
+from .world_icl.inference import Guidance, InferenceMemory, set_episode_context
 
 
 @dataclasses.dataclass
@@ -134,7 +135,7 @@ def dry_run_benchmark_text(cfg: Config, plans: list[BenchmarkEpisodePlan]) -> st
 
 
 def _run_one(cfg: Config, p: BenchmarkEpisodePlan, stop_event: threading.Event,
-             pids_file: Path, pids_lock: threading.Lock) -> dict:
+             pids_file: Path, pids_lock: threading.Lock, *, guidance: Guidance | None = None) -> dict:
     t0 = time.monotonic()
     p.dir.mkdir(parents=True, exist_ok=True)
     (p.dir / "logs").mkdir(exist_ok=True)
@@ -142,6 +143,8 @@ def _run_one(cfg: Config, p: BenchmarkEpisodePlan, stop_event: threading.Event,
     log_path = p.dir / "logs" / "runner.log"
     env = dict(os.environ)
     env.update(p.env_set)
+    path = guidance.save(p.dir, via_bridge=cfg.controller.provider == "openai_compat") if guidance else None
+    set_episode_context(env, path)
 
     bridge: OpenAIBridgeServer | None = None
     if cfg.controller.provider == "openai_compat":
@@ -154,6 +157,7 @@ def _run_one(cfg: Config, p: BenchmarkEpisodePlan, stop_event: threading.Event,
             reasoning_effort=cfg.controller.reasoning_effort,
             timeout_s=cfg.controller.timeout_s,
             trace_path=trace_path,
+            **(guidance.bridge_options() if guidance else {}),
         )).start()
         patch_path = p.dir / "controller_patch.yml"
         patch_path.write_text(harness_model_patch(bridge.base_url, cfg.controller.model,
@@ -226,6 +230,7 @@ def _run_one(cfg: Config, p: BenchmarkEpisodePlan, stop_event: threading.Event,
 def execute_benchmark(cfg: Config, plans: list[BenchmarkEpisodePlan], round_dir: Path) -> list[dict]:
     """Run all planned benchmark episodes respecting per-device concurrency and wall limits."""
     check_round_dir(round_dir)
+    memory = InferenceMemory.load(cfg)
     round_dir.mkdir(parents=True, exist_ok=True)
     (round_dir / "plan.json").write_text(
         json.dumps([p.to_dict() for p in plans], indent=1) + "\n", encoding="utf-8"
@@ -253,7 +258,9 @@ def execute_benchmark(cfg: Config, plans: list[BenchmarkEpisodePlan], round_dir:
             for ep in slot_plans:
                 if stop_event.is_set():
                     break
-                out.append(_run_one(cfg, ep, stop_event, pids_file, pids_lock))
+                instruction = ep.env_set.get("STEWARD_RSI_INSTRUCTION") or ep.task
+                guidance = memory.select(ep.benchmark, instruction) if memory else None
+                out.append(_run_one(cfg, ep, stop_event, pids_file, pids_lock, guidance=guidance))
             return out
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, slots)) as pool:

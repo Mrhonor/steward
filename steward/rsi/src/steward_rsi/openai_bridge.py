@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .providers import redact
+from .world_icl.schema import extract_citations
 
 TRACE_FORMAT = "openai-incremental-1"
 CONTROLLER_KEY_ENV = "STEWARD_RSI_CONTROLLER_KEY"
@@ -60,6 +61,35 @@ def _canon(obj) -> str:
 
 def _digest(obj) -> str:
     return hashlib.sha256(_canon(obj).encode("utf-8")).hexdigest()[:16]
+
+
+def apply_system_overlay(messages: list[dict], overlay: str) -> list[dict]:
+    """Append ``overlay`` deterministically to ``messages[0]`` (system prompt) without mutating inputs.
+
+    Keeping the exact same overlay appended at ``messages[0]`` on every turn preserves
+    OpenAI/DeepSeek prompt-prefix caching across the entire episode.
+    """
+    clean = (overlay or "").strip()
+    if not clean:
+        return list(messages)
+    out = [dict(m) if isinstance(m, dict) else m for m in messages]
+    if out and isinstance(out[0], dict) and out[0].get("role") == "system":
+        first = dict(out[0])
+        content = first.get("content")
+        if isinstance(content, str):
+            if clean not in content:
+                first["content"] = f"{content}\n\n{clean}" if content.strip() else clean
+        elif isinstance(content, list):
+            blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+            already = any(isinstance(b, dict) and isinstance(b.get("text"), str) and clean in b["text"] for b in blocks)
+            if not already:
+                blocks.append({"type": "text", "text": clean})
+            first["content"] = blocks
+        else:
+            first["content"] = clean
+        out[0] = first
+        return out
+    return [{"role": "system", "content": clean}, *out]
 
 
 class StreamAssembler:
@@ -131,12 +161,16 @@ class StreamAssembler:
 class TraceWriter:
     """Append incremental trace rows; thread-safe, one row per completed call."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, world_icl_version: int | None = None,
+                 world_icl_ids: tuple[str, ...] = (), world_icl_library_version: int | None = None):
         self.path = path
         self._lock = threading.Lock()
         self._prev_digests: list[str] = []
         self._prev_tools: str | None = None
         self._turn = 0
+        self._world_icl_version = world_icl_version
+        self._world_icl_library_version = world_icl_library_version
+        self._world_icl_ids = set(world_icl_ids) if world_icl_ids else None
 
     def record(self, request: dict, assistant: dict | None, *, status: int, elapsed_s: float,
                model: str | None, finish_reason: str | None, usage: dict | None) -> None:
@@ -144,6 +178,10 @@ class TraceWriter:
         digests = [_digest(m) for m in messages]
         tools = request.get("tools")
         tools_key = _digest(tools) if tools is not None else None
+        cited_ids: list[str] = []
+        if isinstance(assistant, dict) and self._world_icl_ids:
+            atext = str(assistant.get("content") or "")
+            cited_ids = extract_citations(atext, self._world_icl_ids)
         with self._lock:
             n = len(self._prev_digests)
             prefix_len = n if n and digests[:n] == self._prev_digests else 0
@@ -160,6 +198,14 @@ class TraceWriter:
                 "finish_reason": finish_reason,
                 "usage": usage,
             }
+            if self._world_icl_version is not None and self._turn == 0:
+                row["world_icl_version"] = self._world_icl_version
+                if self._world_icl_library_version is not None:
+                    row["world_icl_library_version"] = self._world_icl_library_version
+                if self._world_icl_ids:
+                    row["world_icl_ids"] = sorted(self._world_icl_ids)
+            if cited_ids:
+                row["cited_ids"] = cited_ids
             if self._turn == 0 or tools_key != self._prev_tools:
                 row["tools"] = tools
             self._turn += 1
@@ -208,6 +254,10 @@ class BridgeConfig:
     timeout_s: float = 300.0
     trace_path: Path | None = None
     extra_headers: dict[str, str] | None = None
+    system_overlay: str = ""
+    world_icl_version: int | None = None
+    world_icl_library_version: int | None = None
+    world_icl_ids: tuple[str, ...] = ()
 
 
 class OpenAIBridgeServer:
@@ -217,7 +267,12 @@ class OpenAIBridgeServer:
                  transport: Transport = _default_transport):
         self.cfg = cfg
         self.transport = transport
-        self.trace = TraceWriter(cfg.trace_path) if cfg.trace_path is not None else None
+        self.trace = (
+            TraceWriter(cfg.trace_path, world_icl_version=cfg.world_icl_version, world_icl_ids=cfg.world_icl_ids,
+                        world_icl_library_version=cfg.world_icl_library_version)
+            if cfg.trace_path is not None
+            else None
+        )
         self._server = ThreadingHTTPServer((host, port), self._make_handler())
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -314,6 +369,8 @@ class OpenAIBridgeServer:
                     payload["model"] = bridge.cfg.model
                 if bridge.cfg.reasoning_effort:
                     payload["reasoning_effort"] = bridge.cfg.reasoning_effort
+                if bridge.cfg.system_overlay and isinstance(payload.get("messages"), list):
+                    payload["messages"] = apply_system_overlay(payload["messages"], bridge.cfg.system_overlay)
                 stream = bool(payload.get("stream"))
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 t0 = time.monotonic()

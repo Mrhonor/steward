@@ -45,6 +45,94 @@ def partitions(catalog):
     return path
 
 
+@pytest.fixture
+def v2(partitions):
+    path = partitions.with_name("benchmark-splits.v2.json")
+    data = json.loads(partitions.read_bytes())
+    data.update(version=2, holdouts=[data.pop("holdout"), "other"], archived=["old"], port_only=["port"])
+    groups = data["benchmarks"]
+    groups["libero"] = {"train": [{"task": "pick"}], "validation": [{"task": "place"}], "test": []}
+    groups["old"] = {"train": [], "validation": [], "test": []}
+    groups["other"] = {"train": [], "validation": [], "test": [{"task": "hold"}]}
+    groups["port"] = {"train": [], "validation": [], "test": [{"task": "inspect"}]}
+    groups["custom"]["train"].reverse()
+    catalog = path.parents[1] / "scenarios/custom.toml"
+    scene = catalog.read_text().split("[scene.secret]")[1]
+    with catalog.open("a") as file:
+        for name in ("libero", "old", "other", "port"):
+            file.write(f"[scene.{name}]" + scene)
+        file.write("port_only = true\n")
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_mounted_default_uses_v2_and_validates_roles_before_listing(v2, capsys):
+    assert main(["benchmark", "list", "--split", "test"]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {r["benchmark"] for r in rows if r["holdout"]} == {"secret", "other"}
+    assert {r["benchmark"] for r in rows} == {"custom", "secret", "other", "port"}
+    assert all(r["splitVersion"] == "v2" for r in rows)
+    catalog = benchmark.console_catalog()
+    assert catalog["revision"] == rows[0]["manifestSha256"]
+    assert "old" not in catalog["groups"]
+    assert catalog["groups"]["port"]["portOnly"]
+    assert set(catalog["groups"]["libero"]["splits"]) == {"train", "validation"}
+    assert catalog["groups"]["custom"]["splits"]["train"][0]["params"]["task"] == "lift"
+    assert main(["up", "--split", "train", "--scenario", "bench:other"]) == 2
+    assert main(["up", "--split", "test", "--scenario", "bench:old"]) == 2
+    assert main(["up", "--split", "test", "--scenario", "bench:port", "--bench-mode", "agent"]) == 2
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.update(version=1),
+    lambda s: s.update(holdouts=["secret", "old"]),
+    lambda s: s.update(archived=["unknown"]),
+    lambda s: s.update(holdouts=["other", "secret", "secret"]),
+    lambda s: s.update(port_only=[]),
+    lambda s: s["benchmarks"]["secret"]["validation"].append({"task": "leak"}),
+    lambda s: s["benchmarks"]["old"]["test"].append({"task": "archived"}),
+    lambda s: s["benchmarks"]["port"]["train"].append({"task": "learn"}),
+    lambda s: s["benchmarks"]["other"]["test"].clear(),
+    lambda s: s["benchmarks"]["custom"]["test"].clear(),
+    lambda s: s["benchmarks"]["libero"]["validation"].append({"task": "pick"}),
+])
+def test_invalid_v2_never_falls_back_to_installed_v1(v2, change):
+    data = json.loads(v2.read_bytes())
+    change(data)
+    v2.write_text(json.dumps(data))
+    assert main(["benchmark", "list", "--split", "train", "--benchmark", "custom"]) == 2
+
+
+def test_agent_batch_omits_only_the_v2_port_collection(v2, tmp_path, monkeypatch):
+    original = benchmark._catalog
+
+    def catalog(args):
+        root, scenes, _ = original(args)
+        return root, scenes, SimpleNamespace(split_version="v2", pins={"groups": {}}, prepare=lambda name: None)
+
+    calls = []
+
+    def record(args, root, spec, out, result):
+        calls.append(result["benchmark"])
+        return 0
+
+    monkeypatch.setattr(benchmark, "_catalog", catalog)
+    monkeypatch.setattr(benchmark, "_run_one", record)
+    args = ["--root", str(tmp_path), "up", "--split", "test", "--all", "--bench-mode"]
+    assert main([*args, "agent"]) == 0
+    assert calls == ["custom", "secret", "other"]
+    calls.clear()
+    assert main([*args, "smoke"]) == 0
+    assert calls == ["custom", "secret", "other", "port"]
+
+
+def test_version_is_explicit_and_requires_a_split(partitions, capsys):
+    assert main(["benchmark", "list", "--split-version", "v1"]) == 2
+    assert main(["benchmark", "list", "--split-version", "v2", "--split", "test"]) == 2
+    assert main(["benchmark", "list", "--split-version", "v1", "--split", "test", "--benchmark", "secret"]) == 0
+    assert json.loads(capsys.readouterr().out)["splitVersion"] == "v1"
+
+
 def test_partition_selects_only_assigned_tasks_and_protects_holdout(partitions, capsys):
     assert main(["benchmark", "list", "--split", "train"]) == 0
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]

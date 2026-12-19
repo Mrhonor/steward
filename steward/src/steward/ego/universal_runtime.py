@@ -36,7 +36,7 @@ from PIL import Image
 
 from steward.assembly_profile import enabled as _assembly_enabled
 from steward.diagnosis import classify_failure
-from steward.ego import reflection
+from steward.ego import reflection, world_icl_ledger
 from steward.ego.arm import Arm, ArmGeometry, VIRTUAL_JOINTS
 from steward.ego.grid_arm import GridArm
 from steward.ego.kinematics import gripper_pose as compute_gripper_pose
@@ -1669,6 +1669,7 @@ class UniversalEgoRuntime:
     _is_universal = True
     _is_direct_macro = True
     advertised_skills = _DIRECT_SKILLS
+    _world_ledger: world_icl_ledger.EpisodeWorldLedger | None = None
 
     def __init__(
         self,
@@ -1742,6 +1743,7 @@ class UniversalEgoRuntime:
         self._recent_placed: tuple[str, float, np.ndarray, str] | None = None
         self._evicted_robot_centers: list[np.ndarray] = []
         self.receipts: dict[str, dict] = {}
+        self._world_ledger = world_icl_ledger.EpisodeWorldLedger.for_episode()
         self.jobs: dict[str, _SkillJob] = {}
         self.current_job: _SkillJob | None = None
         self._stop_event = threading.Event()
@@ -6092,6 +6094,8 @@ class UniversalEgoRuntime:
                 "runtimeError": self.last_error,
                 "faceCaptureError": self.face_error,
             }
+            if self._world_ledger is not None:
+                res["worldIcl"] = self._world_ledger.summary()
             if self.perception_mode == "rgbd-segmenter":
                 res["segmentation"] = dict(self.segmentation)
             if _assembly_enabled():
@@ -9471,6 +9475,23 @@ class UniversalEgoRuntime:
             return sup_bz - below_top >= 0.025
         return sup_bz >= 0.030
 
+    def _memory_snapshot(self, skill: str, plan: dict, params: dict) -> world_icl_ledger.Snapshot:
+        """Capture tracked state under the runtime lock without issuing sensor or motion calls."""
+        target = next((value for key in ("target", "support", "on", "part", "into")
+                       if isinstance(value := plan.get(key) or params.get(key), str)), None)
+        obj = self.objects.get(target) if target else None
+        arm = _normalize_arm_name(plan.get("arm") or params.get("arm"))
+        if self.is_dual_arm and arm not in ("left", "right"):
+            arm = self.active_arm
+        return world_icl_ledger.Snapshot(
+            target=target, arm=arm if self.is_dual_arm else None,
+            position=tuple(map(float, obj.center)) if obj is not None else None,
+            last_seen=float(obj.last_seen) if obj is not None else None,
+            base=tuple(float(self.odometry.get(axis, 0)) for axis in ("x", "y", "yaw")),
+            holding=self._arm_held(arm) if self.is_dual_arm else self.held_id,
+            signature=world_icl_ledger.action_signature(skill, params),
+        )
+
     def predict(self, skill: str, params: dict) -> dict:
         params = dict(params or {})
         self._read_proprio()
@@ -10037,6 +10058,9 @@ class UniversalEgoRuntime:
                 # Regrasp / seat / drive / flip pass basic parameter validation cleanly
                 plan.update({k: v for k, v in params.items() if k in ("target", "part", "body", "screw", "on")})
 
+            if self._world_ledger is not None and skill in _DIRECT_SKILLS:
+                with self._world_ledger.observing():
+                    self._world_ledger.consider(skill, self._memory_snapshot(skill, plan, params))
             feasible = len(issues) == 0
             if not feasible:
                 risk = 0.95
@@ -15810,8 +15834,13 @@ class UniversalEgoRuntime:
             pass
         tick_lim, sim_lim = self._skill_budget_limits(skill)
         port_step_lim = self._skill_port_step_cap(skill)
+        before = None
         try:
             with self._motion_lock:
+                if self._world_ledger is not None:
+                    with self._lock, self._world_ledger.observing():
+                        params = self.receipts.get(job.receipt, {}).get("params", {})
+                        before = self._memory_snapshot(skill, plan, params)
                 self._skill_clock_ticks = 0
                 self._skill_tick_limit = tick_lim
                 self._skill_sim_t0 = float(self.stamp)
@@ -15931,6 +15960,10 @@ class UniversalEgoRuntime:
                     self._consecutive_skill_failures += 1
                 elif job.state == "succeeded":
                     self._consecutive_skill_failures = 0
+                if before is not None:
+                    with self._world_ledger.observing():
+                        after = self._memory_snapshot(skill, plan, params)
+                        self._world_ledger.record(skill, before, after, job.state, job.message, job.postcondition)
             job.timing.append({"phase": skill, "wallS": round(time.monotonic() - t0, 3)})
             job.done.set()
 

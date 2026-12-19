@@ -10,9 +10,130 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
+from typing import Iterable
 
 from .openai_bridge import replay_trace
+
+# One injected block, anchored at the end of the text. The opening and closing markers are paired
+# by backreference, the header must sit on its own line, and the body may not contain another
+# World-ICL marker, so a PLAYBOOK opener can never be closed by a LIBRARY closer (or vice versa).
+_TRAILING_BLOCK_RE = re.compile(
+    r"\[WORLD-ICL (OPERATING PLAYBOOK|WORKFLOW LIBRARY|CAPABILITY)(?: (?:wicl-)?v\d+)?\]\n"
+    r"(?:(?!\[/?WORLD-ICL )[\s\S])*?"
+    r"\n\[/WORLD-ICL \1\]\Z"
+)
+_CITE_ID = r"(?:G-\d{2,4}|[ESW]-[A-Z0-9]{1,8}-\d{2,4}|(?:wicl|mem)-[0-9a-f]{12})"
+_CITATION_TAG_RE = re.compile(r"[ \t]*\[\s*" + _CITE_ID + r"(?:\s*[,;/]\s*" + _CITE_ID + r")*\s*\]")
+_OVERLAY_DECLARED_ID_RE = re.compile(r"(?:^\s*-\s*\[|^\s*###\s*\[)(" + _CITE_ID + r")\]", re.M)
+
+
+def _strip_overlay_suffix(text: str) -> tuple[str, bool, set[str]]:
+    """Remove the exact ``"\\n\\n" + overlay`` suffix :func:`apply_system_overlay` appended.
+
+    The overlay is one or more blocks joined by ``"\\n\\n"``. Blocks are peeled from the end only
+    while each is preceded by exactly ``"\\n\\n"`` (or is the whole text); the base prompt before
+    the suffix is returned byte-identical (no ``strip()``), so stripped R1+ samples match R0.
+    Also returns the entry/card IDs declared inside the stripped overlay blocks.
+    """
+    rest = text
+    removed = False
+    declared_ids: set[str] = set()
+    while True:
+        m = _TRAILING_BLOCK_RE.search(rest)
+        if m is None:
+            break
+        block = m.group(0)
+        head = rest[:m.start()]
+        if head.endswith("\n\n"):
+            declared_ids.update(_OVERLAY_DECLARED_ID_RE.findall(block))
+            rest, removed = head[:-2], True
+            continue
+        if head == "":
+            declared_ids.update(_OVERLAY_DECLARED_ID_RE.findall(block))
+            rest, removed = "", True
+        break
+    return rest, removed, declared_ids
+
+
+def strip_citation_tags(text: str, allowed_ids: Iterable[str] | None = None) -> str:
+    """Remove World-ICL citation tags (``[G-01]``, ``[E-BIM-02]``, ``[S-PIC-01]``, ``[mem-<12hex>]``).
+
+    When ``allowed_ids`` is given, only bracketed tags composed exclusively of those injected IDs
+    are stripped, leaving ordinary bracketed text (such as ``[E-STOP-01]``) untouched.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    if allowed_ids is None:
+        return _CITATION_TAG_RE.sub("", text)
+    ids = sorted({str(x) for x in allowed_ids if x}, key=len, reverse=True)
+    if not ids:
+        return text
+    id_pat = "(?:" + "|".join(re.escape(cid) for cid in ids) + ")"
+    tag_re = re.compile(r"[ \t]*\[\s*" + id_pat + r"(?:\s*[,;/]\s*" + id_pat + r")*\s*\]")
+    return tag_re.sub("", text)
+
+
+def strip_world_icl_messages(
+    messages: list[dict],
+    *,
+    allowed_ids: Iterable[str] | None = None,
+) -> tuple[list[dict], bool]:
+    """Return ``(messages, stripped)`` with the injected World-ICL overlay removed.
+
+    - ``messages[0]`` (system): the exact appended overlay suffix is removed; a system message that
+      held only the overlay (the proxy inserted it) is dropped; list content loses only the
+      appended overlay text block. Text that does not end in an injected overlay is untouched.
+    - assistant turns: citation tags of the known injected playbook entries / library cards are
+      removed from ``content`` and ``reasoning_content`` so the standalone student never learns to
+      cite them, without touching unrelated bracketed labels.
+    ``stripped`` is true only when an overlay block was actually removed.
+    """
+    if not messages:
+        return [], False
+    out = [dict(m) if isinstance(m, dict) else m for m in messages]
+    stripped = False
+    declared_ids: set[str] = set()
+    first = out[0]
+    if isinstance(first, dict) and first.get("role") == "system":
+        content = first.get("content")
+        if isinstance(content, str):
+            cleaned, removed, found_ids = _strip_overlay_suffix(content)
+            if removed:
+                stripped = True
+                declared_ids.update(found_ids)
+                if cleaned == "":
+                    out = out[1:]
+                else:
+                    out[0] = {**first, "content": cleaned}
+        elif isinstance(content, list) and content:
+            last = content[-1]
+            if isinstance(last, dict) and isinstance(last.get("text"), str):
+                cleaned, removed, found_ids = _strip_overlay_suffix(last["text"])
+                if removed and cleaned == "":
+                    stripped = True
+                    declared_ids.update(found_ids)
+                    blocks = list(content[:-1])
+                    if blocks:
+                        out[0] = {**first, "content": blocks}
+                    else:
+                        out = out[1:]
+    explicit_ids = {str(x) for x in allowed_ids if x} if allowed_ids is not None else set()
+    effective_ids = explicit_ids if explicit_ids else declared_ids
+    if stripped and effective_ids:
+        for idx, msg in enumerate(out):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            new_msg = msg
+            for field in ("content", "reasoning_content"):
+                val = msg.get(field)
+                if isinstance(val, str):
+                    cleaned = strip_citation_tags(val, allowed_ids=effective_ids)
+                    if cleaned != val:
+                        new_msg = {**new_msg, field: cleaned}
+            out[idx] = new_msg
+    return out, stripped
 
 
 def _read_trace(trace_path: Path) -> list[dict]:
@@ -55,7 +176,8 @@ def _episode_conversation(trace_rows: list[dict]) -> tuple[list[dict], list[dict
 
 def export_sft(round_dirs: list[Path], out_jsonl: Path, *,
                exclude_seeds: set[int] | None = None,
-               require_official_comparable: bool = False) -> dict:
+               require_official_comparable: bool = False,
+               strip_world_icl: bool = False) -> dict:
     """Export verified passing episodes from ``round_dirs`` to ``out_jsonl`` and a companion manifest."""
     excluded = set(exclude_seeds or ())
     seen_hashes: set[str] = set()
@@ -88,6 +210,14 @@ def export_sft(round_dirs: list[Path], out_jsonl: Path, *,
             if not messages:
                 skipped["no_trace"] += 1
                 continue
+            stripped = False
+            if strip_world_icl:
+                ids = {item for row in trace_rows for item in (row.get("world_icl_ids") or [])
+                       if isinstance(item, str)}
+                messages, stripped = strip_world_icl_messages(messages, allowed_ids=ids or None)
+                if not messages:
+                    skipped["no_trace"] += 1
+                    continue
             digest = hashlib.sha256(
                 json.dumps(messages, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:16]
@@ -110,6 +240,8 @@ def export_sft(round_dirs: list[Path], out_jsonl: Path, *,
                     "sha256": digest,
                 },
             }
+            if strip_world_icl:
+                sample["meta"]["worldIclStripped"] = stripped
             if tools:
                 sample["tools"] = tools
             samples.append(sample)

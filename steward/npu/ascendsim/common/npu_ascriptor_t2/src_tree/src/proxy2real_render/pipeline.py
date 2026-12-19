@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import os
+import threading
 
 import numpy as np
 import torch
@@ -50,19 +51,27 @@ class DeviceImage:
 
 
 class Renderer:
-    def __init__(self, episode, vendor):
+    def __init__(self, episode, vendor, *, geometry_only: bool = False):
+        self._lock = threading.RLock()
+        self._hbm_budget = getattr(episode, "hbm_budget_bytes", None)
+        if self._hbm_budget is None:
+            self._hbm_budget = int(os.environ.get("STEWARD_NPU_HBM_BUDGET_MB", "7680")) * 1024**2
+        if self._hbm_budget <= 0:
+            raise ValueError("STEWARD_NPU_HBM_BUDGET_MB must be positive")
         self.cann_path = os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_TOOLKIT_HOME")
         if not self.cann_path:
             raise ValueError("Source the CANN environment before rendering")
         torch.set_num_threads(1)
         torch.npu.set_device(0)
-        torch.npu.set_per_process_memory_fraction(8 / 64, 0)
+        total_hbm = torch.npu.get_device_properties(0).total_memory
+        torch.npu.set_per_process_memory_fraction(min(1.0, self._hbm_budget / total_hbm), 0)
         self.device = torch.device("npu:0")
         self.vendor = vendor
+        self._geometry_only = bool(geometry_only)
         if isinstance(episode, SapienEpisode):
             from .loaders.sapien_materials import prepare_scene as prepare_sapien_scene
 
-            self.scene, self.near = prepare_sapien_scene(episode, self.device)
+            self.scene, self.near = prepare_sapien_scene(episode, self.device, geometry_only=geometry_only)
             light_dtype = np.float32
         elif isinstance(episode, RoboTwinEpisode):
             from .loaders.robotwin_materials import prepare_scene as prepare_robotwin_scene
@@ -89,7 +98,58 @@ class Renderer:
         self.packet_capacity = 1 << 15
         self._calibrations = {}
         self._far_planes = {}
-        self._workspaces = {}
+        self._stream = torch.npu.current_stream(self.device)
+        self._workspace = _StreamWorkspace(self.device, self._stream)
+        self._batch_key = None
+        self._batch = None
+        self._shadow_batch_key = None
+        self._shadow_batch = None
+
+    def close(self):
+        with self._lock:
+            self._close_batch(shadow=False)
+            self._close_batch(shadow=True)
+            self._workspace.buffers.clear()
+
+    def _close_batch(self, *, shadow):
+        batch = self._shadow_batch if shadow else self._batch
+        if batch is None:
+            return
+        self.synchronize()
+        batch.close()
+        if shadow:
+            self._shadow_batch = self._shadow_batch_key = None
+        else:
+            self._batch = self._batch_key = None
+
+    def _require_stream(self):
+        if torch.npu.current_stream(self.device) != self._stream:
+            raise RuntimeError("Renderer inputs and batches must use the stream that created the renderer")
+
+    def _check_hbm_budget(self, views, *, skip_color):
+        capacities = self.slot_capacity, self.entry_capacity, self.packet_capacity
+        estimated = DeviceBatchFrame.estimate_bytes(
+            self.scene, len(views.cameras), views.width, views.height, capacities,
+            skip_color=skip_color, camera_offsets=views.camera_offsets is not None,
+        )
+        inputs = (
+            views.poses, views.world_from_camera, views.intrinsics, views.rays,
+            views.camera_offsets, views.far_planes, views.entity_rgb,
+        )
+        estimated += sum(t.numel() * t.element_size() for t in inputs if t is not None)
+        # Allocated bytes include scene tensors, workspaces, the other batch slot and live outputs.
+        required = torch.npu.memory_allocated(self.device) + estimated
+        if required > self._hbm_budget:
+            raise MemoryError(
+                f"NPU render needs an estimated {required / 1024**2:.1f} MiB, "
+                f"above STEWARD_NPU_HBM_BUDGET_MB={self._hbm_budget // 1024**2}"
+            )
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @staticmethod
     def synchronize():
@@ -109,6 +169,12 @@ class Renderer:
         return self._calibrations[key]
 
     def prepare_views(self, frame: Frame) -> _BatchInputs:
+        """Prepare calibration and poses on the renderer's owning NPU stream."""
+        with self._lock:
+            self._require_stream()
+            return self._prepare_views(frame)
+
+    def _prepare_views(self, frame: Frame) -> _BatchInputs:
         views = frame.views
         if not 1 <= len(views) <= BATCH_MAX_VIEWS:
             raise ValueError("Choose one to three cameras per batch")
@@ -155,28 +221,57 @@ class Renderer:
         self.packet_capacity = max(self.packet_capacity, 1 << (max(packets, 1) - 1).bit_length())
         return True
 
-    def render(self, views: _BatchInputs) -> tuple[DeviceImage, ...]:
-        """Return device images after the batch stream completes."""
-        stream = torch.npu.current_stream(self.device)
-        workspace = self._workspaces.get(stream)
-        if workspace is None:
-            workspace = _StreamWorkspace(self.device, stream)
-            self._workspaces[stream] = workspace
+    def render(self, views: _BatchInputs, *, skip_color: bool = False) -> tuple[DeviceImage, ...]:
+        """Return independent device images from the renderer's owning NPU stream."""
+        with self._lock:
+            if self._geometry_only and not skip_color:
+                raise ValueError("Renderer initialized with geometry_only=True requires skip_color=True")
+            return self._render(views, skip_color=skip_color, shadow=False)
+
+    def render_shadow(self, views: _BatchInputs) -> DeviceImage:
+        """Render one depth-only shadow map on the renderer's owning NPU stream."""
+        with self._lock:
+            if len(views.cameras) != 1:
+                raise ValueError("Shadow depth pass requires exactly one directional light camera")
+            return self._render(views, skip_color=True, shadow=True)[0]
+
+    def _render(self, views, *, skip_color, shadow):
+        self._require_stream()
         while True:
-            batch = DeviceBatchFrame(
-                self.scene, views.poses, views.world_from_camera, views.intrinsics, views.rays, self.light,
-                width=views.width, height=views.height, slot_capacity=self.slot_capacity,
-                entry_capacity=self.entry_capacity, packet_capacity=self.packet_capacity,
-                cann_path=self.cann_path, vendor=self.vendor, workspace=workspace,
-                cull_exempt_views=views.cull_exempt_views, camera_offsets=views.camera_offsets,
-                far_planes=views.far_planes, entity_rgb=views.entity_rgb,
+            pool_key = (
+                len(views.cameras), len(views.poses), views.width, views.height,
+                self.slot_capacity, self.entry_capacity, self.packet_capacity,
+                views.cull_exempt_views, views.camera_offsets is not None,
+                views.far_planes is not None, bool(skip_color),
             )
-            try:
-                states = batch.launch()
-            finally:
-                batch.close()
+            batch = self._shadow_batch if shadow else self._batch
+            batch_key = self._shadow_batch_key if shadow else self._batch_key
+            if batch is not None and batch_key == pool_key:
+                batch.update_inputs(
+                    views.poses, views.world_from_camera, views.intrinsics, views.rays,
+                    camera_offsets=views.camera_offsets, far_planes=views.far_planes, entity_rgb=views.entity_rgb,
+                )
+            else:
+                self._close_batch(shadow=shadow)
+                batch = None
+                self._check_hbm_budget(views, skip_color=skip_color)
+                batch = DeviceBatchFrame(
+                    self.scene, views.poses, views.world_from_camera, views.intrinsics, views.rays, self.light,
+                    width=views.width, height=views.height, slot_capacity=self.slot_capacity,
+                    entry_capacity=self.entry_capacity, packet_capacity=self.packet_capacity,
+                    cann_path=self.cann_path, vendor=self.vendor, workspace=self._workspace,
+                    cull_exempt_views=views.cull_exempt_views, camera_offsets=views.camera_offsets,
+                    far_planes=views.far_planes, entity_rgb=views.entity_rgb, skip_color=skip_color,
+                )
+                if shadow:
+                    self._shadow_batch, self._shadow_batch_key = batch, pool_key
+                else:
+                    self._batch, self._batch_key = batch, pool_key
+            states = batch.launch()
             if self._resize_raster(max(s.slots for s in states), max(s.entries for s in states),
                                    max(s.packets for s in states)):
+                batch = None
+                self._close_batch(shadow=shadow)
                 continue
             for camera, state in zip(views.cameras, states, strict=True):
                 state.check(camera)
@@ -185,7 +280,11 @@ class Renderer:
         pixels = h * w
         rgb_h, rgb_w = h // batch.rgb_downsample, w // batch.rgb_downsample
         return tuple(
-            DeviceImage(camera, batch.rgb[i, :batch.rgb_elements].reshape(rgb_h, rgb_w, 3),
-                        batch.triangle[i, :pixels].reshape(h, w), batch.depth[i, :pixels].reshape(h, w))
+            DeviceImage(
+                camera,
+                batch.rgb[i].clone() if skip_color else batch.rgb[i, :batch.rgb_elements].reshape(rgb_h, rgb_w, 3).clone(),
+                batch.triangle[i, :pixels].reshape(h, w).clone(),
+                batch.depth[i, :pixels].reshape(h, w).clone(),
+            )
             for i, camera in enumerate(views.cameras)
         )

@@ -8,18 +8,24 @@ from any live SAPIEN 3 ``sapien.Scene`` and serves:
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import pickle
+import select
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import traceback
+import uuid
 
 import numpy as np
 
@@ -124,6 +130,15 @@ def _shape_parts(vs):
     return out, tn
 
 
+def _entity_poses(handles) -> np.ndarray:
+    if not handles:
+        return np.zeros((0, 7), dtype=np.float64)
+    return np.stack([
+        np.concatenate([np.asarray(e.pose.p, np.float64), np.asarray(e.pose.q, np.float64)])
+        for e in handles
+    ])
+
+
 class Sapien3LiveExport:
     """Snapshot of a live SAPIEN 3 scene's geometry, materials, textures, and lights."""
 
@@ -218,22 +233,40 @@ class Sapien3LiveExport:
             ))
             self.handles.append(e)
 
-        self.V = np.concatenate(V)
-        self.F = np.concatenate(F).astype(np.int32)
-        self.vobj = np.concatenate(vobj).astype(np.int32)
-        self.tri_obj = np.concatenate(tobj).astype(np.int32)
-        self.base = np.concatenate(base_all).astype(np.float32)
-        self.uv = np.concatenate(uv_all).astype(np.float32)
-        self.cn = np.concatenate(cn_all).astype(np.float32)
-        self.tb = np.concatenate(tb_all).astype(np.int16)
-        self.tr = np.concatenate(tr_all).astype(np.int16)
-        self.tm = np.concatenate(tm_all).astype(np.int16)
-        self.tn = np.concatenate(tn_all).astype(np.int16)
-        self.te = np.concatenate(te_all).astype(np.int16)
-        self.rough = np.concatenate(rough_all).astype(np.float32)
-        self.metal = np.concatenate(metal_all).astype(np.float32)
-        self.spec = np.concatenate(spec_all).astype(np.float32)
-        self.emis = np.concatenate(emis_all).astype(np.float32)
+        if V:
+            self.V = np.concatenate(V)
+            self.F = np.concatenate(F).astype(np.int32)
+            self.vobj = np.concatenate(vobj).astype(np.int32)
+            self.tri_obj = np.concatenate(tobj).astype(np.int32)
+            self.base = np.concatenate(base_all).astype(np.float32)
+            self.uv = np.concatenate(uv_all).astype(np.float32)
+            self.cn = np.concatenate(cn_all).astype(np.float32)
+            self.tb = np.concatenate(tb_all).astype(np.int16)
+            self.tr = np.concatenate(tr_all).astype(np.int16)
+            self.tm = np.concatenate(tm_all).astype(np.int16)
+            self.tn = np.concatenate(tn_all).astype(np.int16)
+            self.te = np.concatenate(te_all).astype(np.int16)
+            self.rough = np.concatenate(rough_all).astype(np.float32)
+            self.metal = np.concatenate(metal_all).astype(np.float32)
+            self.spec = np.concatenate(spec_all).astype(np.float32)
+            self.emis = np.concatenate(emis_all).astype(np.float32)
+        else:
+            self.V = np.zeros((0, 3), dtype=np.float64)
+            self.F = np.zeros((0, 3), dtype=np.int32)
+            self.vobj = np.zeros((0,), dtype=np.int32)
+            self.tri_obj = np.zeros((0,), dtype=np.int32)
+            self.base = np.zeros((0, 4), dtype=np.float32)
+            self.uv = np.zeros((0, 3, 2), dtype=np.float32)
+            self.cn = np.zeros((0, 3, 3), dtype=np.float32)
+            self.tb = np.zeros((0,), dtype=np.int16)
+            self.tr = np.zeros((0,), dtype=np.int16)
+            self.tm = np.zeros((0,), dtype=np.int16)
+            self.tn = np.zeros((0,), dtype=np.int16)
+            self.te = np.zeros((0,), dtype=np.int16)
+            self.rough = np.zeros((0,), dtype=np.float32)
+            self.metal = np.zeros((0,), dtype=np.float32)
+            self.spec = np.zeros((0,), dtype=np.float32)
+            self.emis = np.zeros((0, 3), dtype=np.float32)
 
         self.lights = []
         for e in scene.entities:
@@ -247,15 +280,14 @@ class Sapien3LiveExport:
                     color=np.asarray(comp.color, np.float64)[:3].tolist(),
                     direction_world=(pm[:3, :3] @ np.array([1.0, 0.0, 0.0])).tolist(),
                     position_world=pm[:3, 3].tolist(),
+                    shadow=bool(getattr(comp, "shadow", False)),
+                    shadow_half_size=float(getattr(comp, "shadow_half_size", 0.0) or 0.0),
                 )
                 self.lights.append(entry)
         self.ambient = np.asarray(scene.ambient_light, np.float64)[:3].tolist()
 
     def poses(self) -> np.ndarray:
-        return np.stack([
-            np.concatenate([np.asarray(e.pose.p, np.float64), np.asarray(e.pose.q, np.float64)])
-            for e in self.handles
-        ])
+        return _entity_poses(self.handles)
 
     def write(self, root: Path, task: str, name: str, cam_name: str,
               width: int, height: int, K: np.ndarray, cam2world_cv: np.ndarray) -> tuple[Path, Path, str]:
@@ -306,298 +338,6 @@ class Sapien3LiveExport:
         return pairs, scenes, ep_id
 
 
-# ------------------------------------------------------------------ worker-side SAPIEN 3 PBR T3 shader
-def _build_sapien3_lit_shader(pack_path: Path, scene_dir: Path, device):
-    import torch
-
-    f32 = torch.float32
-
-    def _srgb_to_lin(x):
-        return torch.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
-
-    class _Sapien3LitShader:
-        def __init__(self):
-            self.dev = device
-
-            def _t(arr, dt=None):
-                a = np.ascontiguousarray(arr)
-                return torch.as_tensor(a, device=device, dtype=dt) if dt else torch.as_tensor(a, device=device)
-
-            with np.load(pack_path, allow_pickle=False) as pk:
-                self.V = _t(pk["V"].astype(np.float32), f32)
-                self.F = _t(pk["F"].astype(np.int64), torch.long)
-                self.vobj = _t(pk["vobj"].astype(np.int64), torch.long)
-                self.tobj = _t(pk["tri_obj"].astype(np.int64), torch.long)
-            with np.load(scene_dir / "template.npz", allow_pickle=False) as tp:
-                self.base = _t(tp["base"][:, :3].astype(np.float32), f32)
-                self.uv = _t(tp["uv"].astype(np.float32), f32)
-                self.tb = _t(tp["tb"].astype(np.int64), torch.long)
-                tmpl = json.loads((scene_dir / "template.json").read_text())
-                tex_meta = tmpl.get("textures", [])
-                self.ntex = len(tex_meta)
-                if self.ntex > 0:
-                    bufs, loff, lh, lw, nlev, engmips = [], [], [], [], [], []
-                    off = 0
-                    for i, meta in enumerate(tex_meta):
-                        x = _t(tp[f"tex_{i}"].astype(np.float32), f32).div_(255.0)
-                        if x.ndim == 2:
-                            x = x[..., None]
-                        if x.shape[2] == 1:
-                            x = x.repeat(1, 1, 3)
-                        x = x[..., :3]
-                        if meta.get("srgb", True):
-                            x = _srgb_to_lin(x)
-                        o, hh, ww = [], [], []
-                        while True:
-                            h_, w_ = x.shape[:2]
-                            o.append(off)
-                            hh.append(h_)
-                            ww.append(w_)
-                            bufs.append(x.reshape(-1, 3))
-                            off += h_ * w_
-                            if min(h_, w_) == 1 or len(o) >= 12 or (h_ % 2) or (w_ % 2):
-                                break
-                            x = torch.nn.functional.avg_pool2d(x.permute(2, 0, 1)[None], 2)[0].permute(1, 2, 0)
-                        nlev.append(len(o))
-                        engmips.append(max(1, int(meta.get("mips", 1) or 1)))
-                        loff.append(o)
-                        lh.append(hh)
-                        lw.append(ww)
-                    L = max(nlev)
-                    pad = lambda rows: _t(np.array([r + [r[-1]] * (L - len(r)) for r in rows], np.int64), torch.long)
-                    self.buf = torch.cat(bufs, dim=0)
-                    self.loff = pad(loff)
-                    self.lh = pad(lh)
-                    self.lw = pad(lw)
-                    self.nlev = _t(np.array(nlev, np.int64), torch.long)
-                    self.engmips = _t(np.array(engmips, np.int64), torch.long)
-            with np.load(scene_dir / "lit_extra.npz", allow_pickle=False) as ex:
-                self.cn = _t(ex["cn"].astype(np.float32), f32)
-                self.tr = _t(ex["tr"].astype(np.int64), torch.long)
-                self.tm = _t(ex["tm"].astype(np.int64), torch.long)
-                self.tn = _t(ex["tn"].astype(np.int64), torch.long)
-                self.te = _t(ex["te"].astype(np.int64), torch.long)
-                self.rough = _t(ex["rough"].astype(np.float32), f32)
-                self.metal = _t(ex["metal"].astype(np.float32), f32)
-                self.spec = _t(ex["spec"].astype(np.float32), f32)
-                self.emis = _t(ex["emis"].astype(np.float32), f32)
-
-            self.has_r = self.ntex > 0 and bool((self.tr >= 0).any().item())
-            self.has_m = self.ntex > 0 and bool((self.tm >= 0).any().item())
-            self.has_n = self.ntex > 0 and bool((self.tn >= 0).any().item())
-            self.has_e = self.ntex > 0 and bool((self.te >= 0).any().item())
-            if self.has_n:
-                p0, p1, p2 = self.V[self.F[:, 0]], self.V[self.F[:, 1]], self.V[self.F[:, 2]]
-                e1, e2 = p1 - p0, p2 - p0
-                d1, d2 = self.uv[:, 1] - self.uv[:, 0], self.uv[:, 2] - self.uv[:, 0]
-                det = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
-                ok = det.abs() > 1e-12
-                safe = torch.where(ok, det, torch.ones_like(det))
-                self.Tg = ((e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) / safe[:, None]) * ok[:, None]
-                self.Bg = ((e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) / safe[:, None]) * ok[:, None]
-            else:
-                self.Tg = self.Bg = None
-
-            lj = json.loads((scene_dir / "lights.json").read_text())
-            self.ambient = _t(np.array((lj.get("ambient") or [0.0, 0.0, 0.0])[:3], np.float32), f32)
-            self.lights = []
-            for lg in lj.get("lights", []):
-                ltype = str(lg.get("type", ""))
-                col = _t(np.array(lg["color"][:3], np.float32), f32)
-                if "Directional" in ltype:
-                    d = torch.nn.functional.normalize(_t(np.array(lg["direction_world"][:3], np.float32), f32), dim=0)
-                    self.lights.append(("dir", col, -d))
-                elif "Point" in ltype or "Spot" in ltype:
-                    pos = _t(np.array(lg["position_world"][:3], np.float32), f32)
-                    self.lights.append(("point", col, pos))
-            self._rays_cache = {}
-
-        def _rays(self, K, H: int, W: int):
-            key = (K, H, W)
-            res = self._rays_cache.get(key)
-            if res is None:
-                fx, fy, cx, cy = K
-                yy, xx = torch.meshgrid(
-                    torch.arange(H, device=self.dev, dtype=f32),
-                    torch.arange(W, device=self.dev, dtype=f32),
-                    indexing="ij",
-                )
-                res = ((xx.reshape(-1) + 0.5 - cx) / fx, (yy.reshape(-1) + 0.5 - cy) / fy)
-                self._rays_cache[key] = res
-            return res
-
-        def _bilin(self, tt, lev, uv):
-            th, tw, to = self.lh[tt, lev], self.lw[tt, lev], self.loff[tt, lev]
-            u = uv[:, 0] - torch.floor(uv[:, 0])
-            v = uv[:, 1] - torch.floor(uv[:, 1])
-            x = u * tw.to(f32) - 0.5
-            y = v * th.to(f32) - 0.5
-            x0 = torch.floor(x)
-            y0 = torch.floor(y)
-            ax = (x - x0)[:, None]
-            ay = (y - y0)[:, None]
-            x0i = x0.long()
-            y0i = y0.long()
-            xa = torch.remainder(x0i, tw)
-            xb = torch.remainder(x0i + 1, tw)
-            ya = torch.remainder(y0i, th)
-            yb = torch.remainder(y0i + 1, th)
-            b = self.buf
-            return ((b[to + ya * tw + xa] * (1.0 - ax) + b[to + ya * tw + xb] * ax) * (1.0 - ay)
-                    + (b[to + yb * tw + xa] * (1.0 - ax) + b[to + yb * tw + xb] * ax) * ay)
-
-        def _sample(self, tt, uv, dux, duy, maxlev):
-            tw0, th0 = self.lw[tt, 0].to(f32), self.lh[tt, 0].to(f32)
-            rho = torch.maximum(
-                torch.sqrt((dux[:, 0] * tw0) ** 2 + (dux[:, 1] * th0) ** 2),
-                torch.sqrt((duy[:, 0] * tw0) ** 2 + (duy[:, 1] * th0) ** 2),
-            )
-            lod = torch.minimum(torch.log2(rho.clamp(min=1e-8)).clamp(min=0.0), (maxlev - 1).to(f32))
-            l0 = torch.floor(lod).long()
-            l1 = torch.minimum(l0 + 1, maxlev - 1)
-            frac = (lod - l0.to(f32))[:, None]
-            return self._bilin(tt, l0, uv) * (1.0 - frac) + self._bilin(tt, l1, uv) * frac
-
-        @torch.no_grad()
-        def shade(self, zbuf, tid, hit, poses_np, Twc_np, K, H: int, W: int):
-            fx, fy, cx, cy = (float(v) for v in K)
-            zbuf = zbuf.reshape(-1).to(f32)
-            tid = tid.reshape(-1).long()
-            hit = hit.reshape(-1).bool()
-
-            Mi = torch.as_tensor(np.ascontiguousarray(poses_np, np.float32), device=self.dev, dtype=f32)
-            Twc = torch.as_tensor(np.ascontiguousarray(Twc_np, np.float32), device=self.dev, dtype=f32)
-            Rwc = Twc[:3, :3]
-            cam_p = Twc[:3, 3]
-
-            P = Mi[self.vobj]
-            Vw = torch.einsum("nij,nj->ni", P[:, :3, :3], self.V) + P[:, :3, 3]
-            Vc = (Vw - cam_p) @ Rwc
-
-            tc = tid.clamp(min=0)
-            o = self.tobj[tc]
-            rx, ry = self._rays((fx, fy, cx, cy), H, W)
-            zz = torch.where(hit, zbuf, torch.ones_like(zbuf))
-            Ft = self.F[tc]
-            pa = Vc[Ft[:, 0]]
-            e0 = Vc[Ft[:, 1]] - pa
-            e1 = Vc[Ft[:, 2]] - pa
-            d00 = (e0 * e0).sum(1)
-            d01 = (e0 * e1).sum(1)
-            d11 = (e1 * e1).sum(1)
-            den = d00 * d11 - d01 * d01
-            good = den.abs() > 1e-12
-            dens = torch.where(good, den, torch.ones_like(den))
-            nrm = torch.cross(e0, e1, dim=1)
-            npa = (nrm * pa).sum(1)
-
-            def bary(rx_, ry_, z=None):
-                if z is None:
-                    dn = nrm[:, 0] * rx_ + nrm[:, 1] * ry_ + nrm[:, 2]
-                    z = npa / torch.where(dn.abs() > 1e-12, dn, torch.ones_like(dn))
-                e2 = torch.stack([rx_ * z, ry_ * z, z], dim=1) - pa
-                d20 = (e2 * e0).sum(1)
-                d21 = (e2 * e1).sum(1)
-                return (d11 * d20 - d01 * d21) / dens, (d00 * d21 - d01 * d20) / dens
-
-            w1, w2 = bary(rx, ry, zz)
-            third = torch.full_like(den, 1.0 / 3.0)
-            c1 = torch.where(good, w1.clamp(0.0, 1.0), third)
-            c2 = torch.where(good, w2.clamp(0.0, 1.0), third)
-            c0 = torch.where(good, (1.0 - c1 - c2).clamp(0.0, 1.0), third)
-            Pc = torch.stack([rx * zz, ry * zz, zz], dim=1)
-
-            cuv = self.uv[tc]
-            uv = c0[:, None] * cuv[:, 0] + c1[:, None] * cuv[:, 1] + c2[:, None] * cuv[:, 2]
-            base = self.base[tc]
-            rough, metal, spec = self.rough[tc], self.metal[tc], self.spec[tc]
-            emis = self.emis[tc]
-
-            if self.ntex > 0:
-                w1x, w2x = bary(rx + 1.0 / fx, ry)
-                w1y, w2y = bary(rx, ry + 1.0 / fy)
-                w1p, w2p = bary(rx, ry)
-                gm = (good & hit)[:, None]
-                dWx = torch.stack([w1x - w1p, w2x - w2p], dim=1) * gm
-                dWy = torch.stack([w1y - w1p, w2y - w2p], dim=1) * gm
-                dux = dWx[:, 0:1] * (cuv[:, 1] - cuv[:, 0]) + dWx[:, 1:2] * (cuv[:, 2] - cuv[:, 0])
-                duy = dWy[:, 0:1] * (cuv[:, 1] - cuv[:, 0]) + dWy[:, 1:2] * (cuv[:, 2] - cuv[:, 0])
-
-                tb = self.tb[tc]
-                has_b = (tb >= 0) & hit
-                tt_b = tb.clamp(min=0)
-                maxl = torch.minimum(self.nlev[tt_b], self.engmips[tt_b])
-                alb = torch.where(has_b[:, None], self._sample(tt_b, uv, dux, duy, maxl), base)
-                if self.has_r:
-                    trr = self.tr[tc]
-                    z0 = torch.zeros_like(trr)
-                    rough = torch.where((trr >= 0) & hit, self._bilin(trr.clamp(min=0), z0, uv)[:, 0], rough)
-                if self.has_m:
-                    tmm = self.tm[tc]
-                    z0 = torch.zeros_like(tmm)
-                    metal = torch.where((tmm >= 0) & hit, self._bilin(tmm.clamp(min=0), z0, uv)[:, 0], metal)
-                if self.has_e:
-                    tee = self.te[tc]
-                    z0 = torch.zeros_like(tee)
-                    emis = torch.where(((tee >= 0) & hit)[:, None], self._bilin(tee.clamp(min=0), z0, uv), emis)
-            else:
-                alb = base
-
-            Rw = Mi[:, :3, :3][o]
-            cn = self.cn[tc]
-            nl = c0[:, None] * cn[:, 0] + c1[:, None] * cn[:, 1] + c2[:, None] * cn[:, 2]
-            nw = torch.nn.functional.normalize(torch.einsum("nij,nj->ni", Rw, nl), dim=1)
-            if self.has_n and self.Tg is not None:
-                tnn = self.tn[tc]
-                has_n = (tnn >= 0) & hit
-                z0 = torch.zeros_like(tnn)
-                ns = self._bilin(tnn.clamp(min=0), z0, uv)
-                tw = torch.nn.functional.normalize(torch.einsum("nij,nj->ni", Rw, self.Tg[tc]), dim=1)
-                bw = torch.nn.functional.normalize(torch.einsum("nij,nj->ni", Rw, self.Bg[tc]), dim=1)
-                tv = ns * 2.0 - 1.0
-                nn = torch.nn.functional.normalize(tw * tv[:, 0:1] + bw * tv[:, 1:2] + nw * tv[:, 2:3], dim=1)
-                good_n = has_n & (tw.abs().sum(1) > 0) & (bw.abs().sum(1) > 0)
-                nw = torch.where(good_n[:, None], nn, nw)
-
-            Xw = Pc @ Rwc.T + cam_p
-            Vd = torch.nn.functional.normalize(cam_p - Xw, dim=1)
-            nw = torch.where(((nw * Vd).sum(1) < 0)[:, None], -nw, nw)
-
-            dA = alb * (1.0 - metal)[:, None]
-            F0 = (0.08 * spec * (1.0 - metal))[:, None] + alb * metal[:, None]
-            NoV = (nw * Vd).sum(1).clamp(1e-6, 1.0)
-            a_ = rough * rough
-            a2 = a_ * a_
-            k = (a_ + 2.0 * rough + 1.0) / 8.0
-            dif = torch.zeros_like(alb)
-            spc = torch.zeros_like(alb)
-            for kind, E, lp in self.lights:
-                if kind == "dir":
-                    ld = lp.unsqueeze(0).expand_as(Xw)
-                    att = 1.0
-                else:
-                    lvec = lp.unsqueeze(0) - Xw
-                    dd = lvec.norm(dim=1, keepdim=True).clamp(min=1e-4)
-                    ld = lvec / dd
-                    att = 1.0 / (dd * dd)
-                Hh = torch.nn.functional.normalize(ld + Vd, dim=1)
-                NoL = (nw * ld).sum(1).clamp(0.0, 1.0)
-                NoH = (nw * Hh).sum(1).clamp(1e-6, 1.0)
-                VoH = (Vd * Hh).sum(1).clamp(1e-6, 1.0)
-                Fr = F0 + (1.0 - F0) * torch.pow(2.0, (-5.55473 * VoH - 6.98316) * VoH)[:, None]
-                n0 = NoH * NoH * (a2 - 1.0) + 1.0
-                nom = (4.0 * math.pi * n0 * n0 * (NoV * (1.0 - k) + k) * (NoL * (1.0 - k) + k)).clamp(1e-6, 4.0 * math.pi)
-                dif = dif + dA * E.unsqueeze(0) * (NoL / math.pi)[:, None] * att
-                spc = spc + Fr * (a2 / nom * NoL)[:, None] * E.unsqueeze(0) * att
-
-            col = emis + dif + spc + self.ambient.unsqueeze(0) * alb
-            lit = ((col.clamp(0.0, 1.0) ** (1.0 / 2.2)) * 255.0 * hit[:, None]).add(0.5).clamp(0.0, 255.0).to(torch.uint8)
-            depth = torch.where(hit, zbuf, torch.zeros_like(zbuf))
-            return lit.view(H, W, 3), depth.view(H, W)
-
-    return _Sapien3LitShader()
-
-
 # ------------------------------------------------------------------ framed pickle IPC
 def _send(stream, obj) -> None:
     raw = pickle.dumps(obj, protocol=4)
@@ -605,24 +345,60 @@ def _send(stream, obj) -> None:
     stream.flush()
 
 
-def _recv(stream):
-    head = stream.read(8)
+def _recv(stream, *, read=None):
+    read = stream.read if read is None else read
+    head = read(8)
     if not head:
         return None
     if len(head) < 8:
         raise EOFError("Truncated SAPIEN3 renderer packet header")
     length, = struct.unpack("<Q", head)
-    data = stream.read(length)
+    data = read(length)
     if len(data) != length:
         raise EOFError("Truncated SAPIEN3 renderer packet")
     return pickle.loads(data)
 
 
+def _request(proc: subprocess.Popen, msg: dict, timeout: float):
+    deadline = time.monotonic() + timeout
+    in_fd, out_fd = proc.stdin.fileno(), proc.stdout.fileno()
+    raw = pickle.dumps(msg, protocol=4)
+    packet = memoryview(struct.pack("<Q", len(raw)) + raw)
+    while packet:
+        if not select.select([], [in_fd], [], max(0.0, deadline - time.monotonic()))[1]:
+            raise TimeoutError(f"SAPIEN 3 NPU worker did not accept {msg['op']} within {timeout:g}s")
+        try:
+            packet = packet[os.write(in_fd, packet):]
+        except BlockingIOError:
+            continue
+
+    def read(n):
+        data = bytearray()
+        while len(data) < n:
+            if not select.select([out_fd], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                raise TimeoutError(f"SAPIEN 3 NPU worker did not answer {msg['op']} within {timeout:g}s")
+            try:
+                chunk = os.read(out_fd, min(n - len(data), 65536))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            data.extend(chunk)
+        return data
+
+    return _recv(proc.stdout, read=read)
+
+
 def _worker_main() -> None:
     protocol = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)
+    shm_cache = None
     try:
+        from collections import OrderedDict
+        import gc
+
         from steward_npu.renderer_tex import paths
+        from steward_npu.sim_bridge import DeferredPBRShader, ShmWriterCache, build_directional_shadow_camera
 
         sys.path.insert(0, str(paths.t2_source_dir()))
         import torch
@@ -635,8 +411,6 @@ def _worker_main() -> None:
         init = _recv(sys.stdin.buffer)
         if init is None:
             return
-        mode = str(init.get("mode", "npu_tex"))
-        cull = float(init.get("cull", 1.0))
         vendor = Path(init["vendor"])
         if not (vendor / "op_api" / "lib" / "libcust_opapi.so").is_file():
             raise RuntimeError(f"Compiled operators not found in {vendor}")
@@ -645,24 +419,105 @@ def _worker_main() -> None:
         torch.npu.set_device(0)
         torch.set_num_threads(2)
 
-        episode = Episode(Path(init["pairs_root"]), Path(init["scenes_root"]), init["episode_id"],
-                          benchmark="maniskill3")
-        renderer = Renderer(episode, vendor)
-        lit_shader = (_build_sapien3_lit_shader(episode.geometry, episode.scene.parent, torch.device("npu:0"))
-                      if mode == "tex_lit" else None)
-        _send(protocol, {
-            "ready": True, "mode": mode, "device": "npu:0",
-            "render_mode": f"{episode.render_mode}_{mode.upper()}" if mode != "npu_tex" else episode.render_mode,
-            "physical_card": os.environ.get("NPU_DEVICE"),
-        })
+        int32_max = np.iinfo(np.int32).max
+        max_scenes = max(1, int(os.environ.get("SAPIEN3_NPU_MAX_SCENES", "1")))
+        scenes: OrderedDict = OrderedDict()
+        shm_cache = ShmWriterCache()
+        active_key: str | None = None
+
+        def _load_scene(req: dict) -> dict:
+            nonlocal active_key
+            mode = str(req.get("mode", "npu_tex"))
+            cull = float(req.get("cull", 1.0))
+            cache_key = str(req.get("scene_key") or f"{req['pairs_root']}:{req['episode_id']}:{mode}")
+            full_key = f"{cache_key}|{mode}|{cull:.6g}"
+            if full_key in scenes:
+                scenes.move_to_end(full_key)
+                episode, _renderer, lit_shader, render_mode, _cull = scenes[full_key]
+                active_key = full_key
+                return {
+                    "ready": True,
+                    "mode": mode,
+                    "device": "npu:0",
+                    "render_mode": render_mode,
+                    "physical_card": os.environ.get("NPU_DEVICE"),
+                    "worker_scene_hit": True,
+                    "using_ascendc": bool(lit_shader.using_ascendc) if lit_shader is not None else False,
+                    "full_key": full_key,
+                }
+            while len(scenes) >= max_scenes:
+                old_key = next(iter(scenes))
+                old_val = scenes[old_key]
+                if old_val[2] is not None:
+                    old_val[2].close()
+                old_val[1].close()
+                del scenes[old_key], old_val
+                gc.collect()
+                torch.npu.empty_cache()
+
+            episode = Episode(
+                Path(req["pairs_root"]), Path(req["scenes_root"]), req["episode_id"], benchmark="maniskill3"
+            )
+            renderer = Renderer(episode, vendor, geometry_only=(mode == "tex_lit"))
+            lit_shader = (
+                DeferredPBRShader(
+                    None,
+                    episode.scene.parent,
+                    torch.device("npu:0"),
+                    shared_geometry=renderer.scene,
+                    vendor=vendor,
+                    cann_path=renderer.cann_path,
+                )
+                if mode == "tex_lit"
+                else None
+            )
+            render_mode = f"{episode.render_mode}_{mode.upper()}" if mode != "npu_tex" else episode.render_mode
+            scenes[full_key] = (episode, renderer, lit_shader, render_mode, cull)
+            active_key = full_key
+            return {
+                "ready": True,
+                "mode": mode,
+                "device": "npu:0",
+                "render_mode": render_mode,
+                "physical_card": os.environ.get("NPU_DEVICE"),
+                "worker_scene_hit": False,
+                "using_ascendc": bool(lit_shader.using_ascendc) if lit_shader is not None else False,
+                "full_key": full_key,
+            }
+
+        # Support both persistent (op=="init") and legacy (immediate scene init) handshakes
+        if init.get("op") == "init":
+            _send(protocol, {"ready": True, "device": "npu:0", "physical_card": os.environ.get("NPU_DEVICE")})
+        else:
+            _send(protocol, _load_scene(init))
 
         index = 0
         while True:
             msg = _recv(sys.stdin.buffer)
             if msg is None:
                 return
+            op = msg.get("op", "render")
+            if op == "load":
+                _send(protocol, _load_scene(msg))
+                continue
+
+            scene_key = msg.get("scene_key") or active_key
+            if scene_key not in scenes:
+                if "load_req" in msg and msg["load_req"] is not None:
+                    _load_scene(msg["load_req"])
+                else:
+                    raise KeyError(f"Scene {scene_key!r} is not loaded in worker")
+            episode, renderer, lit_shader, _render_mode, cull = scenes[scene_key]
             poses = pose7_to_mat(np.asarray(msg["poses"], dtype=np.float64), normalize=False)
             views_in = msg["views"]
+            shm_name = msg.get("shm_name")
+            shm_layout = msg.get("shm_layout")
+            use_shadows = bool(msg.get("shadows", False))
+            shadow_size = int(msg.get("shadow_size", 1024))
+            shadow_bias = float(msg.get("shadow_bias", 0.008))
+            shadow_strength = float(msg.get("shadow_strength", 1.0))
+            shadow_half_extent = float(msg.get("shadow_half_extent", 2.0))
+
             # Group requested views by (height, width) because one ACLNN batch renders a single resolution
             by_size = {}
             for name, entry in views_in.items():
@@ -671,43 +526,116 @@ def _worker_main() -> None:
 
             out_frames = {}
             with torch.no_grad():
+                shadow_map = None
+                light_vp = None
+                shadow_light_idx = -1
+                if (
+                    lit_shader is not None
+                    and use_shadows
+                    and shadow_size >= 3
+                    and lit_shader.primary_shadow_light_idx >= 0
+                    and lit_shader.primary_shadow_dir_world is not None
+                ):
+                    focus_pts = []
+                    for _cname, centry in views_in.items():
+                        twc_c = np.asarray(centry["Twc"], dtype=np.float64)
+                        focus_pts.append(twc_c[:3, 3] + 0.7 * twc_c[:3, 2])
+                    scene_center = np.mean(focus_pts, axis=0) if focus_pts else np.zeros(3, dtype=np.float64)
+                    twc_l, k_l, near_l, light_vp = build_directional_shadow_camera(
+                        lit_shader.primary_shadow_dir_world,
+                        scene_center,
+                        half_extent=shadow_half_extent,
+                        shadow_size=shadow_size,
+                    )
+                    shadow_view = CameraView(
+                        "__shadow_dir0__",
+                        k_l,
+                        twc_l,
+                        shadow_size,
+                        shadow_size,
+                        cull=0.0,
+                        near=near_l,
+                        cull_exempt=True,
+                    )
+                    shadow_img = renderer.render_shadow(renderer.prepare_views(Frame(index, poses, (shadow_view,))))
+                    shadow_map = DeferredPBRShader.depth_bits_to_float(shadow_img.depth_raw_bits)
+                    shadow_light_idx = lit_shader.primary_shadow_light_idx
+
                 for (h, w), items in by_size.items():
                     for i in range(0, len(items), BATCH_MAX_VIEWS):
                         chunk = items[i:i + BATCH_MAX_VIEWS]
                         cviews = tuple(
                             CameraView(
-                                name, tuple(float(v) for v in entry["K"]),
+                                name,
+                                tuple(float(v) for v in entry["K"]),
                                 np.asarray(entry["Twc"], dtype=np.float64),
-                                h, w, cull=cull, near=float(entry.get("near", episode.near if hasattr(episode, "near") else 0.01)),
+                                h,
+                                w,
+                                cull=cull,
+                                near=float(entry.get("near", episode.near if hasattr(episode, "near") else 0.01)),
                             )
                             for name, entry in chunk
                         )
-                        images = renderer.render(renderer.prepare_views(Frame(index, poses, cviews)))
-                        renderer.synchronize()
-                        for (name, entry), img in zip(chunk, images, strict=True):
-                            if lit_shader is not None:
-                                tri_dev = img.triangle_raw.reshape(-1)
-                                hit_dev = tri_dev != np.iinfo(np.int32).max
-                                zbuf_np = img.depth_raw_bits.cpu().numpy().astype(np.int32, copy=False).view(np.float32)
-                                zbuf_dev = torch.as_tensor(np.ascontiguousarray(zbuf_np), device=tri_dev.device, dtype=torch.float32)
-                                lit_rgb, lit_depth = lit_shader.shade(
-                                    zbuf_dev, tri_dev, hit_dev, poses,
-                                    np.asarray(entry["Twc"], dtype=np.float64),
-                                    tuple(float(v) for v in entry["K"]), h, w,
-                                )
-                                renderer.synchronize()
-                                rgb = lit_rgb.cpu().numpy().reshape(h, w, 3)
-                                depth = lit_depth.cpu().numpy().reshape(h, w)
-                            else:
-                                rgb = img.rgb.cpu().numpy().reshape(h, w, 3)
-                                tri = img.triangle_raw.cpu().numpy().reshape(h, w)
-                                depth = img.depth_raw_bits.cpu().numpy().astype(np.int32, copy=False).view(np.float32).reshape(h, w)
-                                depth = np.where(tri != np.iinfo(np.int32).max, depth, 0.0).astype(np.float32)
-                            out_frames[name] = (
-                                (np.ascontiguousarray(rgb, dtype=np.uint8).tobytes(), "u1", rgb.shape),
-                                (np.ascontiguousarray(depth, dtype=np.float32).tobytes(), "<f4", depth.shape),
+                        images = renderer.render(
+                            renderer.prepare_views(Frame(index, poses, cviews)),
+                            skip_color=(lit_shader is not None),
+                        )
+                        if lit_shader is not None:
+                            zbuf_batch = torch.stack([img.depth_raw_bits for img in images], dim=0)
+                            tid_batch = torch.stack([img.triangle_raw for img in images], dim=0)
+                            twc_batch = np.stack([np.asarray(entry["Twc"], dtype=np.float32) for _, entry in chunk])
+                            k_batch = tuple(tuple(float(v) for v in entry["K"]) for _, entry in chunk)
+                            lit_rgb_b, lit_depth_b = lit_shader.shade_batch(
+                                zbuf_batch,
+                                tid_batch,
+                                poses,
+                                twc_batch,
+                                k_batch,
+                                h,
+                                w,
+                                shadow_map=shadow_map,
+                                light_vp=light_vp,
+                                shadow_light_idx=shadow_light_idx,
+                                shadow_bias=shadow_bias,
+                                shadow_strength=shadow_strength,
                             )
-            _send(protocol, {"frames": out_frames})
+                            renderer.synchronize()
+                            for vi, (name, _entry) in enumerate(chunk):
+                                if shm_name and shm_layout:
+                                    _lh, _lw, rgb_off, depth_off = shm_layout[name]
+                                    shm_cache.write_frame(shm_name, rgb_off, depth_off, lit_rgb_b[vi], lit_depth_b[vi], h, w)
+                                else:
+                                    rgb = lit_rgb_b[vi].cpu().numpy().reshape(h, w, 3)
+                                    depth = lit_depth_b[vi].cpu().numpy().reshape(h, w)
+                                    out_frames[name] = (
+                                        (np.ascontiguousarray(rgb, dtype=np.uint8).tobytes(), "u1", rgb.shape),
+                                        (np.ascontiguousarray(depth, dtype=np.float32).tobytes(), "<f4", depth.shape),
+                                    )
+                        else:
+                            depths_dev = [
+                                torch.where(
+                                    img.triangle_raw != int32_max,
+                                    DeferredPBRShader.depth_bits_to_float(img.depth_raw_bits),
+                                    torch.zeros((h, w), device=img.rgb.device, dtype=torch.float32),
+                                )
+                                for img in images
+                            ]
+                            renderer.synchronize()
+                            for (name, _entry), img, depth_dev in zip(chunk, images, depths_dev, strict=True):
+                                if shm_name and shm_layout:
+                                    _lh, _lw, rgb_off, depth_off = shm_layout[name]
+                                    shm_cache.write_frame(shm_name, rgb_off, depth_off, img.rgb, depth_dev, h, w)
+                                else:
+                                    rgb = img.rgb.cpu().numpy().reshape(h, w, 3)
+                                    depth = depth_dev.cpu().numpy().reshape(h, w)
+                                    out_frames[name] = (
+                                        (np.ascontiguousarray(rgb, dtype=np.uint8).tobytes(), "u1", rgb.shape),
+                                        (np.ascontiguousarray(depth, dtype=np.float32).tobytes(), "<f4", depth.shape),
+                                    )
+            response = {"ok": True} if shm_name else {"frames": out_frames}
+            response["using_ascendc"] = bool(lit_shader is not None and lit_shader.using_ascendc)
+            response["shadows_active"] = shadow_map is not None
+            _send(protocol, response)
             index += 1
     except Exception:
         traceback.print_exc()
@@ -716,6 +644,68 @@ def _worker_main() -> None:
         except Exception:
             pass
         raise SystemExit(1)
+    finally:
+        for _val in locals().get("scenes", {}).values():
+            if len(_val) > 2 and _val[2] is not None:
+                try:
+                    _val[2].close()
+                except Exception:
+                    pass
+            try:
+                _val[1].close()
+            except Exception:
+                pass
+        if shm_cache is not None:
+            shm_cache.close()
+
+
+_WORKER_LOCK = threading.RLock()
+_RESIDENT_WORKERS: dict[tuple[str, str, str], tuple[subprocess.Popen, int]] = {}
+
+
+def _reset_workers_after_fork() -> None:
+    global _WORKER_LOCK
+    _WORKER_LOCK = threading.RLock()
+    _RESIDENT_WORKERS.clear()
+
+
+os.register_at_fork(after_in_child=_reset_workers_after_fork)
+
+
+def _shutdown_resident_workers() -> None:
+    my_pid = os.getpid()
+    with _WORKER_LOCK:
+        for proc, owner_pid in list(_RESIDENT_WORKERS.values()):
+            if owner_pid == my_pid:
+                _terminate_proc(proc)
+        _RESIDENT_WORKERS.clear()
+
+
+def _terminate_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.stdin and not proc.stdin.closed:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if proc.stdout and not proc.stdout.closed:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_resident_workers)
 
 
 class Sapien3Renderer:
@@ -723,19 +713,27 @@ class Sapien3Renderer:
 
     def __init__(self, scene, first_cam: dict, *, mode: str = "npu_tex",
                  hidden_ids=(), skip_names=(), cull: float = 1.0,
-                 task: str = "live", name: str = "live_000", workdir: str | None = None):
+                 task: str = "live", name: str = "live_000", workdir: str | None = None,
+                 shadows: bool | None = None, shadow_size: int | None = None,
+                 shadow_bias: float | None = None, shadow_strength: float | None = None,
+                 shadow_half_extent: float | None = None):
+        self._owner_pid = os.getpid()
+        self._render_lock = threading.RLock()
+        self._proc = None
+        self._request_timeout = float(os.environ.get("SAPIEN3_NPU_REQUEST_TIMEOUT_S", "180"))
+        if not math.isfinite(self._request_timeout) or self._request_timeout <= 0:
+            raise ValueError("SAPIEN3_NPU_REQUEST_TIMEOUT_S must be positive and finite")
         self.mode = mode
-        self.root = Path(tempfile.mkdtemp(
-            prefix="sapien3_npu_render_",
-            dir=workdir or os.environ.get("SAPIEN3_NPU_RENDER_WORK"),
-        ))
-        self.export = Sapien3LiveExport(
-            scene, hidden_ids=hidden_ids, skip_names=skip_names, near=float(first_cam.get("near", 0.01)),
+        self._resident = os.environ.get("SAPIEN3_NPU_RESIDENT_WORKER", "1") != "0"
+        self.shadows = (
+            os.environ.get("SAPIEN3_NPU_SHADOWS", "0") not in ("", "0", "false", "False")
+            if shadows is None
+            else bool(shadows)
         )
-        pairs, scenes, ep_id = self.export.write(
-            self.root, task, name, first_cam["name"], first_cam["W"], first_cam["H"],
-            first_cam["K_mat"], first_cam["Twc"],
-        )
+        self.shadow_size = int(os.environ.get("SAPIEN3_NPU_SHADOW_SIZE", "1024")) if shadow_size is None else int(shadow_size)
+        self.shadow_bias = float(os.environ.get("SAPIEN3_NPU_SHADOW_BIAS", "0.008")) if shadow_bias is None else float(shadow_bias)
+        self.shadow_strength = float(os.environ.get("SAPIEN3_NPU_SHADOW_STRENGTH", "1.0")) if shadow_strength is None else float(shadow_strength)
+        self.shadow_half_extent = float(os.environ.get("SAPIEN3_NPU_SHADOW_HALF_EXTENT", "2.0")) if shadow_half_extent is None else float(shadow_half_extent)
 
         npu_src = os.environ.get("STEWARD_NPU_SRC")
         vendor = os.environ.get("STEWARD_NPU_TEX_VENDOR")
@@ -743,77 +741,192 @@ class Sapien3Renderer:
             cand = Path(__file__).resolve().parents[2] / "npu" / "src"
             if cand.is_dir():
                 npu_src = str(cand)
+        if npu_src and npu_src not in sys.path:
+            sys.path.insert(0, npu_src)
         if not npu_src or not vendor:
-            if npu_src and npu_src not in sys.path:
-                sys.path.insert(0, npu_src)
             import steward_npu
             from steward_npu.renderer_tex import paths
 
             npu_src = npu_src or str(Path(steward_npu.__file__).resolve().parents[1])
             vendor = vendor or str(paths.vendor_dir())
-        py = os.environ.get("STEWARD_NPU_PYTHON") or sys.executable
-        cann = os.environ.get("ASCEND_TOOLKIT_HOME", "/usr/local/Ascend/cann-8.5.2")
-        card = os.environ.get("NPU_DEVICE")
-        if card is None or card == "":
-            raise RuntimeError("NPU_DEVICE must name one physical NPU card index")
 
-        cmd = (
-            "set -eo pipefail; "
-            "unset PYTHONPATH LD_LIBRARY_PATH LD_PRELOAD VK_ICD_FILENAMES MUJOCO_GL PYOPENGL_PLATFORM ASCEND_VISIBLE_DEVICES; "
-            f"source {shlex.quote(cann + '/set_env.sh')}; "
-            f"export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(str(card))}; "
-            f"export LD_LIBRARY_PATH={shlex.quote(str(Path(py).resolve().parents[1] / 'lib'))}:${{LD_LIBRARY_PATH:-}}:/usr/local/Ascend/driver/lib64; "
-            f"export PYTHONPATH={shlex.quote(npu_src + ':' + str(Path(__file__).resolve().parent))}; "
-            "export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONDONTWRITEBYTECODE=1; "
-            f"source {shlex.quote(vendor + '/bin/set_env.bash')}; "
-            f"exec {shlex.quote(py)} -u {shlex.quote(str(Path(__file__).resolve()))} --worker"
+        from steward_npu.sim_bridge import SceneCache, ShmFrameBuffer, compute_fast_sapien_key
+
+        self._shm = ShmFrameBuffer()
+        cache_base = Path(workdir or os.environ.get("SAPIEN3_NPU_RENDER_WORK") or tempfile.gettempdir())
+        cache_dir = Path(os.environ.get("SAPIEN3_NPU_CACHE_DIR") or (cache_base / "sapien3_scene_cache"))
+        cache = SceneCache(cache_dir)
+        near = float(first_cam.get("near", 0.01))
+        include_lit = (mode == "tex_lit")
+        fast_key, fast_handles = compute_fast_sapien_key(
+            scene, hidden_ids=hidden_ids, skip_names=skip_names, near=near, include_lit=include_lit
         )
-        self._proc = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        _send(self._proc.stdin, {
-            "pairs_root": str(pairs), "scenes_root": str(scenes), "episode_id": ep_id,
-            "mode": mode, "cull": cull, "vendor": vendor,
-        })
-        resp = _recv(self._proc.stdout)
-        if not resp or "error" in resp or not resp.get("ready"):
-            self.close()
-            raise RuntimeError(f"SAPIEN 3 NPU renderer failed to initialize: {resp}")
+        ep_slot_name = f"{name}_p{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        episode_args = dict(
+            task=task, name=ep_slot_name, cam_name=first_cam["name"], width=first_cam["W"], height=first_cam["H"],
+            K=first_cam["K_mat"], cam2world_cv=first_cam["Twc"], include_lit=include_lit,
+        )
+        fast_hit = (
+            cache.refresh_episode(fast_key, poses=_entity_poses(fast_handles), **episode_args)
+            if fast_key is not None
+            else None
+        )
+        if fast_hit is not None:
+            pairs, scenes, ep_id, cache_key, from_cache = fast_hit
+            # Lightweight pose-only proxy avoids 35s CPU mesh re-extraction on cache hits!
+            class _CachedExportProxy:
+                def __init__(self, handles, near_val, meta_path: Path):
+                    self.handles = handles
+                    self.near = near_val
+                    meta = json.loads(meta_path.read_text())
+                    self.entities = meta.get("entities", [])
+                    self.notes = meta.get("notes", [])
+                    self.F = np.empty((int(meta.get("tris", 0)), 3), dtype=np.int32)
+                    self.textures = [None] * len(json.loads((scenes / task / "template.json").read_text()).get("textures", []))
+
+                def poses(self) -> np.ndarray:
+                    return _entity_poses(self.handles)
+
+            self.export = _CachedExportProxy(fast_handles, near, pairs / ep_id / "meta.json")
+        else:
+            self.export = Sapien3LiveExport(
+                scene, hidden_ids=hidden_ids, skip_names=skip_names, near=near,
+            )
+            pairs, scenes, ep_id, cache_key, from_cache = cache.get_or_write(
+                self.export, override_key=fast_key, **episode_args,
+            )
+        self.root = pairs.parent
+        self._private_ep_dir: Path | None = pairs / ep_id
+        self._scene_key = f"{cache_key}|{mode}|{float(cull):.6g}"
+        self._load_req = {
+            "op": "load",
+            "pairs_root": str(pairs),
+            "scenes_root": str(scenes),
+            "episode_id": ep_id,
+            "scene_key": cache_key,
+            "mode": mode,
+            "cull": float(cull),
+            "vendor": vendor,
+        }
+
+        py = os.environ.get("STEWARD_NPU_PYTHON") or sys.executable
+        cann = os.environ.get("ASCEND_TOOLKIT_HOME") or os.environ.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/cann-8.5.2"
+        driver_lib = os.environ.get("ASCEND_DRIVER_LIB_PATH", "/usr/local/Ascend/driver/lib64")
+        card = os.environ.get("NPU_DEVICE")
+        try:
+            if card is None or card == "":
+                raise RuntimeError("NPU_DEVICE must name one physical NPU card index")
+
+            worker_key = (str(card), str(vendor), str(py))
+            my_pid = os.getpid()
+            with _WORKER_LOCK:
+                entry = _RESIDENT_WORKERS.get(worker_key) if self._resident else None
+                proc = None
+                if entry is not None:
+                    cand_proc, owner_pid = entry
+                    if owner_pid == my_pid and cand_proc.poll() is None:
+                        proc = cand_proc
+                    else:
+                        _RESIDENT_WORKERS.pop(worker_key, None)
+
+                if proc is None:
+                    cmd = (
+                        "set -eo pipefail; "
+                        "unset PYTHONPATH LD_LIBRARY_PATH LD_PRELOAD VK_ICD_FILENAMES MUJOCO_GL PYOPENGL_PLATFORM ASCEND_VISIBLE_DEVICES; "
+                        f"source {shlex.quote(cann + '/set_env.sh')}; "
+                        f"export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(str(card))}; "
+                        f"export LD_LIBRARY_PATH={shlex.quote(str(Path(py).resolve().parents[1] / 'lib'))}:${{LD_LIBRARY_PATH:-}}:{shlex.quote(driver_lib)}; "
+                        f"export PYTHONPATH={shlex.quote(npu_src + ':' + str(Path(__file__).resolve().parent))}${{PYTHONPATH:+:$PYTHONPATH}}; "
+                        "export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONDONTWRITEBYTECODE=1; "
+                        f"source {shlex.quote(vendor + '/bin/set_env.bash')}; "
+                        f"exec {shlex.quote(py)} -u {shlex.quote(str(Path(__file__).resolve()))} --worker"
+                    )
+                    proc = subprocess.Popen(
+                        ["bash", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                    )
+                    try:
+                        os.set_blocking(proc.stdin.fileno(), False)
+                        os.set_blocking(proc.stdout.fileno(), False)
+                        init_resp = _request(proc, {"op": "init", "vendor": vendor}, self._request_timeout)
+                        if not init_resp or "error" in init_resp or not init_resp.get("ready"):
+                            raise RuntimeError(f"SAPIEN 3 NPU worker failed to start: {init_resp}")
+                    except BaseException:
+                        _terminate_proc(proc)
+                        raise
+                    if self._resident:
+                        _RESIDENT_WORKERS[worker_key] = (proc, my_pid)
+
+                self._proc = proc
+                self._worker_key = worker_key
+                resp = _request(proc, self._load_req, self._request_timeout)
+                if not resp or "error" in resp or not resp.get("ready"):
+                    raise RuntimeError(f"SAPIEN 3 NPU renderer failed to initialize: {resp}")
+        except BaseException:
+            self.close(force_kill=True)
+            raise
+        resp["disk_cache_hit"] = from_cache
         self.runtime = resp
 
     def render_views(self, views: dict) -> dict:
         """Render ``{cam: {K: (fx,fy,cx,cy), Twc: 4x4, H: int, W: int, near: float}}`` -> ``{cam: (rgb, depth_m)}``."""
-        poses = self.export.poses()
-        _send(self._proc.stdin, {"poses": poses, "views": views})
-        resp = _recv(self._proc.stdout)
-        if not resp or "error" in resp:
-            raise RuntimeError(f"SAPIEN 3 NPU renderer error: {resp}")
-        out = {}
-        for name, ((rb, rdt, rsh), (db, ddt, dsh)) in resp["frames"].items():
-            rgb = np.frombuffer(rb, dtype=np.dtype(rdt)).reshape(rsh).copy()
-            depth = np.frombuffer(db, dtype=np.dtype(ddt)).reshape(dsh).copy()
-            out[name] = (rgb, depth)
-        return out
+        if os.getpid() != self._owner_pid:
+            raise RuntimeError("Cannot render with an inherited SAPIEN 3 NPU renderer after fork")
+        with self._render_lock:
+            if self._proc is None:
+                raise RuntimeError("SAPIEN 3 NPU renderer is closed")
+            poses = self.export.poses()
+            shm_name, shm_layout = self._shm.ensure_layout(views)
+            with _WORKER_LOCK:
+                try:
+                    resp = _request(self._proc, {
+                        "op": "render",
+                        "scene_key": self._scene_key,
+                        "load_req": self._load_req,
+                        "poses": poses,
+                        "views": views,
+                        "shm_name": shm_name,
+                        "shm_layout": shm_layout,
+                        "shadows": self.shadows,
+                        "shadow_size": self.shadow_size,
+                        "shadow_bias": self.shadow_bias,
+                        "shadow_strength": self.shadow_strength,
+                        "shadow_half_extent": self.shadow_half_extent,
+                    }, self._request_timeout)
+                    if not resp or "error" in resp or not resp.get("ok"):
+                        raise RuntimeError(f"SAPIEN 3 NPU renderer error: {resp}")
+                    self.runtime.update(
+                        using_ascendc=resp["using_ascendc"],
+                        shadows_active=resp["shadows_active"],
+                    )
+                    count = "ascendc_captures" if resp["using_ascendc"] else "other_captures"
+                    self.runtime[count] = self.runtime.get(count, 0) + 1
+                except BaseException:
+                    self.close(force_kill=True)
+                    raise
+            return self._shm.read_frames(shm_layout)
 
-    def close(self) -> None:
-        proc = getattr(self, "_proc", None)
-        if proc is None:
+    def close(self, *, force_kill: bool = False) -> None:
+        """Release this handle and stop its worker when requested."""
+        if os.getpid() != self._owner_pid:
             return
-        self._proc = None
-        if proc.stdin and not proc.stdin.closed:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        if proc.stdout and not proc.stdout.closed:
-            proc.stdout.close()
+        with self._render_lock:
+            with _WORKER_LOCK:
+                proc = self._proc
+                self._proc = None
+                if proc is not None and (force_kill or not self._resident):
+                    if self._resident:
+                        entry = _RESIDENT_WORKERS.get(self._worker_key)
+                        if entry is not None and entry[0] is proc:
+                            del _RESIDENT_WORKERS[self._worker_key]
+                    _terminate_proc(proc)
+            self._shm.close()
+            ep_dir = getattr(self, "_private_ep_dir", None)
+            self._private_ep_dir = None
+            if ep_dir is not None:
+                try:
+                    shutil.rmtree(ep_dir, ignore_errors=True)
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

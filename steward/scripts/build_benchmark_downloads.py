@@ -127,7 +127,8 @@ def build(output):
         return digest
 
     catalogs = ["scenarios/" + name + ".toml" for name in ("benchmark-scenes", "steward", "steward-open")]
-    pins = {"catalog": {p: snapshot(p) for p in catalogs}, "split": snapshot("config/benchmark-splits.v1.json"),
+    pins = {"catalog": {p: snapshot(p) for p in catalogs}, "split": snapshot("config/benchmark-splits.v2.json"),
+            "splitV1": snapshot("config/benchmark-splits.v1.json"),
             "groups": {}, "worlds": {}, "bundles": {"robocasa365": kitchen_bundle(output)}}
     groups = {name: {} for name in TREES}
     # Read the manifest on the publishing host. Clients only need the requested shard.

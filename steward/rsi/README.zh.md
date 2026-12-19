@@ -209,6 +209,13 @@ curl -s localhost:7400/wca/scene > "$EP/world_state.json"
   python -m steward_rsi export-sft steward/rsi/runs/r1 --out steward/rsi/runs/sft_r1.jsonl
   ```
   仅从官方通过且不在留出集中的回合提取多轮对话（保留 `reasoning_content` 思考文本与 `tool_calls`，按内容哈希去重），导出标准 OpenAI SFT JSONL。
+- **可选的 World-ICL 记忆**。在 RSI 配置的 `[world_icl]` 下设置 `enabled = true` 即可使用内置规则和任务经验卡。省略该节或设置 `enabled = false` 时，提示词、动作预测和评分保持原样，也不记录本轮记忆。
+  RSI 根据任务和机器人选择规则及最多两张经验卡。可通过 `playbook_path` 和 `library_path` 指定相对于配置文件的只读 JSON 文件。启用后，指定文件缺失或无效会中止运行。每轮的选择结果保存在 `wicl_guidance.json` 中。
+  `openai_compat` 代理将所选内容加入系统提示词，开启轨迹记录后还会记录提供给模型和模型实际引用的编号。未使用代理时，Universal Ego 通过 `ego_state` 提供所选内容。两种方式下，`ego_state` 都会提供近期操作记录，并可在原样重试时建议调整抓法。建议不会拦截动作或更新经验库。使用 `export-sft --strip-world-icl` 可从导出样本中移除注入的系统提示块及相应引用标记。
+- **从已评分的轮次学习**。在 `[world_icl]` 中同时设置 `enabled = true` 和 `learn = true`，`round` 完成评审后才会启动回放验证。只开启 `enabled` 时，推理使用原始只读输入，忽略学习产生的版本。可用 `round --no-rehearse` 跳过本轮学习。预演和 `round --no-review` 也会跳过学习。
+  执行 `python -m steward_rsi rehearse <round_dir>` 可对已评分的轮次重新验证。RSI 在诊断前排除 `[gate].holdout_seeds` 指定的保留集和无效回合。顾问模型根据分组后的失败统计提出并复核规则。本地程序提供备用规则并调整经验卡。加上 `--offline` 可在生成建议时跳过顾问模型，回放仍会运行已配置的控制器，可能产生模型调用和仿真费用。
+  每次尝试使用候选经验重跑最多 6 个失败的开发集回合和 6 个原本成功的对照回合。`max_rehearsal_tries`、`max_rehearsal_episodes`、`max_rehearsal_anchors` 分别限制尝试次数、失败回合数和对照回合数，默认值为 2、6、6，均须为正整数。所有入选回合的结果都须可比，全部对照回合须继续成功，且至少一个收到修订建议的失败回合转为成功。若修改了全局规则且选中了至少两个失败回合，则至少需要两个转为成功。缺少成功对照时不发布。
+  每次验证的报告保存在 `<round_dir>/wicl_rehearsal/`。规则和经验卡共用一个版本，保存在 `<output_dir>/wicl/versions/`。不同实验应使用独立输出目录。学习模式读取最新的完整版本。执行 `python -m steward_rsi restore-world-icl N` 可恢复历史版本，其中 0 表示使用配置指定的原始输入。恢复时会新建版本并保留历史记录。
 - **8 卡昇腾 NPU 模板与卡健康体检**：见 [`SERVING_NPU.md`](SERVING_NPU.md) 与 `profiles/npu_8card_{4b,180b_quant,api}.toml`；在 NPU 主机上运行 `check` 会自动检查 `npu-smi info`，拦截处于 `Alarm` 异常状态的卡号。
 
 ## 运行单次基准评测

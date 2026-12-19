@@ -150,26 +150,46 @@ PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi doro-round --scenario test-si
 
 ## 外部 benchmark 场景
 
-在 `/console` 依次选择 Benchmark、数据集划分和场景 ID。任务描述跟随选择变化，只有选中的场景与当前加载的 World 一致时才显示目标进度。每个划分的 ID 从 0 开始。**Steward（内置）** 将所选场景加载到当前 World，未划分的场景单独列出。外部场景独立运行，点击**场景自检**可在不调用模型的情况下检查场景，点击**运行任务**并确认后用 robot-1 执行一次。
+`/console` 默认按 **Benchmark** 选择场景。依次选择集合、数据集划分和场景 ID。要加载未划分的本地场景，或当前划分清单与已发布的 v2 清单不一致时，请使用此方式。
+
+要跨集合选场景，切换到**按场景和任务**。表格按 6 类环境和 13 类主任务统计 13,884 个场景实例。切换到任务模板计数后，同一任务的光照、相机视角等变体合并统计，全表共有 674 个不同模板。点击环境与主任务交叉处的数字，再选择任务模板和场景实例。
+
+两种方式共用加载和运行按钮，均保留各集合原有的分集和场景 ID。每个分集的 ID 从 0 开始。任务描述跟随选择变化，只有选中的场景与当前加载的 World 一致时才显示目标进度。**Steward（内置）** 将所选场景加载到当前 World。外部场景独立运行，点击**场景自检**可在不调用模型的情况下检查场景，点击**运行任务**并确认后用 robot-1 执行一次。
 
 Windows 下在 Steward 环境安装 `metaworld==3.1.2` 和 `gymnasium==1.4.0` 后，可用 MuJoCo 预览已发布的 MetaWorld 场景。安装 robot-1 的 Ego 配置后，点击**运行任务**可直接启动新任务或接管当前预览。运行时调用已配置的模型，使用 phase1 的 RGB-D 和 MuJoCo 匿名实例掩码，无需 SAM。已配置机器人时，本机预览并排显示 MuJoCo 场景与机器人自我态，可在四个预设视角间切换。相机面板显示场景和夹爪画面及其 phase1 掩码。运行时还能查看机器人的只读对话、计划、事件和适配器评分。选择 Steward 可返回内置 World 控制台。每次运行的 `result.json` 和适配器的 `eval.json` 保存在页面显示的目录中。
 
 Steward 依次使用 `--bench-root`、`STEWARD_BENCH_ROOT` 和挂载目录 `/mnt/sfs_steward/steward-benchmarks`。适配器以当前用户权限运行，请只指定可信目录。没有本地安装时，原命令会从 `https://linxlab-research.com/steward_data/` 下载固定版本的资源包。列举时只取目录信息，运行时下载选中的内置场景或该外部 benchmark 的共享资源，后者可能有数 GB。外部仿真器需要 Linux、Bash 以及当前 Python 环境中对应的原生依赖。
 
-Steward 使用随客户端发布的 SHA-256 校验下载文件，缓存位于 `$XDG_CACHE_HOME/steward/benchmarks`，默认是 `~/.cache/steward/benchmarks`。下载中断后重新执行原命令会复用已完成的包。缓存齐全时可离线运行。可按名称启动开放场景，它们不参与已固定的 v1 划分。
+Steward 使用随客户端发布的 SHA-256 校验下载文件，缓存位于 `$XDG_CACHE_HOME/steward/benchmarks`，默认是 `~/.cache/steward/benchmarks`。下载中断后重新执行原命令会复用已完成的包。缓存齐全时可离线运行。可按名称启动开放场景，它们不参与两个版本的划分。
 
 ```sh
 steward benchmark list
 steward up --scenario bench:puzzle-cat --split train
 steward up --scenario bench:open-fruit-sort
 steward benchmark list --split validation --benchmark robotwin
+steward benchmark list --split train --benchmark libero --split-version v1
 steward up --scenario bench:robotwin --split validation --index 0
 steward up --scenario bench:steward --split test --all
 steward up --scenario bench:libero --bench-set task-id=2 --bench-set init=0
 steward up --scenario bench:libero --bench-mode ego --api-port 0 --segmentation-config ''
 ```
 
-`--split train|validation|test` 加载 `config/benchmark-splits.v1.json`。各集合内部按场景以 60%、30%、10% 为目标划分，VLABench 整套保留给测试集。自带场景集合名为 `steward`。从筛选结果复制从零开始的 `index`，或用 `--all` 依次运行所选场景，默认运行第一项。结果记录清单的 SHA-256。按划分运行时不能改写固定参数。省略划分可手动选场景。这些命令选择并运行场景，不会训练模型。
+`--split train|validation|test` 在已发布的目录和含有 `config/benchmark-splits.v2.json` 的主机上默认使用 v2。只有 v1 的安装目录沿用 v1。复现旧实验时，在 `benchmark list` 和 `up` 中都指定 `--split-version v1`。复用从零开始的 `index` 前请核对结果记录的 `manifestSha256`。例如，LIBERO Spatial 的任务 5 从训练集第 0 号移到第 99 号。
+
+| 集合 | 训练 | 验证 | 测试 |
+|---|---:|---:|---:|
+| RoboCasa | 213 | 53 | 50 |
+| LIBERO | 104 | 26 | 0 |
+| RoboTwin | 32 | 8 | 10 |
+| MetaWorld | 36 | 9 | 5 |
+| Steward | 22 | 6 | 6 |
+| 七个纯测试集合 | 0 | 0 | 13,284 |
+| ALOHA（仅端口） | 0 | 0 | 20 |
+| 合计 | 407 | 102 | 13,375 |
+
+v2 按技能大类或套件对训练池进行分层。RoboCasa Target 和 MetaWorld ML45 测题保留在测试集。VLABench、LIBERO-Plus、LIBERO-PRO、SimplerEnv、MolmoSpaces、CALVIN 和 ManiSkill3 只用于测试。LIBERO 变体用于评估熟悉任务在不同干扰下的鲁棒性。v2 剔除了 LIBERO-Plus 的 90 条重复记录，将 ManiSkill2 归档。表中统计场景条目，不展开多个随机种子。跨集合运行全部智能体任务时排除 ALOHA，测试集共 13,355 条。
+
+自带场景集合名为 `steward`。从筛选结果复制 `index`，或用 `--all` 依次运行所选场景，默认运行第一项。按划分运行时不能改写固定参数。省略划分可手动选场景。划分适用于 benchmark 命令和控制台，不会过滤历史训练数据或独立运行的 RSI 实验。
 
 `list` 每行列出一个场景、可选参数和缺失路径。默认的 `smoke` 不调用模型，`smoke_passed` 只表示仿真和机器人接口通过检查。`serve` 在本机回环地址开放机器人接口，`ego` 连接对应的 Steward 本体并打印 Ego API 地址。两者均可用 Ctrl+C 停止。ALOHA 只支持 `smoke` 和 `serve`。安装对应本体、配置 Ego profile 和模型访问后，`agent` 会派发一条任务指令，再从 `eval.json` 读取评测器给出的布尔值 `success`，只有评测成功才记为 `passed`。`--bench-timeout` 默认 900 秒，限制冒烟测试或机器人启动时长。每次启动都会打印本次在 `<root>/batches/benchmarks` 下的独立目录，内含 `run.log` 和 `result.json`。
 

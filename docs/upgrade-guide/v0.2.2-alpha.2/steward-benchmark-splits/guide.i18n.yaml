@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.2-alpha.2/steward-benchmark-splits/guide.md
+/:
+  en: d11a3a47d4bf3d27
+  zh: ef42773d805ea7c1
+/steward-benchmark-indices-change-in-v2:
+  en: 6f1b57a3c73c39e3
+  zh: c01c4374e307607e
+/steward-benchmark-indices-change-in-v2/change:
+  en: da5ce537e7fd7678
+  zh: eb3a9b42b92bfa3d
+/steward-benchmark-indices-change-in-v2/migration:
+  en: 19c9c19be40c02e3
+  zh: d6865302ce887882

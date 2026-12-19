@@ -1,6 +1,8 @@
 """Build scene-local device geometry and MODE1 material tables."""
 
 import json
+import os
+import threading
 
 import numpy as np
 import torch
@@ -101,7 +103,48 @@ def prepare_geometry(data, episode, device, entity_field):
     vertices = _tensor(data["V"], torch.float32, device)
     faces = _tensor(data["F"], torch.int64, device)
     owners = _tensor(data["vobj"], torch.int64, device)
-    centers, radii, chunk_owners = chunk_spheres(vertices, faces, owners)
+    geom_path = episode.geometry.resolve()
+    sphere_cache = geom_path.with_name(f"{geom_path.stem}_chunk_spheres.npz")
+    try:
+        st = geom_path.stat()
+        geom_size, geom_mtime = int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        geom_size, geom_mtime = -1, -1
+    centers = radii = chunk_owners = None
+    if sphere_cache.is_file() and geom_size >= 0:
+        try:
+            with np.load(sphere_cache, allow_pickle=False) as sc:
+                if (
+                    int(sc["num_faces"]) == len(faces)
+                    and int(sc["num_verts"]) == len(vertices)
+                    and int(sc["geom_size"]) == geom_size
+                    and int(sc["geom_mtime"]) == geom_mtime
+                ):
+                    centers = _tensor(sc["cc"], torch.float32, device)
+                    radii = _tensor(sc["cr"], torch.float32, device)
+                    chunk_owners = _tensor(sc["cent"], torch.int64, device)
+        except Exception:
+            centers = radii = chunk_owners = None
+    if centers is None:
+        centers, radii, chunk_owners = chunk_spheres(vertices, faces, owners)
+        if geom_size >= 0:
+            try:
+                tmp_cache = sphere_cache.with_name(
+                    f".{geom_path.stem}_spheres_{os.getpid()}_{threading.get_ident()}.npz"
+                )
+                np.savez(
+                    tmp_cache,
+                    num_faces=np.int64(len(faces)),
+                    num_verts=np.int64(len(vertices)),
+                    geom_size=np.int64(geom_size),
+                    geom_mtime=np.int64(geom_mtime),
+                    cc=centers.cpu().numpy(),
+                    cr=radii.cpu().numpy(),
+                    cent=chunk_owners.cpu().numpy(),
+                )
+                tmp_cache.replace(sphere_cache)
+            except OSError:
+                pass
     return dict(V=vertices, Fg=faces, vobj=owners, cent=chunk_owners.contiguous(),
                 cc=centers.contiguous(), cr=radii.contiguous()), float(data["near"])
 

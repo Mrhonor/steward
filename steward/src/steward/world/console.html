@@ -177,6 +177,26 @@
   #worldControls #body { max-width: min(100%, 280px); }
   #worldPanels[hidden], #benchPanel [hidden], #task:empty, #benchHint:empty, #benchResult:empty { display: none; }
   #benchPanel { margin: 14px 16px 0; min-width: 0; }
+  .benchModes, #benchUnits { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .benchModes { margin-bottom: 10px; }
+  .benchModes button { font-size: 13px; }
+  .benchModes [aria-pressed="true"] { border-color: var(--gt); color: var(--gt); }
+  #benchUnits { margin-left: auto; }
+  #benchSelectors, #benchCategoryFields { display: contents; }
+  #benchCategoryDetail { margin-top: 8px; overflow-wrap: anywhere; color: var(--muted); }
+  #benchCategories summary { cursor: pointer; padding: 8px 0; color: var(--gt); }
+  .matrixScroll { overflow-x: auto; }
+  #benchMatrix { font-size: 13px; white-space: nowrap; }
+  #benchMatrix th, #benchMatrix td { padding: 2px; text-align: center; }
+  #benchMatrix th:first-child { text-align: left; position: sticky; left: 0; background: var(--card); }
+  #benchMatrix th { color: var(--muted); font-weight: 500; }
+  #benchMatrix button { width: 100%; min-width: 62px; padding: 4px 8px; border-color: transparent;
+    background: color-mix(in srgb, var(--gt) var(--intensity), var(--bg)); }
+  #benchMatrix button:hover { border-color: var(--gt); }
+  #benchMatrix [aria-pressed="true"] { border-color: var(--ego); color: var(--ego); background: var(--bg); font-weight: bold; }
+  #benchMatrix .emptyCell { color: var(--muted); }
+  #benchMatrix tfoot { font-weight: 600; }
+  @media (pointer: coarse) { #benchMatrix button { min-height: 44px; } }
   #task { color: var(--text); margin-top: 12px; overflow-wrap: anywhere; }
   .benchFields { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; }
   .benchFields label { flex: 1 1 150px; min-width: 0; color: var(--muted); font-size: 13px; }
@@ -241,21 +261,41 @@
   <span class="err" id="error"></span>
 </header>
 <section class="card" id="benchPanel" aria-label="Benchmark 场景">
+  <div class="benchModes">
+    <button id="benchByGroup" aria-pressed="true">按 Benchmark</button>
+    <button id="benchByTask" aria-pressed="false" disabled>按场景和任务</button>
+    <div id="benchUnits" hidden>
+      <button id="benchInstances" aria-pressed="true">场景实例</button>
+      <button id="benchTemplates" aria-pressed="false">任务模板</button>
+    </div>
+  </div>
+  <div id="benchCategoryError" class="err" role="alert"></div>
   <div class="benchFields">
-    <label>Benchmark<select id="benchGroup" disabled></select></label>
-    <label>数据集划分<select id="benchSplit" disabled></select></label>
-    <label id="benchFilterLabel" hidden>筛选<input type="search" id="benchFilter" placeholder="编号或任务名"></label>
-    <label class="benchScene">场景 ID<select id="benchScene" disabled></select></label>
+    <div id="benchSelectors">
+      <label>Benchmark<select id="benchGroup" disabled></select></label>
+      <label>数据集划分<select id="benchSplit" disabled></select></label>
+      <label id="benchFilterLabel" hidden>筛选<input type="search" id="benchFilter" placeholder="编号或任务名"></label>
+      <label class="benchScene">场景 ID<select id="benchScene" disabled></select></label>
+    </div>
+    <div id="benchCategoryFields" hidden>
+      <label class="benchScene">任务模板<select id="benchTemplate" disabled></select></label>
+      <label class="benchScene">场景实例<select id="benchInstance" disabled></select></label>
+    </div>
     <button id="benchLoad" disabled>加载场景</button>
     <button id="benchAgent" hidden>运行任务</button>
     <button id="benchStop" hidden>停止任务</button>
     <button id="benchRefresh" title="重新读取场景目录">刷新目录</button>
   </div>
+  <div id="benchCategoryDetail" aria-live="polite" hidden></div>
   <div id="task"></div>
   <div class="err" id="benchError" role="alert"></div>
   <div id="benchHint" role="status"></div>
   <div id="benchResult" aria-live="polite"></div>
   <details id="benchFiles" hidden><summary>运行目录</summary><code id="benchPath"></code></details>
+  <details id="benchCategories" hidden>
+    <summary id="benchSummary">选择场景和任务</summary>
+    <div class="matrixScroll"><table id="benchMatrix" aria-label="环境与主任务分布"></table></div>
+  </details>
 </section>
 <div class="wrap" id="benchCameras" hidden>
   <div class="top">
@@ -2018,6 +2058,168 @@ function benchmarkDisplay() {
 const displayBenchmark = benchmarkDisplay();
 
 // Benchmark selections share one set of controls with built-in and locally authored Worlds.
+function indexCategories(source, catalog) {
+  if (!catalog.revision || source.revision !== catalog.revision) {
+    throw new Error('当前数据集划分与分类版本不一致，请按 Benchmark 选择。');
+  }
+  const { environments, tasks, variants, labels } = source;
+  const cells = new Map(), byRow = new Map();
+  const total = tasks.length + ':' + environments.length;
+  for (const [name, partitions] of Object.entries(source.groups)) {
+    for (const [partition, pairs] of Object.entries(partitions)) {
+      const rows = catalog.groups[name]?.splits[partition];
+      if (rows?.length !== pairs.length) throw new Error('场景数量与分类不符，请刷新目录。');
+      pairs.forEach(([labelId, variantId], index) => {
+        const label = labels[labelId], row = rows[index];
+        const x = tasks.indexOf(label.task), y = environments.indexOf(label.environment);
+        if (row.index !== index || x < 0 || y < 0 || !variants[variantId]) {
+          throw new Error('场景索引与分类不符，请刷新目录。');
+        }
+        const key = x + ':' + y;
+        const entry = { name, partition, row, label, variant: variants[variantId], key };
+        byRow.set(row, entry);
+        // A template may span rooms. Deduplicate each total independently.
+        for (const id of [key, x + ':' + environments.length, tasks.length + ':' + y, total]) {
+          if (!cells.has(id)) cells.set(id, { count: 0, templates: new Map() });
+          const cell = cells.get(id);
+          cell.count++;
+          if (!cell.templates.has(label.template)) cell.templates.set(label.template, []);
+          if (id === key) cell.templates.get(label.template).push(entry);
+        }
+      });
+    }
+  }
+  return { environments, tasks, cells, byRow, total: cells.get(total) };
+}
+
+function categoryPicker(choose, selection) {
+  const byTask = $('benchByTask'), byGroup = $('benchByGroup'), panel = $('benchCategories');
+  const template = $('benchTemplate'), instance = $('benchInstance'), matrix = $('benchMatrix');
+  const instances = $('benchInstances'), templates = $('benchTemplates'), error = $('benchCategoryError');
+  let catalog, grid, active, pending, original, grouped = false;
+  const format = n => n.toLocaleString('en-US');
+  function draw() {
+    const { environments, tasks, cells, total } = grid;
+    const measure = cell => grouped ? cell.templates.size : cell.count;
+    instances.setAttribute('aria-pressed', String(!grouped));
+    templates.setAttribute('aria-pressed', String(grouped));
+    setText(instances, '场景实例 · ' + format(total.count));
+    setText(templates, '任务模板 · ' + format(total.templates.size));
+    function line(task, x) {
+      const columns = [...environments, '合计'].map((area, y) => {
+        const key = x + ':' + y, cell = cells.get(key);
+        if (!cell) return '<td class="emptyCell">–</td>';
+        const value = format(measure(cell));
+        if (x === tasks.length || y === environments.length) return '<td>' + value + '</td>';
+        const intensity = Math.round(50 * Math.log1p(measure(cell)) / Math.log1p(measure(total)));
+        return '<td><button data-cell="' + key + '" aria-pressed="' + (key === active) +
+          '" aria-label="' + esc(area + ' · ' + task + ' · ' + value) + '" style="--intensity:' +
+          intensity + '%">' + value + '</button></td>';
+      });
+      return '<tr><th scope="row">' + esc(task) + '</th>' + columns.join('') + '</tr>';
+    }
+    const header = ['主任务', ...environments, '合计'].map(s => '<th scope="col">' + esc(s) + '</th>');
+    setHtml(matrix, '<thead><tr>' + header.join('') + '</tr></thead><tbody>' + tasks.map(line).join('') +
+      '</tbody><tfoot>' + line('合计', tasks.length) + '</tfoot>');
+  }
+  function members() {
+    return grid.cells.get(active).templates.get(template.value);
+  }
+  instance.onchange = () => {
+    const { name, partition, row, label, variant } = members()[Number(instance.value)];
+    setText($('benchCategoryDetail'), [label.zone, label.description, variant, name + ' / ' + partition + ' / ' + row.index].join(' · '));
+    choose(name, partition, row.index);
+  };
+  function selectTemplate(previous) {
+    const rows = members();
+    instance.replaceChildren(...rows.map(({ name, partition, row, variant }, i) =>
+      new Option(name + ' / ' + partition + ' / ' + row.index + ' · ' + variant, String(i))));
+    instance.value = String(Math.max(0, rows.indexOf(previous)));
+    instance.onchange();
+  }
+  template.onchange = () => selectTemplate();
+  function selectCell(key, previous) {
+    active = key;
+    const cell = grid.cells.get(key);
+    const choices = [...cell.templates].sort((a,b) => b[1].length - a[1].length);
+    const first = choices[0][1][0].label;
+    setText($('benchSummary'), first.environment + ' × ' + first.task + ' · ' + format(cell.count) +
+      ' 条场景 · ' + cell.templates.size + ' 个模板');
+    template.replaceChildren(...choices.map(([id, rows]) => {
+      const description = rows.every(r => r.label === rows[0].label) ? rows[0].label.description : rows[0].label.task;
+      return new Option(description + ' · ' + rows.length + ' 条 · ' + id, id);
+    }));
+    if (previous) template.value = previous.label.template;
+    template.disabled = instance.disabled = false;
+    selectTemplate(previous);
+    draw();
+  }
+  matrix.onclick = event => {
+    const button = event.target.closest('button[data-cell]');
+    if (button && button.dataset.cell !== active) {
+      selectCell(button.dataset.cell);
+      matrix.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
+    }
+  };
+  instances.onclick = () => { grouped = false; draw(); };
+  templates.onclick = () => { grouped = true; draw(); };
+  function mode(enabled) {
+    panel.hidden = $('benchCategoryFields').hidden = $('benchCategoryDetail').hidden = $('benchUnits').hidden = !enabled;
+    $('benchSelectors').hidden = enabled;
+    byGroup.setAttribute('aria-pressed', String(!enabled));
+    byTask.setAttribute('aria-pressed', String(enabled));
+    setText(error, '');
+  }
+  byGroup.onclick = () => {
+    pending = null;
+    byTask.disabled = !catalog?.revision;
+    const previous = !panel.hidden && (active ? selection() : original);
+    mode(false);
+    if (previous) choose(previous.name, previous.partition, previous.index);
+  };
+  byTask.onclick = async () => {
+    if (!panel.hidden || byTask.disabled) return;
+    const requested = pending = {};
+    byTask.disabled = true;
+    try {
+      if (!grid) {
+        const source = await api('GET', '/console/benchmark/taxonomy');
+        if (requested !== pending) return;
+        grid = indexCategories(source, catalog);
+      }
+      original = selection();
+      const previous = grid.byRow.get(original.row);
+      mode(true);
+      panel.open = true;
+      if (previous) selectCell(previous.key, previous);
+      else {
+        active = null;
+        template.disabled = instance.disabled = true;
+        template.replaceChildren(new Option('请先选择环境和主任务', ''));
+        instance.replaceChildren(new Option('请先选择任务模板', ''));
+        setText($('benchSummary'), '选择环境与主任务');
+        setText($('benchCategoryDetail'), '');
+        choose('', '', '');
+        draw();
+      }
+    } catch (e) {
+      if (requested !== pending) return;
+      mode(false);
+      setText(error, '无法使用场景分类。' + e.message);
+    } finally {
+      if (requested === pending) byTask.disabled = false;
+    }
+  };
+  return next => {
+    mode(false);
+    pending = null;
+    grid = null;
+    original = null;
+    catalog = next;
+    byTask.disabled = !next?.revision;
+  };
+}
+
 function scenePicker() {
   const group = $('benchGroup'), split = $('benchSplit'), scene = $('benchScene'), filter = $('benchFilter');
   const load = $('benchLoad'), agent = $('benchAgent'), refreshButton = $('benchRefresh');
@@ -2028,6 +2230,9 @@ function scenePicker() {
   const preview = () => current()?.preview && data.requiresLinux;
   const entries = () => current()?.splits[split.value] || [];
   const selected = () => scene.value === '' ? null : entries()[Number(scene.value)];
+  const resetCategories = categoryPicker(choose, () => ({
+    name: group.value, partition: split.value, index: scene.value, row: selected(),
+  }));
   const worldScenario = () => world() && selected() ? catalog.find(s => s.name === selected().name) : null;
   const running = () => job.status === 'running';
   const matches = () => job.benchmark === group.value && job.split === split.value
@@ -2131,6 +2336,7 @@ function scenePicker() {
     task.title = matches() && job.instruction || description;
   }
   function hint() {
+    if (!$('benchCategories').hidden && !selected()) return '点击表格中的数量，选择任务模板和场景实例。';
     if (!group.value) return '选择 Benchmark、数据集划分和场景 ID。';
     if (!split.value) return '请选择数据集划分。';
     if (!selected()) return scene.disabled ? '没有匹配的场景，请修改筛选条件。' : '请选择场景 ID。';
@@ -2177,7 +2383,10 @@ function scenePicker() {
     group.value = name;
     group.onchange();
     split.value = partition;
-    split.onchange();
+    if (!$('benchCategories').hidden && name) {
+      // Avoid building thousands of hidden options when browsing a large split.
+      scene.replaceChildren(new Option(label(entries()[index]), String(index)));
+    } else split.onchange();
     scene.value = String(index);
     describe();
   }
@@ -2195,6 +2404,7 @@ function scenePicker() {
   async function readCatalog() {
     if (busy) return;
     busy = true;
+    resetCategories(null);
     clearTimeout(timer);
     fill(group, '正在读取…', []);
     group.onchange();
@@ -2216,6 +2426,7 @@ function scenePicker() {
     try { job = await api('GET', '/console/benchmark/status'); }
     catch (e) { setText($('benchError'), '无法读取运行状态：' + e.message); }
     fill(group, '选择 Benchmark', names.map(k => [k, k === 'steward' ? 'Steward（内置）' : k]));
+    resetCategories(data);
     restore();
     busy = false;
     renderRun(job);

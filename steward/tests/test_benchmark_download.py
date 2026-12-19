@@ -74,6 +74,44 @@ env = {{ PYTHONPATH = "unused" }}
         yield urls, requests, pins
 
 
+def test_versioned_downloads_share_assets_and_pin_results_to_the_selected_split(published, tmp_path, capsys):
+    urls, requests, pins = published
+    cdn.PINS.write_bytes((json.dumps(pins, indent=2) + "\n").encode())
+    previous = cdn.DownloadCache().root
+    old = pins["split"]
+    data = json.loads(gzip.decompress(urls[f"downloads/{old}.gz"]))
+    data.update(version=2, holdouts=[data.pop("holdout")], archived=[], port_only=[])
+    group = data["benchmarks"]["steward"]
+    group["train"], group["validation"] = group["validation"], group["train"]
+    raw = json.dumps(data).encode()
+    current = sha256(raw).hexdigest()
+    pins.update(split=current, splitV1=old)
+    cdn.PINS.write_bytes((json.dumps(pins, indent=2) + "\n").encode())
+    assert cdn.DownloadCache().root == previous
+    args = ["--root", str(tmp_path), "up", "--scenario", "bench:steward", "--split", "train"]
+    assert main([*args, "--split-version", "v1"]) == 0
+    urls[f"downloads/{current}.gz"] = gzip.compress(b"corrupted")
+    assert main(args) == 2
+    assert "SHA-256 mismatch" in capsys.readouterr().err
+    urls[f"downloads/{current}.gz"] = gzip.compress(raw)
+    assert main(args) == 0
+    results = [json.loads(path.read_bytes()) for path in tmp_path.rglob("result.json")]
+    assert sorted((r["splitVersion"], r["scenario"], r["manifestSha256"]) for r in results) == [
+        ("v1", "bench:cat", old), ("v2", "bench:dog", current)]
+    urls.clear()
+    assert main([*args, "--split-version", "v1"]) == 0
+    assert main([*args, "--split-version", "v2"]) == 0
+    assert requests.count(f"downloads/{old}.gz") == 1
+    assert requests.count(f"downloads/{current}.gz") == 2
+    # A v1-only pin set must never read the unverified v2 file in this shared cache.
+    pins["split"] = pins.pop("splitV1")
+    cdn.PINS.write_bytes((json.dumps(pins, indent=2) + "\n").encode())
+    capsys.readouterr()
+    assert main(["benchmark", "list", "--split", "train"]) == 0
+    assert json.loads(capsys.readouterr().out)["scenario"] == "bench:cat"
+    assert main(["benchmark", "list", "--split", "train", "--split-version", "v2"]) == 2
+
+
 def test_split_fetches_only_selected_world_and_repairs_offline(published, tmp_path):
     urls, requests, pins = published
     assert main(["benchmark", "list", "--split", "validation"]) == 0

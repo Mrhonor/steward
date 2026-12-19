@@ -986,7 +986,7 @@ class CalvinRenderer:
             f"source {shlex.quote(cann + '/set_env.sh')}; "
             f"export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(str(card))}; "
             f"export LD_LIBRARY_PATH={shlex.quote(str(Path(py).resolve().parents[1] / 'lib'))}:${{LD_LIBRARY_PATH:-}}:/usr/local/Ascend/driver/lib64; "
-            f"export PYTHONPATH={shlex.quote(npu_src + ':' + str(Path(__file__).resolve().parent))}; "
+            f"export PYTHONPATH={shlex.quote(npu_src + ':' + str(Path(__file__).resolve().parent))}${{PYTHONPATH:+:$PYTHONPATH}}; "
             "export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONDONTWRITEBYTECODE=1; "
             f"source {shlex.quote(vendor + '/bin/set_env.bash')}; "
             f"exec {shlex.quote(py)} -u {shlex.quote(str(Path(__file__).resolve()))} --worker"

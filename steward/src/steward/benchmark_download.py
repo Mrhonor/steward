@@ -23,7 +23,7 @@ import zipfile
 
 BASE = "https://linxlab-research.com/steward_data/steward-benchmarks/"
 PINS = Path(__file__).with_name("benchmark_downloads.json")
-SPLIT = "config/benchmark-splits.v1.json"
+SPLIT_PATHS = {v: f"config/benchmark-splits.{v}.json" for v in ("v1", "v2")}
 LIBERO = "53b6776952c61959f75ac9a9e413f0cd383ab7a9b98f24a899e50b61ec315fb6"
 WORLD = "sources/steward/"
 MOUNT = Path("/mnt/sfs_steward/steward-benchmarks")
@@ -187,15 +187,29 @@ class DownloadCache:
     def __init__(self):
         data = PINS.read_bytes()
         self.pins = json.loads(data)
+        # Changing only the partition must not invalidate gigabytes of v1 simulator archives.
+        if "splitV1" in self.pins:
+            assets = self.pins.copy()
+            assets["split"] = assets.pop("splitV1")
+            data = (json.dumps(assets, indent=2) + "\n").encode()
         base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
         self.root = (base / "steward" / "benchmarks" / hashlib.sha256(data).hexdigest()[:16]).resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._installed = set()
+        self.split_version = None
 
-    def catalog(self, split):
+    def catalog(self, split, version=None):
         """Fetch small catalogs only, including the split manifest when requested."""
         if split:
-            _fetch(self.root, *_snapshot(SPLIT, self.pins["split"]))
+            if "splitV1" in self.pins:
+                version = version or "v2"
+                digest = self.pins["splitV1" if version == "v1" else "split"]
+            else:
+                if version == "v2":
+                    raise DownloadError("this release does not include a v2 split manifest")
+                version, digest = "v1", self.pins["split"]
+            _fetch(self.root, *_snapshot(SPLIT_PATHS[version], digest))
+            self.split_version = version
         return [_fetch(self.root, *_snapshot(key, digest)) for key, digest in self.pins["catalog"].items()
                 if not split or key != "scenarios/steward-open.toml"]
 

@@ -580,6 +580,13 @@ class StewardHost:
         def console_page(q, b):
             return Binary(CONSOLE_HTML.read_bytes(), "text/html; charset=utf-8")
 
+        def scene_taxonomy(q, b):
+            try:
+                content = CONSOLE_HTML.with_name("scene_taxonomy.json").read_bytes()
+            except OSError as exc:
+                raise HttpError(503, "场景分类文件不可用，请检查 Steward 安装。") from exc
+            return Binary(content, "application/json; charset=utf-8")
+
         def doro_context(q, b):
             try:
                 after = int(q.get("after", "0"))
@@ -605,6 +612,7 @@ class StewardHost:
             ("GET", "/"): console_page,
             ("GET", "/console"): console_page,
             ("GET", "/console/benchmarks"): guard(lambda q, b: self.benchmarks.catalog()),
+            ("GET", "/console/benchmark/taxonomy"): scene_taxonomy,
             ("POST", "/console/benchmark/run"): guard(lambda q, b: self.benchmarks.start(b)),
             ("GET", "/console/benchmark/frame"): guard(lambda q, b: self.benchmarks.frame(q.get("camera"))),
             ("GET", "/console/benchmark/status"): guard(lambda q, b: self.benchmarks.status()),

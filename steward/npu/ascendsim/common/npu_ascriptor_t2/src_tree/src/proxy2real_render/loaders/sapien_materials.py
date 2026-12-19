@@ -70,13 +70,21 @@ def _sapien3(episode, data, device):
     return base, np.zeros_like(base), uv, np.zeros(len(base), np.float32), slots, images
 
 
-def prepare_scene(episode, device):
-    with np.load(episode.geometry) as pack, np.load(episode.scene) as data:
+def prepare_scene(episode, device, *, geometry_only: bool = False):
+    with np.load(episode.geometry) as pack:
         geometry, near = prepare_geometry(pack, episode, device, "obj_inst")
-        if episode.sapien_version == SAPIEN2:
-            base, emission, uv, density, slots, images = _sapien2(episode, pack, data, device)
-        else:
-            base, emission, uv, density, slots, images = _sapien3(episode, data, device)
+        if geometry_only:
+            triangles = len(geometry["Fg"])
+            return dict(
+                **geometry,
+                sapien_version=episode.sapien_version,
+                ex=torch.zeros(triangles, dtype=torch.int8, device=device),
+            ), near
+        with np.load(episode.scene) as data:
+            if episode.sapien_version == SAPIEN2:
+                base, emission, uv, density, slots, images = _sapien2(episode, pack, data, device)
+            else:
+                base, emission, uv, density, slots, images = _sapien3(episode, data, device)
     triangles = len(geometry["Fg"])
     if uv.shape != (triangles, 3, 2) or base.shape != (triangles, 3):
         raise ValueError(f"Material and geometry triangle counts differ in {episode.scene}")
