@@ -15,26 +15,36 @@ import time
 
 MESSAGES = "/anthropic/v1/messages"
 SEGMENT = "/sam3/api/segment"
-ROUTES = {MESSAGES: ("deepseek", "api.deepseek.com", 512 * 1024),
+ROUTES = {MESSAGES: ("deepseek", "api.deepseek.com", 4 * 1024 * 1024),
           SEGMENT: ("sam", "127.0.0.1", 4 * 1024 * 1024)}
 MAX_REPLY = 8 * 1024 * 1024
 TOOL_BETA = "mid-conversation-tool-changes-2026-07-01"
 
 
 class Usage:
-    """Reserve attempts before dispatch so concurrent calls and retries share a hard limit."""
+    """Bound provider concurrency without cutting a valid episode short."""
 
     def __init__(self):
         self.lock = Lock()
-        self.remaining = {"deepseek": 8, "sam": 24}
+        self.slots = {"deepseek": BoundedSemaphore(1), "sam": BoundedSemaphore(2)}
+        self.next_message = 0.0
         self.completed = {"deepseek": 0, "sam": 0}
 
-    def reserve(self, service):
-        with self.lock:
-            if self.remaining[service] == 0:
-                return False
-            self.remaining[service] -= 1
-            return True
+    @contextmanager
+    def slot(self, service):
+        slot = self.slots[service]
+        if not slot.acquire(timeout=10):
+            yield False
+            return
+        try:
+            if service == "deepseek":
+                delay = self.next_message - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                self.next_message = time.monotonic() + 1
+            yield True
+        finally:
+            slot.release()
 
     def record(self, service):
         with self.lock:
@@ -122,8 +132,12 @@ class _Handler(BaseHTTPRequestHandler):
             if not re.fullmatch("multipart/form-data; boundary=[0-9a-f]{32}", mime):
                 return self._headers(415)
             headers = {"Content-Type": mime}
-        if not self.server.usage.reserve(service):
-            return self._headers(429)
+        with self.server.usage.slot(service) as acquired:
+            if not acquired:
+                return self._headers(503)
+            self._forward(service, host, body, headers)
+
+    def _forward(self, service, host, body, headers):
         self.started = False
         try:
             # The shared SAM gateway balances across four devices. Use one local replica.

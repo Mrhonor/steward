@@ -105,22 +105,28 @@ class RelayTests(unittest.TestCase):
     def test_segment_never_receives_deepseek_credentials(self):
         result = b'{"results":[]}'
         self.sam.return_value.getresponse.side_effect = lambda: response(result, "application/json")
-        for _ in range(24):
+        for _ in range(26):
             self.assertEqual(self.request(relay.SEGMENT, b"test", FORM), (200, result))
-        self.assertEqual(self.request(relay.SEGMENT, b"test", FORM)[0], 429)
         self.tls.assert_not_called()
         self.sam.assert_called_with("127.0.0.1", 18100, timeout=120)
         self.sam.return_value.request.assert_called_with("POST", "/api/segment", b"test",
                                                         {"Content-Type": FORM})
-        self.assertEqual(self.usage.counts(), {"deepseek": 0, "sam": 24})
+        self.assertEqual(self.usage.counts(), {"deepseek": 0, "sam": 26})
 
-    def test_concurrent_failures_consume_budget_without_exposing_errors(self):
+    def test_concurrent_failures_release_the_slot_without_exposing_errors(self):
         self.tls.return_value.getresponse.side_effect = OSError(self.key)
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with patch.object(relay.time, "sleep"), ThreadPoolExecutor(max_workers=3) as pool:
             results = list(pool.map(lambda _: self.request(), range(11)))
-        self.assertCountEqual(results, [(502, b"")] * 8 + [(429, b"")] * 3)
-        self.assertEqual(self.tls.call_count, 8)
+        self.assertCountEqual(results, [(502, b"")] * 11)
+        self.assertEqual(self.tls.call_count, 11)
         self.assertEqual(self.usage.counts()["deepseek"], 0)
+
+    def test_paid_calls_are_paced_without_an_episode_request_cutoff(self):
+        with patch.object(relay.time, "sleep") as pause:
+            for _ in range(10):
+                self.assertEqual(self.request(), (200, STREAM))
+        self.assertTrue(pause.called)
+        self.assertEqual(self.usage.counts()["deepseek"], 10)
 
     def test_bad_response_or_truncated_stream_does_not_count(self):
         self.tls.return_value.getresponse.side_effect = [

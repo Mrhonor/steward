@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 bash build-node.sh "$source_dir"
 data=$PWD/extensions
 mkdir -p "$data"/{inside,bench,packages,extbuild}
-install -m644 relay.py cases.py episode.sh "$data/inside/"
+install -m644 relay.py cases.py driver.py episode.sh "$data/inside/"
 install -m644 Dockerfile.extensions "$data/extbuild/Dockerfile"
 docker build -t steward-ci:extensions "$data/extbuild"
 src=/mnt/sfs_steward/steward-benchmarks

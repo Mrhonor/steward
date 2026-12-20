@@ -43,14 +43,14 @@ def publish_next(token, *, extensions=False):
     now = int(time.time())
     table = "extensions" if extensions else "reports"
     check = "r" if extensions else "j"
-    # Optional episodes may start after almost a day in their own queue.
+    timestamp = 'MAX(j.created, r.updated)' if extensions else 'j.created'
     cutoff = now - (3 if extensions else 1) * 86400
     with jobs.transaction() as db:
         job = db.execute(f"""
             SELECT j.id, j.sha, {check}.summary, r.attempts,
                    CASE WHEN {check}.state IN ('queued','running') THEN 'pending' ELSE {check}.state END AS verdict
             FROM {table} r JOIN jobs j ON r.job=j.id JOIN reports current ON current.job=j.id
-            WHERE r.next_at<=? AND j.created>=? AND r.sent IS NOT verdict
+            WHERE r.next_at<=? AND {timestamp}>=? AND r.sent IS NOT verdict
             ORDER BY r.next_at, j.rowid LIMIT 1
         """, (now, cutoff)).fetchone()
     if job is None:

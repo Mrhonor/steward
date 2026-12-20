@@ -60,7 +60,7 @@ def validate_coverage(taxonomy):
         raise ValueError("Expected 11 task types and all five LIBERO suites")
 
 
-def outcome(group, index, result):
+def check_selection(group, index, result):
     if (result.get("mode") != "agent" or result.get("scenario") != "bench:" + group
             or result.get("split") != "validation" or result.get("splitVersion") != "v2"
             or result.get("manifestSha256") != REVISION or result.get("index") != index
@@ -68,12 +68,16 @@ def outcome(group, index, result):
         raise ValueError("Wrong episode or split")
     if group == "robocasa" and result["params"].get("seed") != str(KITCHENS[index]):
         raise ValueError("Unexpected kitchen seed")
-    success = result.get("eval", {}).get("success")
-    if success is True and result.get("status") == "passed":
-        return 0
-    if success is False and result.get("status") == "incomplete":
-        return 10
-    return 1
+
+
+def verdict(result):
+    """Only a completed, officially scored episode may have a policy outcome."""
+    if result.get("infra_error") or type(result.get("success")) is not bool:
+        return 1
+    reason = result.get("endReason")
+    if result["success"]:
+        return 0 if reason == "success" else 1
+    return {"agent_done": 10, "horizon_done": 11, "timeout": 12}.get(reason, 1)
 
 
 if __name__ == "__main__":
@@ -87,9 +91,3 @@ if __name__ == "__main__":
             raise SystemExit(78)
         validate_coverage(json.loads(Path("src/steward/world/scene_taxonomy.json").read_bytes()))
         selector(group, index)
-    else:
-        files = Path("/tmp/results/batches/benchmarks").glob("validation-*/*/result.json")
-        path, = files
-        result = json.loads(path.read_bytes())
-        code = outcome(group, index, result)
-        raise SystemExit(code if int(sys.argv[3]) == int(code != 0) else 1)

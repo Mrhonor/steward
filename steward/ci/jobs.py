@@ -42,8 +42,10 @@ def init():
 
         db.execute("""CREATE TABLE IF NOT EXISTS extensions (
             job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-            state TEXT, summary TEXT, cases TEXT DEFAULT '[]',
+            state TEXT, summary TEXT, cases TEXT DEFAULT '[]', updated INTEGER DEFAULT 0,
             sent TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER DEFAULT 0)""")
+        if not any(row["name"] == "updated" for row in db.execute("PRAGMA table_info(extensions)")):
+            db.execute("ALTER TABLE extensions ADD COLUMN updated INTEGER DEFAULT 0")
 
 
 def get(job_id):
@@ -56,8 +58,10 @@ def submit(source, pr, sha, *, report=False):
     """Admit a delivery once. For each SHA only its latest job may publish a verdict."""
     with transaction() as db:
         now = int(time.time())
-        db.execute("DELETE FROM jobs WHERE created < ? AND state NOT IN ('queued','running')",
-                   (now - 7 * 86400,))
+        cutoff = now - 7 * 86400
+        db.execute("""DELETE FROM jobs WHERE created < ? AND state NOT IN ('queued','running')
+                      AND NOT EXISTS (SELECT 1 FROM extensions WHERE job=jobs.id
+                        AND (state IN ('queued','running') OR updated>=?))""", (cutoff, cutoff))
         old = db.execute("SELECT * FROM jobs WHERE source=?", (source,)).fetchone()
         if old:
             if (old["pr"], old["sha"]) != (pr, sha):
@@ -104,9 +108,6 @@ def extension_result(job_id):
 
 def claim_extension():
     with transaction() as db:
-        db.execute("""UPDATE extensions SET state='error', summary='Extension queue deadline expired'
-                    WHERE state='queued' AND job IN (SELECT id FROM jobs WHERE created < ?)""",
-                   (time.time() - 86400,))
         row = db.execute("""SELECT j.id,j.sha,j.pr FROM extensions e JOIN jobs j ON j.id=e.job
                           WHERE e.state='queued' ORDER BY j.rowid LIMIT 1""").fetchone()
         if row:
@@ -117,5 +118,5 @@ def claim_extension():
 
 def update_extension(job_id, state, summary, cases):
     with transaction() as db:
-        db.execute("""UPDATE extensions SET state=?,summary=?,cases=? WHERE job=? AND state='running'""",
-                   (state, summary, json.dumps(cases), job_id))
+        db.execute("""UPDATE extensions SET state=?,summary=?,cases=?,updated=? WHERE job=? AND state='running'""",
+                   (state, summary, json.dumps(cases), int(time.time()), job_id))

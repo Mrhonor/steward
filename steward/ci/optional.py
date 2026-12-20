@@ -1,5 +1,6 @@
 """Serial live v2 validation. Its container, queue and verdict are independent of the required gate."""
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -18,6 +19,22 @@ LABEL = "com.linxlab.steward-ci=extensions"
 DATA = Path("/opt/steward-ci/extensions")
 LOGS = worker.WORK / "extensions"
 TOTAL = sum(map(len, cases.CASES.values()))
+# The RSI driver owns scoring. Allow setup, two startup waits and teardown outside its 1800 s.
+CONTAINER_WATCHDOG = 2700
+
+
+def metrics(output):
+    """Publish only bounded integer counters from the isolated container."""
+    for line in reversed(output.splitlines()):
+        if line.startswith(b"STEWARD_METRICS ") and len(line) < 200:
+            try:
+                values = json.loads(line.split(b" ", 1)[1])
+            except (ValueError, RecursionError):
+                return {}
+            if isinstance(values, dict):
+                return {k: v for k, v in values.items()
+                        if k in {"steps", "limit"} and type(v) is int and 0 <= v < 2**31}
+    return {}
 
 
 def cleanup():
@@ -32,27 +49,27 @@ def episode(archive, key, job, group, index):
                   DATA / "bench": "/home/steward-benchmarks", DATA / "packages": "/packages"}
         with relay.serve(bridge / "api.sock", key) as usage:
             try:
-                args = ["--bench-set", f"seed={cases.KITCHENS[index]}"] if group == "robocasa" else []
-                worker.start_container(NAME, LABEL, IMAGE, mounts, group, str(index), *args)
+                worker.start_container(NAME, LABEL, IMAGE, mounts, group, str(index))
                 try:
-                    code = int(worker.docker("wait", NAME, timeout=540))
+                    code = int(worker.docker("wait", NAME, timeout=CONTAINER_WATCHDOG))
                 except subprocess.TimeoutExpired:
                     code = 124
                 log = LOGS / f"{job}-{group}-{index}.log"
-                log.write_bytes(worker.docker("logs", NAME) + b"\n")
+                output = worker.docker("logs", NAME)
+                log.write_bytes(output + b"\n")
             finally:
                 cleanup()
-        return code, usage.counts()
+        return code, {**usage.counts(), **metrics(output)}
 
 
 def classify(code, counts):
     if code == 78:
         return "dependency_mismatch"
     if code == 124:
-        return "timeout"
+        return "infrastructure_timeout"
     if not counts["deepseek"] or not counts["sam"]:
         return "missing_live_response"
-    return {0: "passed", 10: "incomplete"}.get(code, "error")
+    return {0: "passed", 10: "agent_done", 11: "horizon_done", 12: "timeout"}.get(code, "error")
 
 
 def run_matrix(row, key, archive, results):
@@ -61,6 +78,7 @@ def run_matrix(row, key, archive, results):
             result = {"benchmark": group, "index": index, "task": task}
             if group == "robocasa":
                 result["seed"] = cases.KITCHENS[index]
+            jobs.update_extension(row["id"], "running", f"Running {group}/{index} ({len(results)+1}/{TOTAL})", results)
             try:
                 code, counts = episode(archive, key, row["id"], group, index)
                 result.update(counts, status=classify(code, counts))
@@ -70,7 +88,7 @@ def run_matrix(row, key, archive, results):
             results.append(result)
             jobs.update_extension(row["id"], "running", f"Completed {len(results)}/{TOTAL}", results)
     passed = sum(x["status"] == "passed" for x in results)
-    incomplete = sum(x["status"] == "incomplete" for x in results)
+    incomplete = sum(x["status"] in {"agent_done", "horizon_done", "timeout"} for x in results)
     errors = TOTAL - passed - incomplete
     state = "error" if errors else "failure" if incomplete else "success"
     return state, f"v2 validation: {passed}/{TOTAL} passed, {incomplete} incomplete, {errors} errors"
@@ -99,8 +117,8 @@ def main():
     cleanup()
     jobs.init()
     with jobs.transaction() as db:
-        db.execute("""UPDATE extensions SET state='error',summary='Extension worker restarted'
-                      WHERE state='running'""")
+        db.execute("""UPDATE extensions SET state='error',summary='Extension worker restarted',updated=?
+                      WHERE state='running'""", (int(time.time()),))
     if not key:
         logging.warning("DeepSeek key not configured. Live validation disabled")
     while True:
