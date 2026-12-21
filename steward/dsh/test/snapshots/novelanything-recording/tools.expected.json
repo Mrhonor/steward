@@ -35,7 +35,13 @@
     "withinRiskLimit": true,
     "issues": [],
     "expiresAt": 100,
-    "plan": {}
+    "plan": {},
+    "motion": {
+      "mayMoveBase": true,
+      "frame": "odometry",
+      "effects": "Drive the base to odometry x,y and optionally turn to yaw. Include the gripper and any carried load in clearance checks.",
+      "pathScope": "Planned route only. Docking, alignment, turns, recovery or retreat can move the base even with zero route length."
+    }
   },
   {
     "job": "job_nav",

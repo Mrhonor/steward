@@ -5,7 +5,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { EgoError, EgoService } from '@steward/dsh-ego'
+import { EgoError, EgoService, stateTolerances, type EgoStateTolerances } from '@steward/dsh-ego'
 import type { Annotation, Forgetting, Candidate, CandidateQuery, EgoQuery, FailureReport, Reflection, EgoSkill, FaceMatchResult, InspectResult, JsonObject, PredictionReceipt, ProblemReport, SkillJob, RecordingId } from '@steward/dsh-ego'
 import { saveCameraCapture } from './camera-capture.ts'
 import { parseCameraCalibration, parseGripperPose } from './sensor-packet.ts'
@@ -36,6 +36,10 @@ export class EgoRuntimeClient extends EgoService {
   })
 
   private base: string
+  private pythonAvailable = false
+  private pluginsAvailable = false
+  private runtimePlugins = false
+  private beliefMode?: 'python-only' | 'correct-egostate'
   private profileRequest?: Promise<'off' | 'toy'>
   private profile: 'off' | 'toy' = process.env.STEWARD_ASSEMBLY_PROFILE === 'toy' ? 'toy' : 'off'
 
@@ -51,6 +55,12 @@ export class EgoRuntimeClient extends EgoService {
 
   private async readAssemblyProfile(): Promise<'off' | 'toy'> {
     const response = await this.call<JsonObject>('GET', '/ego/control')
+    this.pythonAvailable = response.perceptionPython === true
+    const mode = response.pythonBeliefMode
+    if (mode !== undefined && mode !== 'python-only' && mode !== 'correct-egostate') throw new EgoError('Unknown Python belief mode')
+    this.beliefMode = mode
+    this.runtimePlugins = response.runtimePlugins === true
+    this.pluginsAvailable = this.runtimePlugins || (mode === 'correct-egostate' && response.estimatorPlugins === true)
     const profile = response.assemblyProfile === undefined ? 'off' : response.assemblyProfile
     if (profile !== 'off' && profile !== 'toy') throw new EgoError('Unsupported Ego assembly profile')
     const environment = process.env.STEWARD_ASSEMBLY_PROFILE || 'off'
@@ -71,8 +81,12 @@ export class EgoRuntimeClient extends EgoService {
     }
   }
 
-  summary(signal?: AbortSignal): Promise<JsonObject> {
-    return this.call('GET', '/ego/summary', undefined, signal)
+  async summary(signal?: AbortSignal, entity?: string, tolerances?: EgoStateTolerances): Promise<JsonObject> {
+    const limits = stateTolerances(entity, tolerances)
+    const params = new URLSearchParams()
+    if (entity !== undefined) params.set('entity', entity)
+    for (const [key, value] of Object.entries(limits ?? {})) params.set(key, String(value))
+    return this.call('GET', params.size ? '/ego/summary?' + params : '/ego/summary', undefined, signal)
   }
 
   override async bindBody(signal?: AbortSignal): Promise<JsonObject> {
@@ -124,6 +138,22 @@ export class EgoRuntimeClient extends EgoService {
     }
     return camera === undefined ? this.call('POST', '/ego/observe', {}, signal)
       : this.call('POST', '/body/camera', { camera }, signal)
+  }
+
+  override supportsPerceptionPython(): boolean { return this.pythonAvailable }
+
+  override supportsEstimatorPlugins(): boolean { return this.pluginsAvailable }
+  supportsRuntimePlugins(): boolean { return this.runtimePlugins }
+
+  override estimatorPlugin(request: JsonObject, signal?: AbortSignal): Promise<JsonObject> {
+    if (!this.pluginsAvailable) throw new EgoError('Estimator plugins unavailable')
+    return this.call('POST', '/ego/estimator/plugin', request, signal, Math.max(90_000, this.config.timeoutMs))
+  }
+
+  override pythonBeliefMode(): 'python-only' | 'correct-egostate' | undefined { return this.beliefMode }
+
+  override runPerceptionPython(request: JsonObject, signal?: AbortSignal): Promise<JsonObject> {
+    return this.call('POST', '/ego/perception/python', request, signal, Math.max(180_000, this.config.timeoutMs))
   }
 
   async captureCameras(signal?: AbortSignal): Promise<JsonObject> {

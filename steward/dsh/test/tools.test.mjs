@@ -4,6 +4,8 @@ import { mkdtemp, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { egoTools } from '@steward/dsh-tool-ego'
+import { Context } from '@deepseek-ai/cordis'
+import { EgoRuntimeClient } from '@steward/dsh-ego-runtime-client'
 import { CapabilityRunLedger, CapabilityStore, capabilityTools, taskSpecifics } from '@steward/dsh-tool-ego-capabilities'
 import { worldTools } from '@steward/dsh-tool-world'
 import { receiptDenial, reviewExecution } from '@steward/dsh-robot-safety'
@@ -13,6 +15,7 @@ function fakeEgo(receipts = {}) {
   const job = (state) => ({ id: 'job-1', skill: 'pick', receipt: 'rcpt-1', state, message: '', log: [] })
   return {
     calls,
+    supportsPerceptionPython: () => true,
     summary: async () => ({ objects: [] }),
     query: async (q) => { calls.push(['query', q]); return [] },
     observe: async () => ({ visible: [] }),
@@ -48,12 +51,95 @@ function tool(tools, name) {
   return found
 }
 
+test('Python attaches its diagnostic without embedding image bytes in the model text', async () => {
+  const signal = new AbortController().signal
+  const image = { attachmentId: 'image-1', mediaType: 'image/jpeg', width: 8, height: 6, bytes: 3 }
+  const store = { async saveImage(input) {
+    assert.equal(input.data.toString(), 'abc')
+    return image
+  } }
+  const ego = { ...fakeEgo(), async runPerceptionPython(request, received) {
+    assert.equal(received, signal)
+    assert.equal(request.source, 'result=3')
+    return { ok: true, result: 3, frame_id: 'obs_a', jpeg: 'YWJj' }
+  } }
+  for (const profile of ['off', 'toy']) {
+    const python = tool(egoTools(ego, profile, store), 'ego_run_python')
+    const args = { source: 'result=3' }
+    const value = await python.execute(args, { signal })
+    const blocks = python.output.render(args, value)
+    assert.deepEqual(JSON.parse(blocks[0].text), { ok: true, result: 3, frame_id: 'obs_a' })
+    assert.deepEqual(blocks[1], { type: 'image', attachment: image })
+  }
+  assert.equal(egoTools({ ...ego, supportsPerceptionPython: () => false }).some(t => t.name === 'ego_run_python'), false)
+})
+
 test('ego tools expose the robot vocabulary without World State concepts', () => {
   const names = egoTools(fakeEgo()).map(t => t.name)
   assert.deepEqual(names, ['ego_state', 'ego_query', 'ego_observe', 'ego_capture_cameras', 'ego_rgb_recording_start',
     'ego_rgb_recording_status', 'ego_rgb_recording_stop', 'ego_camera_calibration', 'ego_gripper_pose', 'ego_explore', 'ego_predict', 'ego_screw_holes', 'ego_inspect',
-    'ego_match_face', 'ego_annotate', 'ego_forget', 'ego_candidates', 'skill_run', 'skill_status', 'body_stop', 'report_problem'])
+    'ego_match_face', 'ego_annotate', 'ego_forget', 'ego_candidates', 'skill_run', 'skill_status', 'body_stop', 'report_problem', 'ego_run_python'])
   for (const t of egoTools(fakeEgo())) assert.doesNotMatch(t.description, /ground truth|world state/i)
+})
+
+test('both profiles expose source reuse, per-entity evidence and the forecast on a prediction receipt', async () => {
+  const forecast = { affected: ['e:4'], reason: 'target position affects reach' }
+  for (const profile of ['off', 'toy']) {
+    const base = fakeEgo()
+    const ego = { ...base, async predict(...args) { return { ...await base.predict(...args), beliefForecast: forecast } },
+      async summary(_signal, entity) { return { fieldTrust: { entity } } },
+      async runPerceptionPython(args) { return { program_id: args.reuse, camera: args.camera, previous: args.previous } } }
+    const tools = egoTools(ego, profile)
+    const state = await tool(tools, 'ego_state').execute({ entity: 'e:4' }, exec('ego_state'))
+    assert.equal(state.fieldTrust.entity, 'e:4')
+    const predicted = await tool(tools, 'ego_predict').execute({ skill: 'pick', target: 'e:4' }, exec('ego_predict'))
+    assert.deepEqual(predicted.beliefForecast, forecast)
+    const python = tool(tools, 'ego_run_python')
+    const reused = await python.execute({ reuse: 'prog_a', camera: 'wrist', previous: ['obs_a'] }, exec('ego_run_python'))
+    assert.deepEqual(reused, { program_id: 'prog_a', camera: 'wrist', previous: ['obs_a'] })
+    for (const bad of [{}, { source: 'result=1', reuse: 'prog_a' }]) {
+      await assert.rejects(python.execute(bad, exec('ego_run_python')), /exactly one/)
+    }
+  }
+})
+
+test('ego_state forwards only requested field tolerances and rejects invalid values in both profiles', async () => {
+  for (const profile of ['off', 'toy']) {
+    const calls = []
+    const state = tool(egoTools({ ...fakeEgo(), async summary(_signal, entity, limits) {
+      calls.push([entity, limits]); return {}
+    } }, profile), 'ego_state')
+    await state.execute({}, exec('ego_state'))
+    await state.execute({ entity: 'e:4', position_tolerance_mm: 2.5 }, exec('ego_state'))
+    assert.deepEqual(calls, [[undefined, undefined], ['e:4', { position_tolerance_mm: 2.5 }]])
+    for (const key of ['position_tolerance_mm', 'size_tolerance_mm', 'max_age_s']) {
+      assert.equal(state.parameters.properties[key].type, 'number')
+      await assert.rejects(state.execute({ [key]: 1 }, exec('ego_state')), /require an entity/)
+      for (const value of [0, -1, NaN, Infinity, '3', null]) {
+        await assert.rejects(state.execute({ entity: 'e:4', [key]: value }, exec('ego_state')), new RegExp(key))
+      }
+    }
+    assert.equal(calls.length, 2)
+  }
+})
+
+test('summary client encodes supplied tolerances and omits defaults on untargeted requests', async t => {
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async url => { requests.push(new URL(url)); return Response.json({}) })
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  const client = new EgoRuntimeClient(ctx, { endpoint: 'http://ego.invalid', timeoutMs: 1000 })
+  await client.summary()
+  await client.summary(undefined, 'e:1', { position_tolerance_mm: 3, size_tolerance_mm: 2, max_age_s: 0.5 })
+  await client.summary(undefined, 'e:2', { size_tolerance_mm: 4 })
+  assert.equal(requests[0].pathname, '/ego/summary')
+  assert.equal(requests[0].search, '')
+  assert.deepEqual(Object.fromEntries(requests[1].searchParams),
+    {entity: 'e:1', position_tolerance_mm: '3', size_tolerance_mm: '2', max_age_s: '0.5'})
+  assert.deepEqual(Object.fromEntries(requests[2].searchParams), {entity: 'e:2', size_tolerance_mm: '4'})
+  await assert.rejects(client.summary(undefined, undefined, { max_age_s: 2 }), /require an entity/)
+  await assert.rejects(client.summary(undefined, 'e:2', { max_age_s: -1 }), /finite positive/)
+  assert.equal(requests.length, 3)
 })
 
 test('ego_predict forwards only the given parameters and hides the raw path', async () => {
@@ -231,4 +317,126 @@ test('a forgotten capability leaves the list and keeps its reason', async () => 
   await assert.rejects(tool(tools, 'capability_get').execute({ name: 'old_way' }, exec('capability_get')), /no capability/)
   const [file] = await readdir(join(root, 'forgotten'))
   assert.match(file, /^old_way-/)
+})
+
+test('estimator plugin operations require both correction mode and explicit runtime support', async () => {
+  const calls = []
+  const ego = { ...fakeEgo(), supportsEstimatorPlugins: () => true,
+    pythonBeliefMode: () => 'correct-egostate',
+    estimatorPlugin: async (args, signal) => { calls.push([args, signal]); return { revision: 3 } } }
+  const names = ['ego_estimator_inspect', 'ego_plugin_status', 'ego_plugin_select', 'ego_plugin_test', 'ego_plugin_install',
+    'ego_plugin_update', 'ego_plugin_rollback', 'ego_plugin_remove']
+  for (const profile of ['off', 'toy']) {
+    const tools = egoTools(ego, profile)
+    assert.deepEqual(tools.slice(-names.length).map(t => t.name), names)
+    for (const name of names) {
+      const op = name.split('_').at(-1)
+      const args = ['status', 'inspect'].includes(op) ? {} : op === 'select' ? { names: ['furniture'], revision: 2 } : { name: 'audit', revision: 2 }
+      if (['test', 'install', 'update'].includes(op)) args.source = 'def on_frame(ctx): pass'
+      const ctx = exec(name, args)
+      const command = tool(tools, name)
+      const reply = await command.execute(args, ctx)
+      assert.deepEqual(calls.at(-1), [{ ...args, action: op }, ctx.signal])
+      assert.deepEqual(JSON.parse(command.output.render(args, reply)[0].text), { revision: 3 })
+    }
+    const pure = egoTools({ ...ego, pythonBeliefMode: () => 'python-only' }, profile)
+    assert.equal(pure.some(t => names.includes(t.name)), false)
+    const active = egoTools({ ...ego, pythonBeliefMode: () => 'python-only', supportsRuntimePlugins: () => true }, profile)
+    assert.deepEqual(active.filter(t => names.includes(t.name)).map(t => t.name),
+      names.filter(n => n !== 'ego_plugin_select'))
+  }
+})
+
+test('object-estimation policies expose only robot state, program perception and motion controls', () => {
+  const allowed = ['body_stop', 'ego_predict', 'ego_run_python', 'ego_state', 'report_problem', 'skill_run', 'skill_status']
+  for (const mode of ['python-only', 'correct-egostate']) {
+    const tools = egoTools({ ...fakeEgo(), pythonBeliefMode: () => mode })
+    assert.deepEqual(tools.map(t => t.name).sort(), allowed)
+    assert.match(tool(tools, 'ego_run_python').description, /ego_updates/)
+  }
+})
+
+test('predict makes base side effects and two kinds of placement targets explicit in both profiles', async () => {
+  for (const profile of ['off', 'toy']) {
+    const base = fakeEgo()
+    const ego = { ...base, async predict(skill, params) {
+      return { ...await base.predict(skill, params), feasible: params.x !== -1,
+        trialClock: { remainingSeconds: 49 },
+        plan: { path: [[0, 0]], pathLength: 0, predock: [1, 0], dock: [1.3, 0], yaw: 0.1,
+          ...(params.at ? { floor: [1.6, 0] } : { spot: [1.65, 0], support: params.on }) } }
+    } }
+    const predict = tool(egoTools(ego, profile), 'ego_predict')
+    const schema = predict.parameters.properties
+    for (const skill of schema.skill.enum) assert.ok(schema.skill.description.includes(skill + ' — '), skill)
+    assert.ok(!schema.skill.description.includes((profile === 'toy' ? 'insert_screw_into_hole' : 'complete_assembly') + ' — '))
+    assert.match(predict.description, /move the base, including place/)
+    assert.match(schema.at.description, /held object/)
+    for (const args of [{ at: [1.61, 0] }, { on: 'e:4' }]) {
+      const reply = await predict.execute({ skill: 'place', ...args }, exec('ego_predict'))
+      assert.equal(reply.motion.mayMoveBase, true)
+      assert.match(reply.motion.effects, /dock.*release.*back away/)
+      assert.equal(reply.motion.routeLengthM, 0)
+      assert.equal(reply.plan.path, undefined)
+      assert.deepEqual(reply.motion.objectTargetXYM, args.at ? [1.6, 0] : [1.65, 0])
+      assert.deepEqual(reply.motion.basePredockXYM, [1, 0])
+      assert.deepEqual(reply.motion.baseDockXYM, [1.3, 0])
+      assert.equal(reply.motion.baseYawRad, 0.1)
+      assert.equal(reply.trialClock.remainingSeconds, 49)
+    }
+    const denied = await predict.execute({ skill: 'navigate', x: -1, y: 0 }, exec('ego_predict'))
+    assert.equal(denied.motion.baseDockXYM, undefined)
+  }
+})
+
+test('running job retains sampled motion and clock without leaking extra job fields', async () => {
+  const lastMotion = { stage: 'dock', base_motion: 'translate', target_xy: [1.3, 0] }
+  const trialClock = { remainingSeconds: 130 }
+  for (const profile of ['off', 'toy']) {
+    const job = async () => ({ id: 'job-3', skill: 'place', state: 'running', log: [], private: 42, lastMotion, trialClock })
+    const tools = egoTools({ ...fakeEgo(), run: job, job, wait: job }, profile)
+    for (const name of ['skill_run', 'skill_status']) {
+      const info = await tool(tools, name).execute({ receipt: 'r', job: 'job-3' }, exec(name))
+      assert.deepEqual(info.lastMotion, lastMotion)
+      assert.deepEqual(info.trialClock, trialClock)
+      assert.equal(info.private, undefined)
+    }
+    assert.match(tool(tools, 'skill_run').description, /timeout does not cancel/)
+    assert.match(tool(tools, 'ego_explore').description, /physical motion/)
+    assert.match(tool(tools, 'report_problem').description, /does not stop/)
+  }
+})
+
+test('object policy advertises only supported state queries and explains writes', async () => {
+  for (const profile of ['off', 'toy']) {
+    for (const mode of ['python-only', 'correct-egostate']) {
+      const tools = egoTools({ ...fakeEgo(), pythonBeliefMode: () => mode }, profile)
+      const state = tool(tools, 'ego_state')
+      assert.equal(!!state.parameters.properties?.entity, mode === 'correct-egostate')
+      const python = tool(tools, 'ego_run_python')
+      assert.match(python.description, /replace the entire set/)
+      assert.match(python.description, /support-surface/)
+      if (mode === 'python-only') {
+        assert.match(state.description, /rgbdCameras/)
+        assert.doesNotMatch(tool(tools, 'ego_predict').description, /fieldTrust/)
+      }
+    }
+  }
+})
+
+test('place compares the requested and accepted centres in odometry, including a rotated support', async () => {
+  const base = fakeEgo()
+  const ego = { ...base, async predict(...args) {
+    return { ...await base.predict(...args), plan: {
+      support: 'e:3', supportBox: { cx: 2, cy: 1, yaw: Math.PI / 2 }, spot: [1.78, 1.1],
+    } }
+  } }
+  for (const profile of ['off', 'toy']) {
+    const predict = tool(egoTools(ego, profile), 'ego_predict')
+    const args = { skill: 'place', on: 'e:3' }
+    const result = await predict.execute({ ...args, offset: [.1, 0] }, exec('ego_predict'))
+    assert.deepEqual(result.motion.requestedObjectXYM, [2, 1.1])
+    assert.ok(Math.abs(result.motion.targetShiftM - .22) < 1e-10)
+    const automatic = await predict.execute(args, exec('ego_predict'))
+    assert.equal(automatic.motion.targetShiftM, undefined)
+  }
 })

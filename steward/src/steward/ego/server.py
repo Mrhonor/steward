@@ -18,8 +18,10 @@ from steward.assembly_profile import enabled as _assembly_enabled
 
 import os
 from concurrent.futures import CancelledError
+import math
 
 from steward.ego.identity import EgoIdentity
+from steward.ego.perception_python import PythonPerception
 if os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}:
     from steward.ego.universal_runtime import UniversalEgoRuntime as EgoRuntime
 else:
@@ -31,11 +33,15 @@ from steward.net import NO_CONTENT, CancellableHandler, HttpError, JsonServer
 from steward.viewloop import ViewSettings, frame_response
 
 
+# Plugin lifecycle has a dedicated episode audit. Replaying ordinary world requests must
+# never implicitly load agent code. Only runtimes with a plugin manager expose this route.
+PLUGIN_ROUTE = ("POST", "/ego/estimator/plugin")
+
 # Requests that neither change the robot's state nor draw on the world's randomness; all others are
 # applied at a world instant and recorded (:meth:`EgoRuntime.apply`).
 UNRECORDED = frozenset({
     ("GET", "/ego/state"), ("GET", "/ego/control"), ("GET", "/ego/alerts"), ("GET", "/ego/dropped"), ("GET", "/ego/view"),
-    ("POST", "/ego/view"),
+    ("POST", "/ego/view"), ("POST", "/ego/perception/python"),
     ("GET", "/ego/segmentation"),
     ("GET", "/ego/localization"),
     ("GET", "/ego/localization/preview"),
@@ -65,7 +71,7 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         return wrapped
 
     def recorded(route, fn):
-        if route in UNRECORDED:
+        if route in UNRECORDED or route == PLUGIN_ROUTE:
             return fn
         method, path = route
         return lambda q, b: runtime.apply({"method": method, "path": path, "query": q, "body": b}, lambda: fn(q, b))
@@ -78,6 +84,13 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         runtime.body_controls = BodyControls(runtime, robot_identity, _body_joints(runtime))
         runtime.executor.run_work_block = runtime.body_controls.execute
     routes = _routes(runtime)
+    # Universal and native Panda use their own projection and observation APIs.
+    # Their estimator only describes the robot model, not PythonPerception's cameras.
+    if not hasattr(runtime, "object_belief"):
+        routes.pop(("POST", "/ego/perception/python"), None)
+        routes[("GET", "/ego/summary")] = lambda q, b: runtime.summary()
+        routes[("GET", "/ego/control")] = lambda q, b: (
+            {**runtime.control(), "assemblyProfile": "toy"} if _assembly_enabled() else runtime.control())
     universal_or_macro = getattr(runtime, "_is_universal", False) or getattr(runtime, "_is_direct_macro", False)
     if universal_or_macro or getattr(runtime, "supports_observation_requests", False):
         routes[("POST", "/ego/observe")] = lambda q, b: runtime.observe(b)
@@ -210,6 +223,30 @@ def _routes(runtime: EgoRuntime) -> dict:
     if controls is not None and hasattr(runtime, "print_grid"):
         block_routes[("POST", "/body/print-grid")] = lambda q, b: runtime.print_grid(b["side"], b["widthM"])
 
+    python = PythonPerception(runtime)
+    plugins = getattr(runtime, "extension_manager", None) or getattr(runtime, "plugins", None)
+    plugin_routes = {PLUGIN_ROUTE: lambda q, b: plugins.command(b)} if plugins else {}
+
+    def summary(q):
+        limits = {}
+        for key, field, divisor in (("position_tolerance_mm", "center_m", 1000.),
+                                    ("size_tolerance_mm", "size_m", 1000.), ("max_age_s", "max_age_s", 1.)):
+            if key in q:
+                value = float(q[key])
+                if not math.isfinite(value) or value <= 0 or "entity" not in q:
+                    raise ValueError(f"{key} requires an entity and a positive finite value")
+                limits[field] = value / divisor
+        if "entity" in q:
+            return runtime.object_belief(q["entity"], limits)
+        report = runtime.summary()
+        if getattr(runtime, "belief_mode", None) != "python-only":
+            from steward.ego.belief_hypotheses import DEFAULT_LIMITS
+            report["fieldTrustLimits"] = DEFAULT_LIMITS.copy()
+        programs = python.recent_programs(getattr(runtime, "_episode", None))
+        if programs:
+            report["recent_programs"] = programs
+        return report
+
     def report(b):
         message = str(b.get("message", "")).strip()
         if not message:
@@ -246,11 +283,13 @@ def _routes(runtime: EgoRuntime) -> dict:
                 "error": runtime.segmentation["lastError"],
                 "frame": (runtime.segmentation_preview.latest(q.get("camera", "head_camera"), q.get("after"))
                           if runtime.perception_mode == "rgbd-segmenter" else None)},
-            ("GET", "/ego/summary"): lambda q, b: runtime.summary(),
+            ("GET", "/ego/summary"): lambda q, b: summary(q),
             ("GET", "/ego/state"): lambda q, b: runtime.ego_state().to_dict(),
             ("GET", "/ego/query"): lambda q, b: {"objects": runtime.query(
                 q.get("category"), q.get("near"), float(q["radius"]) if "radius" in q else None)},
             ("POST", "/ego/observe"): lambda q, b: runtime.observe(),
+            ("POST", "/ego/perception/python"): lambda q, b: python.run(b),
+            **plugin_routes,
             ("POST", "/ego/cameras/capture"): lambda q, b: runtime.capture_cameras(),
             ("GET", "/ego/cameras/calibration"): lambda q, b: runtime.camera_calibration(),
             ("GET", "/ego/gripper/pose"): lambda q, b: runtime.gripper_pose(),
@@ -260,7 +299,7 @@ def _routes(runtime: EgoRuntime) -> dict:
             ("POST", "/ego/rgb/record/export"): lambda q, b: runtime.recording_evidence(b["recording_id"]),
             ("POST", "/ego/rgb/prepare-novelanything"): lambda q, b: runtime.prepare_novelanything(b["recording_id"], b.get("num_source_views")),
             ("POST", "/ego/explore"): lambda q, b: runtime.explore(b.get("owner"), b.get("timeoutS", 120.)),
-            ("GET", "/ego/control"): lambda q, b: {**runtime.control(), "assemblyProfile": "toy"},
+            ("GET", "/ego/control"): lambda q, b: {**runtime.control(), "assemblyProfile": "toy", "perceptionPython": True},
             ("GET", "/ego/alerts"): lambda q, b: runtime.alerts_view(),
             ("GET", "/ego/dropped"): lambda q, b: {"dropped": runtime.dropped()},
             ("POST", "/ego/alert"): lambda q, b: report(b),
@@ -297,11 +336,13 @@ def _routes(runtime: EgoRuntime) -> dict:
                 "error": runtime.segmentation["lastError"],
                 "frame": (runtime.segmentation_preview.latest(q.get("camera", "head_camera"), q.get("after"))
                           if runtime.perception_mode == "rgbd-segmenter" else None)},
-            ("GET", "/ego/summary"): lambda q, b: runtime.summary(),
+            ("GET", "/ego/summary"): lambda q, b: summary(q),
             ("GET", "/ego/state"): lambda q, b: runtime.ego_state().to_dict(),
             ("GET", "/ego/query"): lambda q, b: {"objects": runtime.query(
                 q.get("category"), q.get("near"), float(q["radius"]) if "radius" in q else None)},
             ("POST", "/ego/observe"): lambda q, b: runtime.observe(),
+            ("POST", "/ego/perception/python"): lambda q, b: python.run(b),
+            **plugin_routes,
             ("POST", "/ego/cameras/capture"): lambda q, b: runtime.capture_cameras(),
             ("GET", "/ego/cameras/calibration"): lambda q, b: runtime.camera_calibration(),
             ("GET", "/ego/gripper/pose"): lambda q, b: runtime.gripper_pose(),
@@ -311,7 +352,7 @@ def _routes(runtime: EgoRuntime) -> dict:
             ("POST", "/ego/rgb/record/export"): lambda q, b: runtime.recording_evidence(b["recording_id"]),
             ("POST", "/ego/rgb/prepare-novelanything"): lambda q, b: runtime.prepare_novelanything(b["recording_id"], b.get("num_source_views")),
             ("POST", "/ego/explore"): lambda q, b: runtime.explore(b.get("owner")),
-            ("GET", "/ego/control"): lambda q, b: runtime.control(),
+            ("GET", "/ego/control"): lambda q, b: {**runtime.control(), "perceptionPython": True},
             ("GET", "/ego/alerts"): lambda q, b: runtime.alerts_view(),
             ("GET", "/ego/dropped"): lambda q, b: {"dropped": runtime.dropped()},
             ("POST", "/ego/alert"): lambda q, b: report(b),

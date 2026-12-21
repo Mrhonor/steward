@@ -71,7 +71,7 @@ def surface(check_catalog=False):
     # This startup read must never apply an input or advance the simulation.
     assert ('GET', '/ego/control') in server.UNRECORDED
     from steward.assembly_profile import enabled
-    expected_control = dict(runtime.control())
+    expected_control = {**runtime.control(), "perceptionPython": True}
     if enabled():
         expected_control['assemblyProfile'] = 'toy'
     assert routes['GET', '/ego/control']({}, {}) == expected_control

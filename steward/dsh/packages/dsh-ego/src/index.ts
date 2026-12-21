@@ -34,6 +34,26 @@ export interface JsonObject {
   [key: string]: unknown
 }
 
+/** Action-specific operating tolerances for a single perceived entity. */
+export interface EgoStateTolerances {
+  position_tolerance_mm?: number
+  size_tolerance_mm?: number
+  max_age_s?: number
+}
+
+/** Select only supplied limits and enforce their meaning at both tool and HTTP client boundaries. */
+export function stateTolerances(entity?: string, options?: EgoStateTolerances): EgoStateTolerances | undefined {
+  const selected: EgoStateTolerances = {}
+  for (const key of ['position_tolerance_mm', 'size_tolerance_mm', 'max_age_s'] as const) {
+    const value = options?.[key]
+    if (value === undefined) continue
+    if (typeof entity !== 'string' || !entity.trim()) throw new EgoError('Field tolerances require an entity')
+    if (!Number.isFinite(value) || value <= 0) throw new EgoError(key + ' must be a finite positive number')
+    selected[key] = value
+  }
+  return Object.keys(selected).length ? selected : undefined
+}
+
 /** Skills the Ego Runtime can predict and run. */
 export type EgoSkill = 'complete_assembly' | 'regrasp_upright' | 'assemble_onto' | 'fasten_onto' | 'seat_screw' | 'drive_screw' | 'flip_assembly' | 'insert_screw_into_hole' | 'navigate' | 'pick' | 'place' | 'pour' | 'wipe' | 'open' | 'close'
 
@@ -220,6 +240,8 @@ export interface PredictionReceipt {
   withinRiskLimit: boolean
   maxRisk: number
   issues: string[]
+  /** Action-specific uncertainty and disagreeing field estimates when the runtime supplies them. */
+  beliefForecast?: JsonObject
   /** Robot clock time after which the receipt is rejected. */
   expiresAt: number
   /** Robot clock when the receipt was read; used with `expiresAt` / `expired`. */
@@ -331,7 +353,7 @@ export abstract class EgoService extends Service {
    * @param signal - caller cancellation.
    * @returns the compact Ego-State summary.
    */
-  abstract summary(signal?: AbortSignal): Promise<JsonObject>
+  abstract summary(signal?: AbortSignal, entity?: string, tolerances?: EgoStateTolerances): Promise<JsonObject>
 
   /**
    * Objects in the Ego-State matching a filter.
@@ -485,6 +507,30 @@ export abstract class EgoService extends Service {
    * @returns shared sensor timestamp, saved image paths, camera calibration and the same-sample gripper pose; no absolute poses.
    */
   abstract captureCameras(signal?: AbortSignal): Promise<JsonObject>
+
+  /** Whether this robot exposes isolated sensor-side Python cells. */
+  supportsPerceptionPython(): boolean { return false }
+
+  /** Whether this robot accepts episode-local estimator hooks. */
+  supportsEstimatorPlugins(): boolean { return false }
+
+  /**
+   * Inspect or edit the isolated estimator program for this robot.
+   * @param _request - management operation and optional Python source.
+   * @param _signal - caller cancellation.
+   * @returns a revision, replay diagnostics or program status.
+   */
+  estimatorPlugin(_request: JsonObject, _signal?: AbortSignal): Promise<JsonObject> {
+    throw new EgoError('This Ego provider does not expose estimator plugins')
+  }
+
+  /** Optional experimental object-perception policy supplied by this robot. */
+  pythonBeliefMode(): 'python-only' | 'correct-egostate' | undefined { return undefined }
+
+  /** Execute a read-only sensor program in the robot-side worker. */
+  runPerceptionPython(_request: JsonObject, _signal?: AbortSignal): Promise<JsonObject> {
+    throw new EgoError('This Ego provider does not expose Python perception')
+  }
 
   /**
    * Read fixed RGB intrinsics and relative extrinsics without imaging or motion.

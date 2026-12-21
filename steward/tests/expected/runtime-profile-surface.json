@@ -155,12 +155,13 @@
     "routeHelpers": {
       "control": "def control(b):\n    if b.get('action') == 'acquire':\n        return runtime.acquire_control(b.get('owner', ''))\n    if b.get('action') == 'release':\n        return runtime.release_control(b.get('owner', ''))\n    raise ValueError('action must be acquire or release')",
       "report": "def report(b):\n    message = str(b.get('message', '')).strip()\n    if not message:\n        raise ValueError('an alert needs a message')\n    return runtime.alert(message, str(b.get('source', 'agent')), str(b.get('level', 'blocked')), goal=str(b.get('goal') or ''), step=str(b.get('step') or ''), diagnosis=str(b.get('diagnosis') or ''))",
-      "view_frame": "def view_frame(q):\n    frame = runtime.view.latest(int(q['after']) if q.get('after') else None)\n    if frame is not None:\n        return frame_response(frame, runtime.view.status())\n    status = runtime.view.status()\n    if status['settings'] is None:\n        raise HttpError(409, 'the ego view is not configured; POST /ego/view first')\n    if status['error'] and status['frame'] is None:\n        raise HttpError(503, f\"the ego view cannot render: {status['error']}\")\n    return NO_CONTENT"
+      "view_frame": "def view_frame(q):\n    frame = runtime.view.latest(int(q['after']) if q.get('after') else None)\n    if frame is not None:\n        return frame_response(frame, runtime.view.status())\n    status = runtime.view.status()\n    if status['settings'] is None:\n        raise HttpError(409, 'the ego view is not configured; POST /ego/view first')\n    if status['error'] and status['frame'] is None:\n        raise HttpError(503, f\"the ego view cannot render: {status['error']}\")\n    return NO_CONTENT",
+      "summary": "def summary(q):\n    limits = {}\n    for key, field, divisor in (('position_tolerance_mm', 'center_m', 1000.0), ('size_tolerance_mm', 'size_m', 1000.0), ('max_age_s', 'max_age_s', 1.0)):\n        if key in q:\n            value = float(q[key])\n            if not math.isfinite(value) or value <= 0 or 'entity' not in q:\n                raise ValueError(f'{key} requires an entity and a positive finite value')\n            limits[field] = value / divisor\n    if 'entity' in q:\n        return runtime.object_belief(q['entity'], limits)\n    report = runtime.summary()\n    if getattr(runtime, 'belief_mode', None) != 'python-only':\n        from steward.ego.belief_hypotheses import DEFAULT_LIMITS\n        report['fieldTrustLimits'] = DEFAULT_LIMITS.copy()\n    programs = python.recent_programs(getattr(runtime, '_episode', None))\n    if programs:\n        report['recent_programs'] = programs\n    return report"
     },
     "routeParameters": {
       "GET /ego/alerts": "lambda q, b: runtime.alerts_view()",
       "GET /ego/cameras/calibration": "lambda q, b: runtime.camera_calibration()",
-      "GET /ego/control": "lambda q, b: runtime.control()",
+      "GET /ego/control": "lambda q, b: {**runtime.control(), 'perceptionPython': True}",
       "GET /ego/dropped": "lambda q, b: {'dropped': runtime.dropped()}",
       "GET /ego/gripper/pose": "lambda q, b: runtime.gripper_pose()",
       "GET /ego/inputs": "lambda q, b: {'inputs': runtime.inputs}",
@@ -172,7 +173,7 @@
       "GET /ego/rgb/record/status": "lambda q, b: runtime.link.rgb_recording_status(q['recording_id'])",
       "GET /ego/segmentation": "lambda q, b: {'active': runtime.perception_mode == 'rgbd-segmenter', 'error': runtime.segmentation['lastError'], 'frame': runtime.segmentation_preview.latest(q.get('camera', 'head_camera'), q.get('after')) if runtime.perception_mode == 'rgbd-segmenter' else None}",
       "GET /ego/state": "lambda q, b: runtime.ego_state().to_dict()",
-      "GET /ego/summary": "lambda q, b: runtime.summary()",
+      "GET /ego/summary": "lambda q, b: summary(q)",
       "GET /ego/view": "lambda q, b: runtime.view.status()",
       "GET /ego/view/frame": "lambda q, b: view_frame(q)",
       "GET /skill/status": "lambda q, b: runtime.job(q['job'])",
@@ -188,6 +189,7 @@
       "POST /ego/inspect": "lambda q, b: runtime.inspect(b['entity'], int(b.get('px', 24)))",
       "POST /ego/match-face": "lambda q, b: runtime.match_face(b.get('entities'), b['reference'], int(b.get('px', 24)))",
       "POST /ego/observe": "lambda q, b: runtime.observe()",
+      "POST /ego/perception/python": "lambda q, b: python.run(b)",
       "POST /ego/plan": "lambda q, b: runtime.set_plan(b)",
       "POST /ego/predict": "lambda q, b: runtime.predict(b['skill'], b.get('params', {}))",
       "POST /ego/reflect": "lambda q, b: runtime.reflect(b)",
@@ -233,6 +235,7 @@
       "POST /ego/inspect",
       "POST /ego/match-face",
       "POST /ego/observe",
+      "POST /ego/perception/python",
       "POST /ego/plan",
       "POST /ego/predict",
       "POST /ego/reflect",
@@ -262,6 +265,7 @@
       "GET /ego/view/frame",
       "GET /skill/status",
       "POST /clock/sleep",
+      "POST /ego/perception/python",
       "POST /ego/view",
       "POST /skill/wait"
     ]
@@ -424,12 +428,13 @@
     "routeHelpers": {
       "control": "def control(b):\n    if b.get('action') == 'acquire':\n        return runtime.acquire_control(b.get('owner', ''))\n    if b.get('action') == 'release':\n        return runtime.release_control(b.get('owner', ''))\n    raise ValueError('action must be acquire or release')",
       "report": "def report(b):\n    message = str(b.get('message', '')).strip()\n    if not message:\n        raise ValueError('an alert needs a message')\n    return runtime.alert(message, str(b.get('source', 'agent')), str(b.get('level', 'blocked')), goal=str(b.get('goal') or ''), step=str(b.get('step') or ''), diagnosis=str(b.get('diagnosis') or ''))",
-      "view_frame": "def view_frame(q):\n    frame = runtime.view.latest(int(q['after']) if q.get('after') else None)\n    if frame is not None:\n        return frame_response(frame, runtime.view.status())\n    status = runtime.view.status()\n    if status['settings'] is None:\n        raise HttpError(409, 'the ego view is not configured; POST /ego/view first')\n    if status['error'] and status['frame'] is None:\n        raise HttpError(503, f\"the ego view cannot render: {status['error']}\")\n    return NO_CONTENT"
+      "view_frame": "def view_frame(q):\n    frame = runtime.view.latest(int(q['after']) if q.get('after') else None)\n    if frame is not None:\n        return frame_response(frame, runtime.view.status())\n    status = runtime.view.status()\n    if status['settings'] is None:\n        raise HttpError(409, 'the ego view is not configured; POST /ego/view first')\n    if status['error'] and status['frame'] is None:\n        raise HttpError(503, f\"the ego view cannot render: {status['error']}\")\n    return NO_CONTENT",
+      "summary": "def summary(q):\n    limits = {}\n    for key, field, divisor in (('position_tolerance_mm', 'center_m', 1000.0), ('size_tolerance_mm', 'size_m', 1000.0), ('max_age_s', 'max_age_s', 1.0)):\n        if key in q:\n            value = float(q[key])\n            if not math.isfinite(value) or value <= 0 or 'entity' not in q:\n                raise ValueError(f'{key} requires an entity and a positive finite value')\n            limits[field] = value / divisor\n    if 'entity' in q:\n        return runtime.object_belief(q['entity'], limits)\n    report = runtime.summary()\n    if getattr(runtime, 'belief_mode', None) != 'python-only':\n        from steward.ego.belief_hypotheses import DEFAULT_LIMITS\n        report['fieldTrustLimits'] = DEFAULT_LIMITS.copy()\n    programs = python.recent_programs(getattr(runtime, '_episode', None))\n    if programs:\n        report['recent_programs'] = programs\n    return report"
     },
     "routeParameters": {
       "GET /ego/alerts": "lambda q, b: runtime.alerts_view()",
       "GET /ego/cameras/calibration": "lambda q, b: runtime.camera_calibration()",
-      "GET /ego/control": "lambda q, b: runtime.control()",
+      "GET /ego/control": "lambda q, b: {**runtime.control(), 'assemblyProfile': 'toy', 'perceptionPython': True}",
       "GET /ego/dropped": "lambda q, b: {'dropped': runtime.dropped()}",
       "GET /ego/gripper/pose": "lambda q, b: runtime.gripper_pose()",
       "GET /ego/inputs": "lambda q, b: {'inputs': runtime.inputs}",
@@ -441,7 +446,7 @@
       "GET /ego/rgb/record/status": "lambda q, b: runtime.link.rgb_recording_status(q['recording_id'])",
       "GET /ego/segmentation": "lambda q, b: {'active': runtime.perception_mode == 'rgbd-segmenter', 'error': runtime.segmentation['lastError'], 'frame': runtime.segmentation_preview.latest(q.get('camera', 'head_camera'), q.get('after')) if runtime.perception_mode == 'rgbd-segmenter' else None}",
       "GET /ego/state": "lambda q, b: runtime.ego_state().to_dict()",
-      "GET /ego/summary": "lambda q, b: runtime.summary()",
+      "GET /ego/summary": "lambda q, b: summary(q)",
       "GET /ego/view": "lambda q, b: runtime.view.status()",
       "GET /ego/view/frame": "lambda q, b: view_frame(q)",
       "GET /skill/status": "lambda q, b: runtime.job(q['job'])",
@@ -457,6 +462,7 @@
       "POST /ego/inspect": "lambda q, b: runtime.inspect(b['entity'], int(b.get('px', 24)))",
       "POST /ego/match-face": "lambda q, b: runtime.match_face(b.get('entities'), b['reference'], int(b.get('px', 24)))",
       "POST /ego/observe": "lambda q, b: runtime.observe()",
+      "POST /ego/perception/python": "lambda q, b: python.run(b)",
       "POST /ego/plan": "lambda q, b: runtime.set_plan(b)",
       "POST /ego/predict": "lambda q, b: runtime.predict(b['skill'], b.get('params', {}))",
       "POST /ego/reflect": "lambda q, b: runtime.reflect(b)",
@@ -501,6 +507,7 @@
       "POST /ego/inspect",
       "POST /ego/match-face",
       "POST /ego/observe",
+      "POST /ego/perception/python",
       "POST /ego/plan",
       "POST /ego/predict",
       "POST /ego/reflect",
@@ -529,6 +536,7 @@
       "GET /ego/view/frame",
       "GET /skill/status",
       "POST /clock/sleep",
+      "POST /ego/perception/python",
       "POST /ego/view",
       "POST /skill/wait"
     ]

@@ -7,6 +7,50 @@ for (const artifact of ['src/index.ts', 'lib/index.js']) {
   const { EgoRuntimeClient } = await import(new URL(`../packages/dsh-ego-runtime-client/${artifact}`, import.meta.url))
   const { apply } = await import(new URL(`../packages/dsh-tool-ego/${artifact}`, import.meta.url))
   const reflection = await import(new URL(`../packages/dsh-ego-reflection/${artifact}`, import.meta.url))
+  test(`${artifact}: Python capability and request use the native Ego endpoint`, async t => {
+    const calls = []
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      const path = new URL(url).pathname
+      calls.push({ path, method: options.method, body: options.body && JSON.parse(options.body) })
+      return Response.json(path === '/ego/control' ? { perceptionPython: true } : { ok: true, result: 42 })
+    })
+    const ctx = new Context()
+    t.after(() => ctx.fiber.dispose())
+    const ego = new EgoRuntimeClient(ctx, { endpoint: 'http://ego.invalid', timeoutMs: 1000,
+      cameraCaptureDir: 'unused', cameraMaxBytes: 1000 })
+    await ego.assemblyProfile()
+    assert.equal(ego.supportsPerceptionPython(), true)
+    const request = { source: 'result=42', previous: ['obs_old'], sam: true }
+    assert.deepEqual(await ego.runPerceptionPython(request), { ok: true, result: 42 })
+    assert.deepEqual(calls[1], { path: '/ego/perception/python', method: 'POST', body: request })
+  })
+  test(`${artifact}: Python and runtime hooks stay bound to the selected robot`, async t => {
+    const paths = []
+    t.mock.method(globalThis, 'fetch', async url => {
+      const path = new URL(url).pathname
+      paths.push(path)
+      if (path === '/ego/body') return Response.json({ instance: 'arm-1' })
+      if (path === '/instance/arm-1/ego/control') {
+        return Response.json({ perceptionPython: true, pythonBeliefMode: 'python-only', runtimePlugins: true })
+      }
+      return Response.json({ ok: true })
+    })
+    const ctx = new Context()
+    t.after(() => ctx.fiber.dispose())
+    const ego = new EgoRuntimeClient(ctx, { endpoint: 'http://ego.invalid', timeoutMs: 1000,
+      cameraCaptureDir: 'unused', cameraMaxBytes: 1000 })
+    await ego.bindBody()
+    await ego.assemblyProfile()
+    assert.equal(ego.pythonBeliefMode(), 'python-only')
+    assert.equal(ego.supportsRuntimePlugins(), true)
+    await ego.runPerceptionPython({ source: 'result=42' })
+    await ego.estimatorPlugin({ action: 'inspect' })
+    await ego.observe(undefined, 'head_camera', true)
+    assert.deepEqual(paths, [
+      '/ego/body', '/instance/arm-1/ego/control', '/instance/arm-1/ego/perception/python',
+      '/instance/arm-1/ego/estimator/plugin', '/instance/arm-1/body/camera/refresh',
+    ])
+  })
   for (const environment of [undefined, 'off', 'toy']) for (const runtime of ['off', 'toy']) {
     test(`${artifact}: environment=${environment ?? 'unset'}, runtime=${runtime}`, async t => {
       const previous = process.env.STEWARD_ASSEMBLY_PROFILE

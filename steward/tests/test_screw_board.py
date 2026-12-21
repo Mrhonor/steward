@@ -107,7 +107,8 @@ def test_insert_screw_into_hole_predicts_tip_down_place_with_retries():
     assert any("holding" in i for i in empty["issues"])
 
 
-def test_insert_screw_runtime_requires_observed_tip_on_held_screw():
+@pytest.mark.parametrize("gripper", [None, "gripper"], ids=["legacy", "named"])
+def test_insert_screw_runtime_requires_observed_tip_on_held_screw(gripper):
     import threading
 
     from steward.ego.runtime import EgoRuntime
@@ -119,8 +120,7 @@ def test_insert_screw_runtime_requires_observed_tip_on_held_screw():
     est.tracks["e:table"] = _track("e:table", "table", [0.0, 0.0, 0.375], [0.8, 0.8, 0.75])
     est.tracks["e:board"] = _track("e:board", "screw_board", [0.0, 0.1, 0.76], [0.28, 0.20, 0.018])
     est.tracks["e:screw"] = _track("e:screw", "toy_screw", [0.15, 0.35, 0.92], [0.048, 0.048, 0.066])
-    est.held_id = "e:screw"
-    est.tracks["e:screw"].held = True
+    est.mark_held("e:screw", gripper=gripper, at=est.tracks["e:screw"].pos.tolist())
     rt = EgoRuntime.__new__(EgoRuntime)
     rt.estimator = est
     rt.esim = _esim(model)
@@ -145,6 +145,37 @@ def test_insert_screw_runtime_requires_observed_tip_on_held_screw():
     ok = EgoRuntime.predict(rt, "insert_screw_into_hole", {"on": "e:board", "hole": "hole_0"})
     assert ok["feasible"], ok["issues"]
     assert ok["plan"].get("insertRelease") is True
+
+
+def test_insert_screw_gate_keeps_loads_specific_to_the_requested_gripper():
+    import threading
+
+    from steward.ego.runtime import EgoRuntime
+
+    rt = EgoRuntime.__new__(EgoRuntime)
+    rt._lock = threading.RLock()
+    est = rt.estimator = EgoEstimator(robot_model=steward_bot().to_dict())
+    screw = _track("e:screw", "toy_screw", [0, 0, 0.9], [0.048, 0.048, 0.066])
+    screw.held = True
+    screw.held_by = "L_link6"
+    screw.tip_roll_source = "observed"
+    est.tracks[screw.id] = screw
+    est.held_id = screw.id
+
+    assert rt._insert_screw_tip_gate(gripper="L_link6") is None
+    assert "needs a toy_screw" in rt._insert_screw_tip_gate(gripper="R_link6")
+    assert "needs a toy_screw" in rt._insert_screw_tip_gate(gripper="gripper")
+    assert "not e:other" in rt._insert_screw_tip_gate("e:other", "L_link6")
+    assert rt._insert_screw_tip_gate(screw.id) is None
+
+    # An unnamed legacy record must not hide what the named hand actually holds.
+    screw.held_by = None
+    driver = _track("e:driver", "screwdriver", [0, 0, 0.9], [0.05, 0.05, 0.2])
+    driver.held = True
+    driver.held_by = "gripper"
+    est.tracks[driver.id] = driver
+    assert "got e:driver" in rt._insert_screw_tip_gate(gripper="gripper")
+    assert "needs a toy_screw" in rt._insert_screw_tip_gate(gripper="L_link6")
 
 
 def test_insert_screw_stands_sideways_and_inverts_head_down_onto_hole():

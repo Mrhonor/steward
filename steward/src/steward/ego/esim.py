@@ -296,6 +296,7 @@ class Esim:
         self.reach_min, self.reach_max = self.arm.geometry.reach_min, self.arm.geometry.reach_max
         self.lift_min, self.lift_max = self.arm.geometry.lift_min, self.arm.geometry.lift_max
         self.tool_offset, self.lateral = self.arm.geometry.tool_offset, self.arm.geometry.lateral
+        self.program_motion = False
         self._ids = itertools.count(1)
         self._blockers: set[str] = set()
 
@@ -332,6 +333,14 @@ class Esim:
     @staticmethod
     def _affords(ent: Entity, name: str) -> bool:
         return any(a.value == name for a in ent.rigid.links[0].affordances)
+
+    @staticmethod
+    def _unsupported_place_target(support: Entity) -> PredictionError:
+        return PredictionError(
+            f"{support.id} ({support.category.value}) is neither a surface nor a receptacle. "
+            "Check the destination and its affordances against the observation. "
+            "Ordinary placement uses 'support-surface' for a top or 'receptacle' for an interior. "
+            "An explicit affordance list replaces all defaults.")
 
     @staticmethod
     def _screw_holes(ent: Entity) -> list[dict]:
@@ -948,8 +957,8 @@ class Esim:
                     best["wristPitch"] = pitch
                 if retract is not None:
                     best["retractReach"] = retract
-                if len(path) > 1:
-                    # Standing at the pre-dock pose already, there is no path to keep clear.
+                if len(path) > 1 and obstacles_nav:
+                    # A path clearance is defined only when there is an obstacle to measure against.
                     best["clearance"] = path_clearance(path, obstacles_nav)
                 if retreat is not None:
                     best["retreat"] = list(retreat)
@@ -1539,6 +1548,12 @@ class Esim:
                     if skill == '_fastener_reset':
                         return reset_tool(self, es, params)
                     return contact(self, es, params) if skill in ('_fastener_contact', '_stage_screw', '_upright_tool') else predict(self, es, skill, params)
+                if self.program_motion:
+                    from steward.ego import track_motion
+                    if skill == "pick":
+                        return track_motion.pick(self, es, params)
+                    if skill == "place" and track_motion.surface_request(self, es, params):
+                        return track_motion.place(self, es, params)
                 if skill == "assemble_onto":
                     return self._predict_assemble_onto(es, params)
                 if skill == "navigate":
@@ -1562,6 +1577,8 @@ class Esim:
                 from steward.ego.skill_catalog import ESIM_SKILLS
                 raise PredictionError(f"unknown skill {skill!r}; known: {', '.join(ESIM_SKILLS)}")
             except PredictionError as exc:
+                if self.program_motion:
+                    return self._receipt(es, skill, params, 1., [str(exc)], {}, feasible=False)
                 blockers = self._describe_blockers(es)
                 issues = [str(exc)] + [
                     f"{b['id']} ({b['category']}) is in the way and can be moved: pick it, put it down out of the way "
@@ -1651,12 +1668,23 @@ class Esim:
         if os.environ.get("STEWARD_TABLE_MEMORY_FIX") == "1":
             remembered = self._table_memory(obstacles)
             obstacles = obstacles + remembered
+        from steward.ego.runtime_hooks import route_context
+        route = route_context.get()
         carry = self._carry(es)
-        grid = build_grid(obstacles, self._sweep(carry) + self.config.nav_margin, [(rx, ry), goal])
+        if route is not None:
+            route.radius = self._sweep(carry) + self.config.nav_margin
+            obstacles.extend(route.boxes())
+        points = [(rx, ry), goal]
+        if route is not None:
+            points.extend(tuple(point) for point in route.via)
+        grid = build_grid(obstacles, self._sweep(carry) + self.config.nav_margin, points)
         blocked = self._footprint_blocked(obstacles, goal, yaw, carry)
         if blocked:
             raise PredictionError(f"goal pose collides with {blocked}")
-        path = self._navigation_path(es, obstacles, goal, carry, grid)
+        if route is not None and route.via:
+            path = route.through(grid, (rx, ry), goal, obstacles)
+        else:
+            path = self._navigation_path(es, obstacles, goal, carry, grid)
         if path is None:
             hint = self._boxed_in(es, obstacles, carry)
             raise PredictionError("no collision-free path to the goal" + (f"; {hint}" if hint else ""))
@@ -1669,6 +1697,8 @@ class Esim:
         for box in remembered:
             issues.append(f"[TABLE_MEMORY] kept clear of {box.id} at ({box.cx:.2f}, {box.cy:.2f}), "
                           f"{2 * box.hx:.2f} x {2 * box.hy:.2f} m: the table's current box lies elsewhere")
+        if self.program_motion:
+            plan["goalXYM"] = list(goal)
         if held is not None and self._affords(held, "pourable"):
             plan["gentle"] = True  # a container with its contents: driven fast, they slide out
         if _assembly_enabled():
@@ -1853,7 +1883,10 @@ class Esim:
         tableware_sized = max(tbox.hx, tbox.hy) * 2 < self.config.graspable_max_m and target_bottom > 0.3
         miscategorised = not self._affords(target, "graspable")
         if miscategorised and not tableware_sized:
-            raise PredictionError(f"{target.id} ({target.category.value}) is not graspable")
+            raise PredictionError(
+                f"{target.id} ({target.category.value}) is not graspable. "
+                "Verify the target, dimensions and 'graspable' affordance against the observation. "
+                "An explicit affordance list replaces all defaults.")
         if target.existence < self.config.min_target_existence:
             # A grasp verifies its position, not its existence: closing on a phantom costs a dock,
             # a retreat and a belief that is now wrong about holding something. Re-observe first.
@@ -2817,7 +2850,7 @@ class Esim:
                     issues.append(f"placement is {edge * 100:.0f} cm from the edge with {sigma * 100:.1f} cm support uncertainty")
                     risk = 0.4
             else:
-                raise PredictionError(f"{support.id} ({support.category.value}) is neither a surface nor a receptacle")
+                raise self._unsupported_place_target(support)
         else:
             align_issues = tip_issues + screw_tip_issues + align_issues
             if mate is not None and aligned_offset is not None:
@@ -3010,7 +3043,7 @@ class Esim:
                     issues.append(f"placement is {edge * 100:.0f} cm from the edge with {sigma * 100:.1f} cm support uncertainty")
                     risk = 0.4
             else:
-                raise PredictionError(f"{support.id} ({support.category.value}) is neither a surface nor a receptacle")
+                raise self._unsupported_place_target(support)
         yaw_goal = place_params.get("yaw")
         turn = None
         if yaw_goal is not None:
@@ -4724,7 +4757,10 @@ class Esim:
     def _nest_spot(self, es: SceneState, bowl: Entity, held: Entity, held_half: float):
         """Nest a stackable object in the centre of a larger receptacle that holds nothing yet."""
         if not self._affords(held, "stackable"):
-            raise PredictionError(f"{held.id} ({held.category.value}) does not nest inside {bowl.id}")
+            raise PredictionError(
+                f"{held.id} ({held.category.value}) does not nest inside {bowl.id}. "
+                "Nesting requires 'stackable' on the held object. Verify its geometry and "
+                "the intended destination before predicting again.")
         box, bottom, _ = entity_box(bowl)
         if held_half >= self.config.nest_fit * min(box.hx, box.hy):
             raise PredictionError(f"{held.id} is too large to nest inside {bowl.id}")

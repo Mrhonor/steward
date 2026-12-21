@@ -294,7 +294,9 @@ def _segmenter(config: str, root: str):
         return None
     from steward.ego.segmenter import Segmenter
 
-    return Segmenter.from_files(Path(config), cache_dir=Path(root) / "ego" / "segmentation")
+    services = os.environ.get("STEWARD_PERCEPTION_SERVICES")
+    options = {"services_path": Path(services)} if services else {}
+    return Segmenter.from_files(Path(config), cache_dir=Path(root) / "ego" / "segmentation", **options)
 
 
 def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float = 0.0, segmenter=None,
@@ -337,12 +339,18 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
     setup = prepare_body(body, base_footprint=declared_base(identity), arm_envelope=declared_arm(identity))
     setup.config.localization_config = localization_config
     setup.config.localization_apply = localization_apply
-    runtime_type = EgoRuntime
+    mode = os.environ.get("STEWARD_PYTHON_BELIEF_MODE", "")
+    # Doro owns its camera and body-control loop even when the parent shell
+    # also configures Python belief for the regular robot harness.
+    runtime_type, options = EgoRuntime, {}
     if action_cameras:
         from steward.ego.doro_runtime import DoroEgoRuntime
         runtime_type = DoroEgoRuntime
+    elif mode and not body_controls:
+        from steward.ego.program_belief import ProgramBeliefRuntime
+        runtime_type, options = ProgramBeliefRuntime, {"belief_mode": mode}
     runtime = runtime_type(link, setup.model, setup.config, out_dir=out_dir, segmenter=segmenter,
-                         arm=setup.arm)
+                           arm=setup.arm, **options)
     runtime.start()
     api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity, body_controls=body_controls or action_cameras).start()
     return runtime, api

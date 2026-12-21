@@ -20,6 +20,9 @@ import collections
 import copy
 import dataclasses
 import itertools
+
+from steward.ego import perception_policies, measured_geometry
+from steward.ego.track_lifecycle import TrackLifecycle, support_pair
 import math
 import os
 import sys
@@ -28,6 +31,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from steward.ego import corrections
 from steward.ego.classify import (OVER, SHAPES, _color_score, classify, clear_stem_name, content_color_name,
                                   fuse_respecting_color, max_long_extent, max_plan_aspect, partial_pistol,
                                   part_semantics, perfume_without_bottle_label, prototype, shape_over_bottle,
@@ -204,6 +208,18 @@ class Track:
     if _assembly_enabled():
         geometry_check: dict = field(default_factory=dict)
 
+    python_fields: dict = field(default_factory=dict)  # last Python measurement per named field
+    visible_only: bool = False  # no inferred hidden dimensions
+    python_created: bool = False
+    python_key: str | None = None
+    python_revision: int = 0
+    python_navigation: dict | None = None
+    python_grasp_offset: list | None = None
+    python_needs_pose: bool = False
+    python_handoff_at: float | None = None
+    # Accepted sensor boxes only. A fusion retry or a Python write is not a new frame.
+    rgbd_measurements: collections.deque = field(default_factory=lambda: collections.deque(maxlen=RECENT_VIEWS))
+
     @property
     def category(self) -> str:
         return self.label or self.perceived_category
@@ -376,6 +392,12 @@ class EstimatorConfig:
     opening a fresh id. Recent only — a spot long vacant is free for a genuinely new object."""
     birth_lineage_radius_m: float = 0.20
     """How close to a dropped track's last position a birth must stand to count as its return."""
+    confirm_views: int = 2
+    candidate_window: int = 8
+    candidate_limit: int = 96
+    lost_after: int = 60
+    lost_window: int = 240
+    lost_limit: int = 128
     floor_suspect_existence: float = 0.25
     """A birth resting on the floor of a kind whose shape prior says it never stands there (a car
     wheel, a screw) starts doubted: further views raise its existence, silence lets it fade. A
@@ -384,6 +406,7 @@ class EstimatorConfig:
 
 @dataclass
 class EgoEstimator:
+    _program_policy = False
     robot_model: dict
     config: EstimatorConfig = field(default_factory=EstimatorConfig)
 
@@ -405,6 +428,11 @@ class EgoEstimator:
             self.rejected_grasp_points = {}
             self.fastener_releases = {}  # tool endpoints from release FK, never camera evidence
         self._assembly_views = {}
+        self.lifecycle = TrackLifecycle()
+        self.native_plugins = ()
+        self.measured_objects = False
+        self.strict_grasp_identity = False
+        self.plugins = None
         self._ids = itertools.count(1)
         self.dropped: collections.deque = collections.deque(maxlen=500)
         self.merged_into: dict[str, str] = {}
@@ -654,6 +682,7 @@ class EgoEstimator:
         return np.asarray(pose["p"])
 
     # ----------------------------------------------------------------- update
+    @corrections.preserve
     def update(self, frame: dict) -> None:
         """Fuse one detection frame, giving the held object first claim on matching detections at the gripper."""
         self._note_perception(frame['stamp'])
@@ -5132,6 +5161,8 @@ class EgoEstimator:
         view shows almost whole, takes the median of its recent single-view boxes instead: a union
         of views swells when a merged duplicate or a stray view sits a few centimetres off, enough
         to turn a mug into a bowl."""
+        if self.measured_objects and track.visible_only:
+            return
         shape = SHAPES.get(track.category)
         total = sum(track.category_counts.values()) or 1.0
         if shape and shape.get("floor") and "scale" not in shape and track.voxels is not None \
@@ -5153,7 +5184,10 @@ class EgoEstimator:
                     cap = min(cap, level)
             low = pts[:, 2] <= cap
             if not low.all() and int(low.sum()) >= 10:
-                self._shed.append(pts[~low])
+                if self._program_policy:
+                    self._shed[:] = [pts[~low]]  # bounded last crop for explicit offline analysis
+                else:
+                    self._shed.append(pts[~low])
                 track.voxels = _voxelize(pts[low])
         cloud = _points(track.voxels)
         core = raised_object_points(cloud)
@@ -5349,6 +5383,11 @@ class EgoEstimator:
             level = self._resting_level(track, centre, bottom)
             if level is None or bottom - level <= 0.05:
                 track.category_counts = {"cup": float(min(max(track.observations, 1), 20))}
+        # A weak shape-only name must not create the depth that later appears
+        # to confirm it. Leave the measured outline and height untouched.
+        if (self._program_policy and track.category == "scissors"
+                and not track.semantic_counts.get("scissors") and not track.label):
+            track.category_counts = {"unknown": 1.0}
         proto = prototype(track.category) if track.category_counts else None
         shift = np.zeros(3)
         completion = 0.0
@@ -6241,7 +6280,11 @@ class EgoEstimator:
     def forget_objects(self) -> None:
         """Drop every perceived object except loads in the grippers and their contents (used when the kind of sensor
         data changes and objects must be perceived afresh)."""
-        self.tracks = {t.id: t for t in self.tracks.values() if t.held or t.carried}
+        if self.plugins:
+            self.plugins.reset()
+        self.lifecycle = TrackLifecycle()
+        self.native_plugins = ()
+        self.tracks = {t.id: t for t in self.tracks.values() if t.held or t.carried or t.python_fields}
         self.assembly_memory = AssemblyMemory()
         self.stationary_assemblies = StationaryAssemblies()
         self.manipulation_envelopes = {}
@@ -6265,6 +6308,8 @@ class EgoEstimator:
         """Forget everything, as a power cycle would: the world's clock went backwards, so no track,
         load or encoder reading from before is about this episode. The body model stays; the id
         counter goes on so a console label never means two different objects."""
+        self.lifecycle = TrackLifecycle()
+        self.native_plugins = ()
         self.tracks = {}
         self.merged_into = {}
         self.assembly_memory = AssemblyMemory()
@@ -6314,16 +6359,24 @@ class EgoEstimator:
     def _held_fallback_track(self, requested_id: str, grip: np.ndarray) -> Track | None:
         """The track to treat as held when ``requested_id`` vanished during the approach.
 
-        Prefer anything already within :data:`HELD_FALLBACK_M` of the live gripper. If the planned
+        In correction mode decline substitution. Otherwise use compatible size hints. If the planned
         id was dropped mid-reach (common for drawer contents under a real segmenter), look farther
         for a small object matching that drop's category/footprint within
         :data:`HELD_FALLBACK_CONTENT_M`.
         """
-        free = [t for t in self.tracks.values() if not t.held]
+        # A contact sensor verifies occupancy, never identity. In correction mode
+        # a missing target must trigger review, never a silent substitute.
+        if self.strict_grasp_identity:
+            return None
+        hint = next((d for d in reversed(self.dropped) if d.get("id") == requested_id), None)
+        free = [t for t in self.tracks.values() if not t.held and not t.carried]
+        if hint and hint.get("size"):
+            expected = sorted(hint["size"][:2])
+            free = [t for t in free if all(max(x, y) <= 1.5 * min(x, y)
+                    for x, y in zip(expected, sorted(t.size[:2])))]
         near = min(free, key=lambda t: float(np.linalg.norm(t.pos - grip)), default=None)
         if near is not None and float(np.linalg.norm(near.pos - grip)) <= HELD_FALLBACK_M:
             return near
-        hint = next((d for d in reversed(self.dropped) if d.get("id") == requested_id), None)
         want_cat = hint.get("category") if hint else None
         want_size = hint.get("size") if hint else None
         want_fp = max(float(want_size[0]), float(want_size[1])) if want_size and len(want_size) >= 2 else 0.0
@@ -6372,7 +6425,7 @@ class EgoEstimator:
             A previous mark still standing when a new grasp is recorded cannot still be true (the
             gripper opened to take this load), and no frame may ever arrive to clear it when skills run
             without looks, so it is dropped here. If the tracked object was merged away during the
-            approach, the track nearest the gripper takes the load instead.
+            approach, use the configured fallback policy or report unknown identity.
 
             :returns: the id of the held track.
             :raises KeyError: no track is near the gripper."""
@@ -6404,7 +6457,7 @@ class EgoEstimator:
             if track_id not in self.tracks:
                 near = self._held_fallback_track(track_id, closed_at)
                 if near is None:
-                    raise KeyError(f"{track_id} is no longer in the ego state and nothing else is in the gripper")
+                    raise KeyError(f"gripper reports contact but {track_id} was lost; held identity unknown")
                 track_id = near.id
             track = self.tracks[track_id]
             if os.environ.get("STEWARD_HELD_SNAP_FIX") == "1":
@@ -6423,6 +6476,7 @@ class EgoEstimator:
                     self.stationary_assemblies.first_grasp_at = float(self.stamp)
                 self.stationary_assemblies.invalidate(requested_id, track, self.stamp)
                 self.stationary_assemblies.invalidate(track_id, track, self.stamp)
+            corrections.moved(track)
             track.grasp_association = {
                 "requested": requested_id, "held": track_id, "category": track.category,
                 "arrivalCorrection": copy.deepcopy(track.grasp_estimate_correction),
@@ -6517,7 +6571,7 @@ class EgoEstimator:
             A previous mark on the same hand when a new grasp is recorded cannot still be true (the
             gripper opened to take this load), and no frame may ever arrive to clear it when skills run
             without looks, so it is dropped here. If the tracked object was merged away during the
-            approach, the track nearest the gripper takes the load instead.
+            approach, use the configured fallback policy or report unknown identity.
 
             :returns: the id of the held track.
             :raises KeyError: no track is near the gripper."""
@@ -6545,7 +6599,7 @@ class EgoEstimator:
             if track_id not in self.tracks:
                 near = self._held_fallback_track(track_id, closed_at)
                 if near is None:
-                    raise KeyError(f"{track_id} is no longer in the ego state and nothing else is in the gripper")
+                    raise KeyError(f"gripper reports contact but {track_id} was lost; held identity unknown")
                 track_id = near.id
             track = self.tracks[track_id]
             if os.environ.get("STEWARD_HELD_SNAP_FIX") == "1":
@@ -6563,6 +6617,7 @@ class EgoEstimator:
                 self.stationary_assemblies.first_grasp_at = float(self.stamp)
             self.stationary_assemblies.invalidate(requested_id, track, self.stamp)
             self.stationary_assemblies.invalidate(track_id, track, self.stamp)
+            corrections.moved(track)
             track.grasp_association = {
                 "requested": requested_id, "held": track_id, "category": track.category,
                 "arrivalCorrection": copy.deepcopy(track.grasp_estimate_correction),
@@ -6578,12 +6633,15 @@ class EgoEstimator:
             track.interface_last_geometry = None
             track.interface_best_near = None
             track.interface_estimate_at = None
+            if self.measured_objects:
+                track.grasp_association["overlapAtGrasp"] = measured_geometry.competing(self.tracks, track)
             track.interface_views.clear()  # pre-transport camera samples are not a new body frame
             # Offsets are kept in the gripper's frame: what it holds turns with it (a lid taken by its
             # edge swings round the hand when the base turns), and so does what lies in that.
             rot = self.gripper_rotation(gripper, joints, odometry)
             for other in self.tracks.values():
-                if other is not track and not other.held and (self.support_of(other) is track or self._within(track, other)):
+                if (not self.strict_grasp_identity and other is not track
+                        and not other.held and (self.support_of(other) is track or self._within(track, other))):
                     other.carried_offset = rot.T @ (other.pos - track.pos)
                     other.carried_by = track.id
                     other.voxels = None
@@ -6663,6 +6721,7 @@ class EgoEstimator:
             return
         if track.appearance is not None:
             track.appearance.stale = True  # it may have been put down turned over
+        corrections.moved(track)
         track.held = False
         track.held_by = None
         track.held_offset = None
@@ -6991,34 +7050,24 @@ class EgoEstimator:
                 self._drop(track, "composite surface already explained by separate screws")
 
     def _over_several_objects(self, m: dict) -> bool:
-        """Whether a region named as tableware is one mask over pieces that stand apart.
-
-        The segmenter sometimes returns a bowl and the glass beside it as one bowl. The box of
-        that region holds the centres of two pieces that were each seen on their own. Nested
-        bowls share a centre, and a view of the outer one is not such a mask.
-
-        :param m: a measurement of :meth:`update_rgbd`.
-        :returns: true when the box holds the centres of two pieces, one outside the other's plan radius.
-        """
-        # The shape of two bowls in a row is a drawer front's; the segmenter's name is what the track gets.
-        semantics = getattr(m.get("seg"), "semantics", None) or {}
-        names = {max(m["probs"], key=m["probs"].get) if m["probs"] else "",
-                 max(semantics, key=semantics.get) if semantics else ""}
-        if not names & set(TABLEWARE):
-            return False
+        """Reject a composite mask before it can update or replace its constituents."""
         centre, size = m["centre"], m["size"]
+        if m["footprint"] >= .55:
+            return False
         c, s = math.cos(m["yaw"]), math.sin(m["yaw"])
         inside = []
-        for track in self.tracks.values():
-            if track.held or track.category not in TABLEWARE or track.observations < NAMED_VIEWS:
+        for t in self.tracks.values():
+            if t.held or t.carried or t.observations < NAMED_VIEWS or t.footprint >= m["footprint"]:
                 continue
-            if abs(float(track.pos[2] - centre[2])) > float(size[2]) / 2 + 0.03:
+            dx, dy, dz = t.pos - centre
+            if (abs(dz) > .5 * size[2] + VOXEL
+                    or abs(c * dx + s * dy) > .5 * size[0] + VOXEL
+                    or abs(-s * dx + c * dy) > .5 * size[1] + VOXEL):
                 continue
-            dx, dy = float(track.pos[0] - centre[0]), float(track.pos[1] - centre[1])
-            if abs(c * dx + s * dy) <= float(size[0]) / 2 and abs(-s * dx + c * dy) <= float(size[1]) / 2:
-                inside.append(track)
-        return any(float(np.linalg.norm(a.pos[:2] - b.pos[:2])) > 0.5 * max(a.footprint, b.footprint)
-                   for i, a in enumerate(inside) for b in inside[i + 1:])
+            if any(math.dist(t.pos[:2], u.pos[:2]) > .5 * max(t.footprint, u.footprint) for u in inside):
+                return True
+            inside.append(t)
+        return False
 
     def _drawer_at(self, grip: np.ndarray) -> Track | None:
         """The drawer whose front the gripper is at: its box, widened by the handle's projection,
@@ -7313,6 +7362,7 @@ class EgoEstimator:
                           f"booked at {rest:.3f} m, not {z:.3f} m", file=sys.stderr, flush=True)
                     track.pos[2] = rest
                     self.rest_releases = getattr(self, "rest_releases", 0) + 1
+            corrections.moved(track)
             track.placement = {"releasedAt": float((body or {}).get("stamp", self.stamp)),
                                "expectedXYM": [float(spot[0]), float(spot[1])], "observation": None}
             from steward.ego.geometry_relocalization import annotate_release
@@ -7429,6 +7479,7 @@ class EgoEstimator:
                           f"booked at {rest:.3f} m, not {z:.3f} m", file=sys.stderr, flush=True)
                     track.pos[2] = rest
                     self.rest_releases = getattr(self, "rest_releases", 0) + 1
+            corrections.moved(track)
             track.placement = {"releasedAt": float((body or {}).get("stamp", self.stamp)),
                                "expectedXYM": [float(spot[0]), float(spot[1])], "observation": None}
             if target is not None:
@@ -7475,6 +7526,14 @@ class EgoEstimator:
                 self._settle_released(track)
             self.version += 1
             return True
+
+    def field_belief(self, track_id, sources=None, *, include_neighbors=True, tolerances=None):
+        """Describe evidence for each field, without updating or associating tracks."""
+        from steward.ego.belief_hypotheses import describe_belief
+        track = self.tracks[track_id]
+        return describe_belief(track, self.tracks, sources or {},
+                               field_history={track_id: getattr(track, "python_fields", {})},
+                               now=self.stamp, include_neighbors=include_neighbors, tolerances=tolerances)
 
     def placement_evidence(self, track_id: str) -> dict:
         """Report a post-release sensor sample, never the position written by release_at.
@@ -7872,13 +7931,7 @@ class EgoEstimator:
         # The close can set a second copy down beside the one already in the drawer,
         # after the last camera update has already merged.
         self._merge_same_spot()
-        self._drop_thin_bears()
-        self._drop_pistols_off_the_drawer()
-        self._rename_wide_perfumes()
-        self._name_pink_pills()
-        self._rename_wide_perfumes()
-        self._drop_perfume_on_the_pill()
-        self._drop_bottles_beside_the_drawer()
+        perception_policies.apply(self, None, resettle=True)
         if moved:
             self.version += 1
         return moved
@@ -8005,8 +8058,9 @@ class EgoEstimator:
                 if poured_live:
                     continue
                 if track.held:
+                    verified = (track.grasp_association or {}).get("identityVerified") is True
                     relations.append(Relation(type="attached", a={"entity": track.id}, b={"entity": SELF_ID, "link": track.held_by or "gripper"},
-                                              mode="rigid", derived=False, confidence=1.0))
+                                              mode="rigid", derived=not verified, confidence=1.0 if verified else None))
                 elif prior(track.category)["root"].get("fixed", 0.0) < 0.9:
                     support = self.support_of(track)
                     if support is None:
@@ -8033,8 +8087,9 @@ class EgoEstimator:
                 if poured_live:
                     continue
                 if track.held:
+                    verified = (track.grasp_association or {}).get("identityVerified") is True
                     relations.append(Relation(type="attached", a={"entity": track.id}, b={"entity": SELF_ID, "link": track.held_by or "gripper"},
-                                              mode="rigid", derived=False, confidence=1.0))
+                                              mode="rigid", derived=not verified, confidence=1.0 if verified else None))
                 elif prior(track.category)["root"].get("fixed", 0.0) < 0.9:
                     support = self.support_of(track)
                     if support is None:
@@ -8209,6 +8264,9 @@ class EgoEstimator:
 
         :raises KeyError: no such track."""
         track = self.tracks[track_id]
+        if ((label is not None and corrections.active(track, "label")) or
+                (affordances is not None and corrections.active(track, "affordances"))):
+            raise ValueError("managed field: use ego_run_python to remeasure or release it")
         if label is not None:
             track.label = label
         if affordances is not None:
@@ -8239,6 +8297,8 @@ class EgoEstimator:
         ago = self.stamp - track.last_seen
         if ago < self.config.forget_unseen_s:
             raise ValueError(f"{track_id} was perceived {ago:.1f} s ago (under {self.config.forget_unseen_s:g} s): it is still seen, so it stays")
+        if track.python_fields:
+            raise ValueError("managed object: retire it explicitly in ego_run_python")
         self._drop(track, f"forgotten by the agent: {reason}")
         self.version += 1
 
@@ -8246,8 +8306,10 @@ class EgoEstimator:
         def _track_entity(self, track: Track, at=None, yaw: float | None = None) -> Entity:
             p = prior(track.category)
             total = sum(track.category_counts.values())
-            cat_unc = {"kind": "categorical", "p": {track.label: 1.0} if track.label else
-                       {k: round(v / total, 4) for k, v in track.category_counts.items()}}
+            # Labels can be annotations. Only native votes belong in the distribution.
+            cat_unc = {"kind": "categorical", "p": (
+                {k: round(v / total, 4) for k, v in track.category_counts.items()}
+                if total > 0 and not (track.python_created and track.observations <= 1) else {"unknown": 1.0})}
             src = "prior" if hasattr(track, "restored_prior") else ("fused" if track.observations > 1 else "observed")
             inflate = 0.0 if track.held else 2.0 * track.sigma
             size = [float(track.size[0] + inflate), float(track.size[1] + inflate), float(track.size[2])]
@@ -8311,12 +8373,12 @@ class EgoEstimator:
             return Entity(
                 id=track.id,
                 role=p["role"],
-                category=Est(value=track.category, unc=cat_unc, t=track.last_seen, src=src),
+                category=Est(value=track.category, unc=cat_unc, t=track.last_seen, src="inferred" if track.label else src),
                 pose=Est(value={"p": (track.pos if at is None else np.asarray(at, dtype=float)).tolist(),
                                 "q": quat_from_yaw(track.yaw if yaw is None else yaw)},
                          unc=_gaussian6([*track.var.tolist(), 1e-4, 1e-4, track.yaw_var]),
                          t=track.interface_estimate_at if track.interface_estimate_at is not None else track.last_seen,
-                         src="inferred" if assembly is not None else src),
+                         src="inferred" if assembly is not None or track.held or track.carried or track.predicted_spot is not None or corrections.active(track, "center_m") else src),
                 body=RigidTree(root=Est(value=root_value, unc={"kind": "categorical", "p": p["root"]}, src="prior"),
                                links=[link]),
                 existence=round(track.existence, 4),
@@ -8343,8 +8405,10 @@ class EgoEstimator:
                           orient_q: list[float] | None = None) -> Entity:
             p = prior(track.category)
             total = sum(track.category_counts.values())
-            cat_unc = {"kind": "categorical", "p": {track.label: 1.0} if track.label else
-                       {k: round(v / total, 4) for k, v in track.category_counts.items()}}
+            # Labels can be annotations. Only native votes belong in the distribution.
+            cat_unc = {"kind": "categorical", "p": (
+                {k: round(v / total, 4) for k, v in track.category_counts.items()}
+                if total > 0 and not (track.python_created and track.observations <= 1) else {"unknown": 1.0})}
             src = "fused" if track.observations > 1 else "observed"
             inflate = 0.0 if track.held else 2.0 * track.sigma
             size = [float(track.size[0] + inflate), float(track.size[1] + inflate), float(track.size[2])]
@@ -8429,12 +8493,12 @@ class EgoEstimator:
             return Entity(
                 id=track.id,
                 role=p["role"],
-                category=Est(value=track.category, unc=cat_unc, t=track.last_seen, src=src),
+                category=Est(value=track.category, unc=cat_unc, t=track.last_seen, src="inferred" if track.label else src),
                 pose=Est(value={"p": (track.pos if at is None else np.asarray(at, dtype=float)).tolist(),
                                 "q": orient},
                          unc=_gaussian6([*track.var.tolist(), 1e-4, 1e-4, track.yaw_var]),
                          t=track.interface_estimate_at if track.interface_estimate_at is not None else track.last_seen,
-                         src="inferred" if assembly is not None else src),
+                         src="inferred" if assembly is not None or track.held or track.carried or track.predicted_spot is not None or corrections.active(track, "center_m") else src),
                 body=RigidTree(root=Est(value=root_value, unc={"kind": "categorical", "p": p["root"]}, src="prior"),
                                links=[link]),
                 existence=round(track.existence, 4),
@@ -8863,6 +8927,1245 @@ def _printed_fragment(sheet: np.ndarray, points: np.ndarray) -> bool:
     if np.prod(np.ptp(local, axis=0)) > 0.75 * np.prod(size[:2]):
         return False
     return bool(np.all(np.abs(local) <= size[:2] / 2 + 0.008))
+
+
+
+class ProgramEstimator(EgoEstimator):
+    """Program-mode tracking and correction policy, including protected grasp identities.
+
+    Classic Ego and robot-specific runtimes still use the upstream RGB-D path.
+    A Python-only runtime polls proprioception and admits explicit program tracks only.
+    """
+
+    _program_policy = True
+
+    if _assembly_enabled():
+        @corrections.preserve
+        def update_rgbd(self, frame: dict, defer: Callable[[np.ndarray], bool] | None = None,
+                        *, precision_targets: tuple[str, ...] = ()) -> dict | None:
+            return self._update_rgbd(frame, defer, precision_targets)
+    else:
+        @corrections.preserve
+        def update_rgbd(self, frame: dict, defer: Callable[[np.ndarray], bool] | None = None) -> None:
+            self._update_rgbd(frame, defer)
+
+    def _update_rgbd(self, frame, defer, precision_targets=()):
+        """Fuse one decoded RGB-D frame: segment it, measure every region, associate regions with
+        tracks by position, size and category, and rebuild each matched track's box from the
+        points it has accumulated over recent views.
+
+        :param frame: decoded RGB-D frame with its sensor header and instance mask.
+        :param defer: true for the eight corners of the box of a region that another frame of the
+            same instant fuses: such a region keeps its track from fading as unseen but adds no
+            points, votes or new track.
+        """
+        header = frame["header"]
+        stamp = float(header["stamp"])
+        if not math.isfinite(stamp):
+            raise ValueError("invalid capture time")
+        if stamp < self.lifecycle.stamp:
+            return  # ignore delayed camera callbacks, never roll a live track backwards
+        self._note_perception(header['stamp'])
+        self.stamp = float(header["stamp"])
+        self.posed = True
+        self.odometry = header["odometry"]
+        self.joints = header["joints"]
+        self._read_grippers(header)
+        if not _assembly_enabled() or not self.gripper.get("holding"):
+            self._clear_held()
+        self._follow_held()
+        self._follow_handle()
+        cam = self.camera_pose(camera=frame.get("camera"))
+        cam_p = np.asarray(cam["p"])
+        measurements = []
+        precision_segment_count = precision_body_dropped = 0
+        for seg in segments(frame, cam, rng=self._rng):
+            precision_segment_count += 1
+            on_body = self.on_body(seg.points)
+            if on_body.mean() >= self.config.body_share:
+                precision_body_dropped += 1
+                continue  # the robot's own arm, mast or base, which robot-side segmentation also names
+            if on_body.any():
+                seg = dataclasses.replace(seg, points=seg.points[~on_body])
+            centre, size, yaw = box_of(seg.points)
+            # A clear surface returns depth on only some pixels, and that depth is noisier, so the
+            # raw hull grows along the line of sight. Trim that tail before the size is recorded.
+            if seg.invalid_frac >= 0.25 and max(float(size[0]), float(size[1])) < SMALL_M:
+                centre, size, yaw = box_of(seg.points, trim=0.06)
+            footprint = float(max(size[0], size[1]))
+            if self.measured_objects and footprint < SMALL_M:
+                probs = measured_geometry.scores(seg.semantics)
+            else:
+                probs = self.category_probs(size, centre[2] - size[2] / 2, seg.color, seg.invalid_frac,
+                                            seg.bottom_seen, seg.semantics)
+            if seg.semantics and "teddy_bear" in seg.semantics and footprint < 0.40 and len(self.content_hits) < 30:
+                self.content_hits.append((round(self.stamp, 1),
+                                          [round(float(v), 2) for v in centre],
+                                          [round(float(v), 2) for v in size],
+                                          round(float(seg.semantics["teddy_bear"]), 2)))
+            measurements.append({"seg": seg, "centre": centre, "size": size, "yaw": yaw, "probs": probs,
+                                 "acquiredAt": float(header["stamp"]),
+                                 "camera": frame.get("camera"),
+                                 "footprint": footprint, "concave": _concave(seg.points, centre, footprint, cam_p),
+                                 "deferred": defer is not None and defer(_box_corners(centre, size, yaw))})
+            if _assembly_enabled():
+                measurements[-1]["detectorResolution"] = list(frame["depth"].shape[::-1])
+        # Precision samples have their own conservative association. Transport
+        # identity protection below deliberately reserves all near-load regions;
+        # it must not erase an independently segmented stationary interface.
+        precision_views = {}
+        if precision_targets:
+            from steward.ego.precision_views import match_views
+            precision_views = match_views(self.tracks, measurements, precision_targets, self.stamp)
+            from steward.ego.precision_probe import record
+            probe_path = getattr(self, 'precision_probe_path', None)
+            if probe_path is not None:
+                record(probe_path, self.tracks, measurements, precision_targets, self.stamp,
+                       frame.get('camera'), frame['depth'].shape, precision_segment_count,
+                       precision_body_dropped, precision_views)
+            for view in precision_views.values():
+                view.update(camera=frame.get('camera'),
+                    nativeResolution=[int(frame['depth'].shape[1]), int(frame['depth'].shape[0])],
+                    sensorJoints=copy.deepcopy(header['joints']), sensorOdometry=copy.deepcopy(header['odometry']))
+        self.lifecycle.begin(self)
+        pairs = self._cloud_pairs(measurements)
+        advice = self.plugins.begin(frame, cam, measurements, pairs) if self.plugins else None
+        matched = self._apply_cloud_pairs(measurements, pairs, cam_p, advice)
+        if self.plugins:
+            self.plugins.before_merge()
+        observed = {ref for ref in matched if self.tracks[ref].last_seen == self.stamp}
+        self.lifecycle.remember_separation(self, observed)
+        self._decay_unseen_rgbd(cam, matched, frame)
+        self.lifecycle.finish(self, observed)
+        self._reconcile_cloud_tracks(cam_p)
+        if self.plugins:
+            self.plugins.finish()
+        recovered = 0
+        for eid in precision_targets:
+            track = self.tracks.get(eid)
+            if track is None:
+                continue
+            independent = precision_views.get(eid)
+            ordinary = track.manipulation_view
+            if independent is not None and (not ordinary or ordinary['stamp'] != self.stamp
+                    or not np.array_equal(ordinary['points'], independent['points'])):
+                recovered += 1
+            # Do not expose a mask that ordinary association gave to the wrong
+            # target when independent assignment was missing/ambiguous.
+            track.manipulation_view = independent
+        self.version += 1
+        if precision_targets:
+            return dict(targetViewCount=sum(eid in self.tracks for eid in precision_views),
+                        associationRecoveredCount=recovered,
+                        associationMode='independent_masks_v1')
+
+    def _cloud_pairs(self, measurements):
+        """Build eligible associations once for both RGB-D profiles and the plugin."""
+        pairs = []
+        held = self.tracks.get(self.held_id) if self.held_id else None
+        for i, m in enumerate(measurements):
+            # What the robot is carrying moves with it: a region at the load belongs to the load,
+            # never to a neighbour it is carried past.
+            at_load = held is not None and float(np.linalg.norm(held.pos - m["centre"])) < max(0.15, 0.6 * held.footprint)
+            for track in self.tracks.values():
+                # A pinned drawer is being pulled: leave it unmatched so its contents can start
+                # their own tracks. A pinned cabinet still takes the view, and the fuse then
+                # drops the points, so the open drawer does not become a second cabinet.
+                if (track.pinned and track.category == "drawer") or (at_load and track is not held):
+                    continue
+                if _assembly_enabled() and hasattr(track, "restored_prior") and not track.held:
+                    distance = float(np.linalg.norm(track.pos-m["centre"]))
+                    gate = self._gate(track, self.config.pos_sigma_base)
+                    if distance <= gate and self._size_match(track.footprint, m["footprint"]):
+                        pairs.append((distance/gate, i, track.id))
+                        continue
+                if not (track.held or track.carried) and _small_observations_apart(track.span, m["seg"].span):
+                    continue  # nearby hardware is not another view of this measured piece
+                if (self.measured_objects and not track.held and not track.carried
+                        and (track.visible_only or m["footprint"] < SMALL_M or track.footprint < SMALL_M)):
+                    score = measured_geometry.cost(track, m)
+                    if math.isfinite(score):
+                        pairs.append((score, i, track.id))
+                    continue
+                d = float(np.linalg.norm(track.pos - m["centre"]))
+                # Neighbouring tableware stands ~0.2 m apart: the gate scales with the object size.
+                spread = 3.0 * math.sqrt(float(np.mean(track.var[:2])))
+                gate = max(0.10, 0.6 * max(track.footprint, m["footprint"]) + spread, 0.45 if track.held else 0.0)
+                if track.category in _CONTENT:
+                    # The next bottle in the same drawer is about 20 cm away. A content track
+                    # accepts a new view only inside its own prior, so it cannot walk across.
+                    proto = prototype(track.category)
+                    reach = float(proto[0]) * 0.5 + 0.04 if proto is not None else 0.08
+                    # A bottle is a few centimetres across. A wider gate lets it walk onto
+                    # the next bottle, one view at a time.
+                    if proto is not None and float(proto[0]) < 0.10:
+                        reach = min(reach, 0.04)
+                    gate = min(gate, reach)
+                # A part of a large object (a table top seen up close, a closed drawer front) lies wholly
+                # inside its box and below its top; something standing on it starts at or above the top,
+                # and an open drawer reaches out of it.
+                m_bottom, m_top = m["centre"][2] - m["size"][2] / 2, m["centre"][2] + m["size"][2] / 2
+                # A cup, bear or bottle inside an open drawer is its own object. A piece of the
+                # drawer front is named drawer and is still part of the drawer.
+                named = max(m["probs"], key=m["probs"].get) if m["probs"] else ""
+                # A content already has its own track. A later mask of the drawer or the
+                # furniture around it is not another view of it, and must not grow or rename it.
+                if (track.category in _CONTENT
+                        and (named in ("drawer", "cabinet", "sideboard", "counter", "table")
+                             or m["footprint"] > 1.5 * track.footprint)):
+                    continue
+                contents = track.category == "drawer" and m["footprint"] < 0.30 and named != "drawer"
+                part_of_large = not contents and track.footprint > 0.3 and m["footprint"] >= 0.3 \
+                    and _footprint_inside(track, m, 0.05) \
+                    and m_top <= track.top() + 0.1 and m_bottom < track.top() - 0.02
+                # (a tableware-sized region is never a part of furniture: a bowl on a table whose
+                # top drifted up would join the table and lift its top further, round after round)
+                if d > gate and not part_of_large:
+                    continue
+                if track.held and m["footprint"] > HELD_LARGER * track.footprint + 0.05:
+                    continue  # the gripper hides part of what it holds, but a region much larger than the
+                    # load (the table under it) is never the load
+                size_r = 0.0 if track.held or part_of_large else \
+                    abs(math.log(max(m["footprint"], 1e-3) / max(track.footprint, 1e-3)))
+                if size_r > 0.9:
+                    continue
+                # Nested bowls share a centre, and their footprints differ by more than one noisy
+                # view of a single bowl. A partial view of that bowl is shifted toward the side
+                # the camera saw, so it still joins the track.
+                if (track.category == "bowl" and named == "bowl"
+                        and self._separate_bowls(m["footprint"], track.footprint, m["centre"], track.pos,
+                                                 m["size"], track.size)):
+                    continue
+                if not track.held and track.observations >= 5 and m["footprint"] > 1.5 * track.footprint:
+                    continue  # partial views only shrink a well-seen object; a much larger region is something else
+                if track.category == "drawer" and (m["footprint"] > DRAWER_MAX_M or float(m["size"][2]) > DRAWER_MAX_HEIGHT):
+                    continue  # the sideboard or cabinet face around a drawer is a different object
+                if not track.held and not part_of_large and self._contradicts(track, m):
+                    continue
+                if not track.held and _stacked(track.bottom(), track.top(), m_bottom, m_top, m["centre"][2],
+                                               m["seg"].bottom_seen and track.bottom_seen):
+                    continue  # a lid on a box, a book on a book: one rests on the other
+                wall_like = m["probs"].get("wall", 0.0) > 0.5 or m_top >= self.config.wall_like_top or m["concave"]
+                if (track.category == "wall") != wall_like and (track.footprint > 0.3 or m["footprint"] > 0.3):
+                    continue  # walls only join walls
+                if not track.held and track.settled and track.footprint < 0.3 and track.observations > 2 \
+                        and not (track.bottom() - 0.03 <= m_bottom <= track.bottom() + 0.06):
+                    continue  # a small object resting somewhere keeps its base height
+                d = min(d, gate * 0.5) if part_of_large else d
+                total = sum(track.category_counts.values()) or 1.0
+                overlap = sum(min(m["probs"].get(k, 0.0), v / total) for k, v in track.category_counts.items())
+                pairs.append((d / gate + 0.8 * size_r + 0.4 * (1.0 - overlap), i, track.id))
+        return pairs
+
+    def _drop_second_airplane(self, *args, **kwargs):
+        from .perception_policies.household import _drop_second_airplane
+        return _drop_second_airplane(self, *args, **kwargs)
+
+    def _dedupe_furniture(self, *args, **kwargs):
+        from .perception_policies.furniture import _dedupe_furniture
+        return _dedupe_furniture(self, *args, **kwargs)
+
+    def _merge_rim_fragments(self, *args, **kwargs):
+        from .perception_policies.tableware import _merge_rim_fragments
+        return _merge_rim_fragments(self, *args, **kwargs)
+
+    def _join_abutting_furniture(self, *args, **kwargs):
+        from .perception_policies.furniture import _join_abutting_furniture
+        return _join_abutting_furniture(self, *args, **kwargs)
+
+    def _drawer_in_sideboard(self, *args, **kwargs):
+        from .perception_policies.furniture import _drawer_in_sideboard
+        return _drawer_in_sideboard(self, *args, **kwargs)
+
+    def _fold_furniture_slices(self, *args, **kwargs):
+        from .perception_policies.furniture import _fold_furniture_slices
+        return _fold_furniture_slices(self, *args, **kwargs)
+
+    def _drop_support_top_drawers(self, *args, **kwargs):
+        from .perception_policies.furniture import _drop_support_top_drawers
+        return _drop_support_top_drawers(self, *args, **kwargs)
+
+    def _spawn_shed(self, *args, **kwargs):
+        from .perception_policies.furniture import _spawn_shed
+        return _spawn_shed(self, *args, **kwargs)
+
+    def _drop_false_tableware(self, *args, **kwargs):
+        from .perception_policies.tableware import _drop_false_tableware
+        return _drop_false_tableware(self, *args, **kwargs)
+
+    def _drop_false_chairs(self, *args, **kwargs):
+        from .perception_policies.furniture import _drop_false_chairs
+        return _drop_false_chairs(self, *args, **kwargs)
+
+    def _contents_of_open_drawers(self, *args, **kwargs):
+        from .perception_policies.furniture import _contents_of_open_drawers
+        return _contents_of_open_drawers(self, *args, **kwargs)
+
+    def _drop_furniture_edges(self, *args, **kwargs):
+        from .perception_policies.furniture import _drop_furniture_edges
+        return _drop_furniture_edges(self, *args, **kwargs)
+
+    def _drop_pistols_off_the_drawer(self, *args, **kwargs):
+        from .perception_policies.household import _drop_pistols_off_the_drawer
+        return _drop_pistols_off_the_drawer(self, *args, **kwargs)
+
+    def _name_the_pistol_in_the_sideboard(self, *args, **kwargs):
+        from .perception_policies.household import _name_the_pistol_in_the_sideboard
+        return _name_the_pistol_in_the_sideboard(self, *args, **kwargs)
+
+    def _seat_contents_in_closed_drawers(self, *args, **kwargs):
+        from .perception_policies.household import _seat_contents_in_closed_drawers
+        return _seat_contents_in_closed_drawers(self, *args, **kwargs)
+
+    def _drop_inside_shut_furniture(self, *args, **kwargs):
+        from .perception_policies.furniture import _drop_inside_shut_furniture
+        return _drop_inside_shut_furniture(self, *args, **kwargs)
+
+    def _seat_swollen_drawer(self, *args, **kwargs):
+        from .perception_policies.furniture import _seat_swollen_drawer
+        return _seat_swollen_drawer(self, *args, **kwargs)
+
+    def _recede_facing_excess(self, *args, **kwargs):
+        from .perception_policies.furniture import _recede_facing_excess
+        return _recede_facing_excess(self, *args, **kwargs)
+
+    def _prefer_tight_bowl_views(self, *args, **kwargs):
+        from .perception_policies.tableware import _prefer_tight_bowl_views
+        return _prefer_tight_bowl_views(self, *args, **kwargs)
+
+    def _pull_bowl_off_the_lip(self, *args, **kwargs):
+        from .perception_policies.tableware import _pull_bowl_off_the_lip
+        return _pull_bowl_off_the_lip(self, *args, **kwargs)
+
+    def _drop_cups_on_the_bear(self, *args, **kwargs):
+        from .perception_policies.household import _drop_cups_on_the_bear
+        return _drop_cups_on_the_bear(self, *args, **kwargs)
+
+    def _rename_airplanes_called_bears(self, *args, **kwargs):
+        from .perception_policies.household import _rename_airplanes_called_bears
+        return _rename_airplanes_called_bears(self, *args, **kwargs)
+
+    def _drop_stray_bears(self, *args, **kwargs):
+        from .perception_policies.household import _drop_stray_bears
+        return _drop_stray_bears(self, *args, **kwargs)
+
+    def _rename_flat_mugs_in_drawers(self, *args, **kwargs):
+        from .perception_policies.household import _rename_flat_mugs_in_drawers
+        return _rename_flat_mugs_in_drawers(self, *args, **kwargs)
+
+    def _drop_unknowns_on_the_airplane(self, *args, **kwargs):
+        from .perception_policies.household import _drop_unknowns_on_the_airplane
+        return _drop_unknowns_on_the_airplane(self, *args, **kwargs)
+
+    def _drop_perfume_smears(self, *args, **kwargs):
+        from .perception_policies.household import _drop_perfume_smears
+        return _drop_perfume_smears(self, *args, **kwargs)
+
+    def _rename_wide_perfumes(self, *args, **kwargs):
+        from .perception_policies.household import _rename_wide_perfumes
+        return _rename_wide_perfumes(self, *args, **kwargs)
+
+    def _drop_flat_plants(self, *args, **kwargs):
+        from .perception_policies.household import _drop_flat_plants
+        return _drop_flat_plants(self, *args, **kwargs)
+
+    def _drop_bottles_on_the_airplane(self, *args, **kwargs):
+        from .perception_policies.household import _drop_bottles_on_the_airplane
+        return _drop_bottles_on_the_airplane(self, *args, **kwargs)
+
+    def _drop_the_front_bottle(self, *args, **kwargs):
+        from .perception_policies.household import _drop_the_front_bottle
+        return _drop_the_front_bottle(self, *args, **kwargs)
+
+    def _drop_left_in_front(self, *args, **kwargs):
+        from .perception_policies.household import _drop_left_in_front
+        return _drop_left_in_front(self, *args, **kwargs)
+
+    def _bring_back_what_the_close_pushed_through(self, *args, **kwargs):
+        from .perception_policies.household import _bring_back_what_the_close_pushed_through
+        return _bring_back_what_the_close_pushed_through(self, *args, **kwargs)
+
+    def _drop_wall_edges(self, *args, **kwargs):
+        from .perception_policies.furniture import _drop_wall_edges
+        return _drop_wall_edges(self, *args, **kwargs)
+
+    def _seat_against_the_wall(self, *args, **kwargs):
+        from .perception_policies.furniture import _seat_against_the_wall
+        return _seat_against_the_wall(self, *args, **kwargs)
+
+    def _seat_closed_drawers(self, *args, **kwargs):
+        from .perception_policies.furniture import _seat_closed_drawers
+        return _seat_closed_drawers(self, *args, **kwargs)
+
+    def _seat_floating_tableware(self, *args, **kwargs):
+        from .perception_policies.tableware import _seat_floating_tableware
+        return _seat_floating_tableware(self, *args, **kwargs)
+
+    def _reconcile_cloud_tracks(self, cam_p):
+        """Generic geometry and identity rules run before optional domain priors."""
+        if self.measured_objects:
+            # Repeated observations corroborate a track. No automatic absorption of
+            # neighbouring objects or deletion on the basis of a category template.
+            self._merge_walls(cam_p)
+            self._follow_held()
+            perception_policies.apply(self, cam_p)
+            return
+        self._drop_printed_fragments()
+        self._drop_assembly_composites()
+        self._merge_duplicates()
+        self._merge_same_surface(cam_p)
+        self._merge_same_place(cam_p)
+        self._merge_walls(cam_p)
+        self._drop_impossible(cam_p)
+        self._follow_held()
+        perception_policies.apply(self, cam_p)
+        self._follow_shut_front()
+
+    @corrections.preserve
+    def finalize_map(self, cam_p: np.ndarray | None = None) -> None:
+        """Apply the late seating and false-positive drops once perception has stopped.
+
+        The last look can leave a swollen cabinet and a table-sized chair that the end of
+        ``update_rgbd`` did not yet shrink, when that frame's heading did not face them.
+        """
+        if cam_p is None:
+            cam_p = np.array([float(self.odometry.get("x", 0.0)),
+                              float(self.odometry.get("y", 0.0)), 1.5], float)
+        else:
+            cam_p = np.asarray(cam_p, float)
+        perception_policies.apply(self, cam_p, final=True)
+        self.version += 1
+
+    def _drop_impossible(self, cam_p: np.ndarray) -> None:
+        """Remove tracks that cannot be solid objects: one whose surfaces lie behind its own box
+        centre as seen from the camera (a concave corner of the room boxed as if it were a convex
+        block), one whose footprint holds the robot's base (the robot stands there), a non-wall
+        track as tall as a wall (wall pieces swept into it), a ``box`` wider than 0.9 m, a new
+        track on the far side of a wall (:func:`_behind_wall`), and a
+        grazing edge (metres long and only a few decimetres thick, or a few centimetres thick and
+        taller than the furniture).
+        Such boxes would otherwise fill the room's corners, hide the objects in them and block every path.
+        Grazing edges are removed first: a later hollow test must not keep them."""
+        for track in list(self.tracks.values()):
+            if track.held or track.category == "wall":
+                continue
+            thin = min(float(track.size[0]), float(track.size[1]))
+            # No furniture in the room is a few decimetres thick over a metre, and nothing real
+            # is under 8 cm thick and taller than a cabinet. A wall edge boxed on its own is that sheet.
+            grazing = (thin < 0.32 and track.footprint > 1.4) or (thin < 0.08 and float(track.size[2]) > 0.50)
+            if not grazing and thin < 0.25 and track.footprint >= 0.6 and track.observations < ESTABLISHED_VIEWS:
+                # A new box deeper along the line of sight than any furniture is thick, and
+                # thinner across it than any piece: the side of a cabinet and its open drawer
+                # seen from in front. A real piece shows its front across the line of sight.
+                grazing = _edge_on(track, cam_p)
+            # A flat unknown wider than a plate is the counter top boxed again.
+            flat_unknown = (track.category == "unknown" and float(track.size[2]) < 0.03
+                            and track.footprint > 0.45)
+            sliver = (track.category == "unknown" and thin < 0.06 and track.footprint > 0.20)
+            # Missing semantic support invalidates the name, not a measured body.
+            if track.category == "scissors" and not track.semantic_counts.get("scissors") and not track.label:
+                if track.voxels is None and track.span is None:
+                    self._drop(track, "unsupported shape prior without observed geometry")
+                    continue
+                track.category_counts = {"unknown": 1.0}
+            if grazing or flat_unknown or sliver:
+                self._drop(track, "a grazing edge, not an object" if grazing else
+                           "counter top boxed as a flat unknown" if flat_unknown else
+                           "a thin unknown strip, not an object")
+        base = np.array([self.odometry["x"], self.odometry["y"], 0.0])
+        for track in list(self.tracks.values()):
+            if track.id not in self.tracks or track.held or track.category == "wall":
+                continue
+            holds_robot = _inside(track, base, -0.05) and track.bottom() < 1.0
+            wall_tall = track.top() >= self.config.wall_like_top and track.footprint >= 0.5
+            # A table (open beneath its top) or an open drawer can look hollow from some viewpoints;
+            # an object seen many times and identified with confidence, or one the segmenter keeps
+            # naming as something other than a wall, is not a boxed room corner.
+            hollow = not _identified(track) and not _named(track, self.config.semantic_named_score) \
+                and track.voxels is not None \
+                and _concave(_points(track.voxels), track.pos, track.footprint, cam_p)
+            oversized_box = track.category == "box" and track.footprint > 0.9
+            walled_off = track.observations < ESTABLISHED_VIEWS and any(
+                wall.category == "wall" and wall.observations >= ESTABLISHED_VIEWS and wall.footprint >= 1.5
+                and wall.top() >= self.config.wall_like_top and _behind_wall(track, wall, cam_p)
+                for wall in self.tracks.values())
+            if holds_robot or wall_tall or hollow or oversized_box or walled_off:
+                self._drop(track, "holds the robot's base" if holds_robot else
+                           "as tall as a wall" if wall_tall else
+                           "hollow: its surfaces lie behind its centre" if hollow else
+                           "box wider than any object the segmenter names box" if oversized_box else
+                           "on the far side of a wall")
+
+    def _drop_orphan_parts(self) -> None:
+        """A drawer is a part of a piece of furniture; one standing on its own is a misread edge.
+
+        A tabletop's apron or the shadow line under its front panel segments as a "drawer", and
+        as a support surface it is poison for planning: every approach to something resting on it
+        is docked against the phantom's own small box, which puts the robot's body inside the
+        real furniture, so all four sides come back as collisions and the piece can never be
+        picked. It must also sit within the furniture's own height: a drawer above a tabletop is
+        the apron seen from above. The parent is normally established; when it is not, the part
+        is re-read later."""
+        furniture = [t for t in self.tracks.values()
+                     if t.category not in ("drawer", "counter") and t.footprint >= 0.4
+                     and "support-surface" in prior(t.category)["affordances"]]
+        for track in list(self.tracks.values()):
+            if track.category != "drawer" or track.held or track.id in self._opened_drawers:
+                continue
+            # A real drawer sits inside its furniture piece: it does not rise above its top (a
+            # tabletop apron read as a drawer is a long, shallow box along the near edge, and it
+            # comes out ABOVE the top it belongs to). Seen from a steeper camera that box is wide
+            # enough to count as a support surface, and then every approach to anything on the
+            # table is planned against it and reported as colliding.
+            inside = any(_inside(f, track.pos, 0.12) and f.bottom() - 0.06 <= track.pos[2] <= f.top() + 0.06
+                         and track.top() <= f.top() + 0.05 for f in furniture)
+            # Pulling the drawer slides its centre out of the furniture box. It is still that
+            # furniture's drawer: only a box that also stands clear of every piece is a false edge.
+            pulled_out = bool(furniture) and not inside and self.drawer_opening(track) >= 0.08 \
+                and track.top() <= max(f.top() for f in furniture) + 0.05 \
+                and any(float(np.linalg.norm(f.pos[:2] - track.pos[:2])) < 0.9 for f in furniture)
+            if not inside and not pulled_out:
+                self._drop(track, "orphan drawer: not inside any furniture")
+        drawers = [t for t in self.tracks.values() if t.category == "drawer" and not t.held]
+        for thin in list(drawers):
+            if thin.id not in self.tracks or float(thin.size[2]) > 0.15:
+                continue
+            if any(other.id != thin.id and other.id in self.tracks
+                   and float(np.linalg.norm(other.pos[:2] - thin.pos[:2])) < 0.12
+                   and abs(float(other.pos[2] - thin.pos[2])) < 0.20
+                   and float(other.size[2]) > float(thin.size[2]) + 0.08
+                   for other in drawers):
+                self._drop(thin, "a thin second box of the same drawer")
+        opened = [t for t in drawers if t.id in self.tracks and t.id in self._opened_drawers]
+        for other in list(drawers):
+            if other.id not in self.tracks or other.id in self._opened_drawers:
+                continue
+            if float(other.size[2]) <= 0.30:
+                continue
+            if any(float(np.linalg.norm(one.pos[:2] - other.pos[:2])) < 0.45 for one in opened):
+                self._drop(other, "a swollen second box of the open drawer")
+
+    def _decay_unseen_rgbd(self, cam: dict, matched: set[str], frame: dict) -> None:
+        """Weigh the evidence against tracks that should be in view but were not segmented.
+
+        Only free space removes an established track: depth readings at its centre and at a 3×3
+        grid just below its top (:meth:`_probes`) that lie beyond the whole box show that the camera
+        saw through the place it was said to fill. Such a view counts once per
+        ``absence_interval_s``; the track is dropped after ``absence_views_established`` of them
+        from ``absence_viewpoints`` camera positions, and any new observation of it clears them. A
+        surface where the track should be (a table whose regions went to another track, a view
+        the segmentation missed) is no evidence of absence. Tracks seen fewer than
+        :data:`ESTABLISHED_VIEWS` times are often fragments or noise: they also fade by
+        ``missed_decay`` per view and need only ``absence_views`` free views."""
+        depth = frame["depth"]
+        h, w = depth.shape
+        f = (h / 2.0) / math.tan(math.radians(frame["fovy"]) / 2.0)
+        inv = pose_inverse(cam)
+        cam_yaw = yaw_from_quat(cam["q"])
+
+        def reading(point: np.ndarray) -> tuple[float, float] | None:
+            x, y, z = pose_compose(inv, {"p": point.tolist(), "q": [1, 0, 0, 0]})["p"]
+            # Behind the camera plane only: the pixel projection degenerates there. Near fields
+            # (a docked robot's target sits at x≈0.2-0.4 m) read like any other range.
+            if x <= 0.0 or x > self.config.max_range * 0.8:
+                return None
+            u, v = int(round((w - 1) / 2 - y * f / x)), int(round((h - 1) / 2 - z * f / x))
+            if not (0 <= u < w and 0 <= v < h):
+                return None
+            return x, float(depth[v, u])
+
+        for tid in list(self.tracks):
+            track = self.tracks[tid]
+            if tid in matched or track.held or track.carried or self._in_closed_drawer(track) \
+                    or self._in_open_drawer(track):
+                continue
+            # A clear glass returns the room behind it. That is not evidence the glass has gone.
+            # A cup or mug on a surface does too: the depth reading is the counter behind the glass.
+            if track.mean_invalid >= 0.25 or track.category == "wine_glass" \
+                    or (track.category in ("cup", "mug") and track.bottom() > 0.40):
+                continue
+            centre = reading(track.pos)
+            if centre is None:
+                continue
+            tol = max(0.10, track.footprint / 2)
+            free = filled = 0
+            for probe in self._probes(track):
+                r = reading(probe)
+                if r is None or r[1] <= 0.05:
+                    continue
+                d, seen = r
+                if seen > d + max(0.15, track.footprint / 2):
+                    free += 1
+                else:
+                    filled += 1  # a surface where the track should be, or something nearer hiding it
+            established = track.observations >= ESTABLISHED_VIEWS
+            young_in_view = not established and centre[1] > 0.05 and centre[1] >= centre[0] - tol
+            if young_in_view:
+                track.existence *= self.config.missed_decay
+            required = self.config.absence_views_established if established else self.config.absence_views
+            counted = free + filled
+            if counted >= 5 and free >= self.config.absence_free_share * counted:
+                self._note_absence(track, cam["p"], cam_yaw, required)
+            if not established and track.existence < self.config.drop_below:
+                self.lifecycle.miss(self, track, "fading in view")
+                continue
+            views = len(track.absent_views)
+            if views:
+                track.existence = min(track.existence, 1.0 - 0.5 * min(views, required) / required)
+            if views >= required and (not established or self._viewpoints(track) >= self.config.absence_viewpoints):
+                self.lifecycle.miss(self, track, f"seen through from {views} views")
+
+    def _note_absence(self, track: Track, cam_p: list[float], cam_yaw: float, required: int) -> None:
+        """Count a free-space view of a track, at most once per ``absence_interval_s``; once
+        ``required`` views are in, only a view from a new camera pose adds to them."""
+        if track.absent_views and self.stamp - track.absent_views[-1][0] < self.config.absence_interval_s:
+            return
+        view = (self.stamp, float(cam_p[0]), float(cam_p[1]), cam_yaw)
+        if len(track.absent_views) >= required and not self._new_viewpoint(track.absent_views, view):
+            return
+        track.absent_views.append(view)
+        corrections.reliability.invalidate(track)
+
+    def _drop(self, track: Track, reason: str, into: Track | None = None) -> None:
+        """Remove a track and record why, for the operator and for diagnosis. A merge keeps the
+        surviving track's own id and records the dropped one under it (``into``): ids never swap."""
+        if _assembly_enabled():
+            from steward.ego.grasp_binding import pending
+            if into is not None and pending(self, into.id):
+                return  # A load hypothesis cannot absorb a stationary identity.
+        # Program identities survive visual pruning. Only explicit retirement, reset
+        # or physical retirement may end their lifetime; never absorb another ID.
+        if track.pinned or track.python_fields or (into is not None and into.python_fields):
+            return
+        if _assembly_enabled():
+            if track.held and track.id==self.held_id and sr.retain(self,track,'visual_track_removal'):
+                return
+            from steward.ego.session_identity import dropped
+            dropped(self, track, into)
+        del self.tracks[track.id]
+        if into is not None:
+            self.merged_into[track.id] = into.id
+            for gone, host in list(self.merged_into.items()):
+                if host == track.id:
+                    self.merged_into[gone] = into.id
+        self.dropped.append({"t": round(self.stamp, 2), "id": track.id, "category": track.category,
+                             "observations": track.observations, "reason": reason,
+                             "position": [round(float(v), 3) for v in track.pos],
+                             "size": [round(float(v), 3) for v in track.size],
+                             "robot": [round(self.odometry["x"], 3), round(self.odometry["y"], 3)],
+                             **({"into": into.id} if into is not None else {})})
+
+    def _merge_same_surface(self, cam_p: np.ndarray) -> None:
+        """Merge tracks whose accumulated points lie on the same surfaces (duplicates from views
+        that were not associated). Nested bowls are different surfaces and stay apart."""
+        tracks = [t for t in self.tracks.values() if t.voxels is not None and not t.held and not t.carried]
+        voxel_sets = {}
+
+        def voxel_set(track):
+            if track.id not in voxel_sets:
+                voxel_sets[track.id] = {tuple(v) for v in track.voxels}
+            return voxel_sets[track.id]
+
+        for i, a in enumerate(tracks):
+            for b in tracks[i + 1:]:
+                if self._protected_pair(a, b):
+                    continue
+                if float(np.linalg.norm(a.pos - b.pos)) > 0.5 * max(a.footprint, b.footprint) + 0.05:
+                    continue
+                receptacles = "receptacle" in a.affordances and "receptacle" in b.affordances
+                if receptacles and not self._size_match(a.footprint, b.footprint):
+                    continue  # a smaller bowl nested in a larger one
+                if _drawer_beside_furniture(a, b) or _content_on_drawer(a, b):
+                    continue  # shared front-face points do not make the drawer the sideboard,
+                    # and the bear's mask includes the drawer floor without being the drawer
+                if ((a.category == "drawer" and b.footprint < 0.35 and b.category not in ("wall", "drawer"))
+                        or (b.category == "drawer" and a.footprint < 0.35 and a.category not in ("wall", "drawer"))):
+                    continue  # a chair-sized object on the drawer floor is not a second name for the drawer
+                if _different_contents(a, b) or _content_in_larger(a, b):
+                    continue  # a pill and a perfume share the drawer floor without being one object,
+                    # and that floor must not swallow either of them
+                bottle = a.category == b.category and a.category in ("pill_bottle", "perfume_bottle")
+                apart = 0.06 if bottle else 0.12
+                if (_content_named(a) and _content_named(b)
+                        and float(np.linalg.norm(a.pos[:2] - b.pos[:2])) > apart):
+                    continue  # the drawer floor under two copies of one bottle is not one object
+                if (a.category != b.category and max(a.footprint, b.footprint) < 0.25
+                        and float(np.linalg.norm(a.pos[:2] - b.pos[:2])) > 0.05):
+                    continue  # a pill and the perfume a hand apart share the drawer floor
+                if ({a.category, b.category} <= {"cup", "mug", "bowl", "plate", "wine_glass"}
+                        and a.category != b.category
+                        and float(np.linalg.norm(a.pos[:2] - b.pos[:2])) > 0.08):
+                    continue  # the mug and the bowl beside it share the table, not a surface
+                shared = voxel_set(a) & voxel_set(b)
+                if len(shared) < 0.5 * min(len(a.voxels), len(b.voxels)):
+                    continue
+                # An old background smear must not win just by having more views.
+                # Require a repeatedly named kit part and actual shared surfaces;
+                # never replace furniture or another named object by proximity.
+                contaminated = False
+                for part, blob in ((a, b), (b, a)):
+                    cap = max_long_extent(part.category)
+                    if (part.category in ASSEMBLY_PARTS and cap is not None
+                            and part.observations >= 3 and part.semantic_views >= 3
+                            and part.semantic_counts.get(part.category, 0.) / part.semantic_views
+                                >= self.config.semantic_named_score
+                            and part.footprint <= cap and blob.category == "unknown"
+                            and max(blob.footprint, float(blob.size[2])) > 2 * cap):
+                        self._drop(blob, "background smear overlapping a repeatedly named assembly part", into=part)
+                        contaminated = True
+                        break
+                if contaminated:
+                    continue
+                keep, drop = (a, b) if a.observations >= b.observations else (b, a)
+                cap = max_long_extent(keep.category)
+                if (cap is not None and drop.footprint > 1.8 * keep.footprint and keep.footprint < 0.45 and keep.observations >= ESTABLISHED_VIEWS
+                        and max(drop.footprint, float(drop.size[2])) > 2.0 * cap):
+                    # One mask ran from the bowl along the table edge and the wall behind it. It
+                    # holds the bowl's points and is not the bowl: unioned in, the bowl's cloud
+                    # is two metres long and its box is whichever cluster of that survives. A mask
+                    # of the open drawer and the cabinet face under it holds the airplane the same
+                    # way, and is tall where that one is long.
+                    if drop.observations < ESTABLISHED_VIEWS:
+                        self._drop(drop, "a region spanning an established object and its surroundings")
+                    continue
+                if not _same_body(a, b, shared=len(shared)):
+                    continue
+                keep.voxels = self._union(keep.voxels, drop.voxels)
+                voxel_sets.pop(keep.id, None)
+                _absorb_span(keep, drop)
+                _absorb_hardware_views(keep, drop)
+                for cat, n in drop.category_counts.items():
+                    keep.category_counts[cat] = keep.category_counts.get(cat, 0.0) + n
+                _absorb_semantics(keep, drop)
+                for col, n in drop.color_counts.items():
+                    keep.color_counts[col] = keep.color_counts.get(col, 0.0) + n
+                keep.observations += drop.observations
+                keep.existence = max(keep.existence, drop.existence)
+                self._drop(drop, "merged: same surfaces", into=keep)
+                self._rebuild_geometry(keep, cam_p, 2.0)
+                voxel_sets.pop(keep.id, None)
+
+    def _protected_pair(self, a: Track, b: Track) -> bool:
+        """Apply the same veto before any identity or geometry mutation."""
+        if support_pair(a, b) or tuple(sorted((a.id, b.id))) in self.lifecycle.apart:
+            return True
+        if (a.id not in self.tracks or b.id not in self.tracks
+                or a.held or b.held or a.carried or b.carried
+                or a.python_fields or b.python_fields or a.pinned or b.pinned
+                or getattr(a, "flip_grasp_protected", False) or getattr(b, "flip_grasp_protected", False)
+                or (self.plugins and self.plugins.separates(a.id, b.id))):
+            return True
+        if self._stage_protect and (self._stage_protected(a) or self._stage_protected(b)):
+            return True
+        return _small_observations_apart(a.span, b.span)
+
+    def _merge_same_place(self, cam_p: np.ndarray | None, *, same_category=False) -> None:
+        """Reconcile alternative names only for unambiguous overlapping bodies.
+
+        No centre-radius or category vote can override contradictory depth. Resolve
+        isolated pairs only: a third, wider view must never connect two neighbours.
+        """
+        small = [t for t in self.tracks.values() if t.footprint < .55 and t.bottom() > .3]
+        matches = []
+        degree = collections.Counter()
+        for a, b in itertools.combinations(small, 2):
+            if same_category and a.category != b.category:
+                continue
+            if self._protected_pair(a, b) or not _same_body(a, b):
+                continue
+            if ("receptacle" in a.affordances and "receptacle" in b.affordances
+                    and self._separate_bowls(a.footprint, b.footprint, a.pos, b.pos, a.size, b.size)):
+                continue
+            if _content_on_drawer(a, b) or _drawer_beside_furniture(a, b):
+                continue
+            if _different_contents(a, b) and {a.category, b.category} != {"pill_bottle", "perfume_bottle"}:
+                continue
+            if (a.mean_rgb is not None and b.mean_rgb is not None
+                    and (a.semantic_counts or b.semantic_counts)
+                    and np.linalg.norm(a.mean_rgb - b.mean_rgb) > .20):
+                continue
+            matches.append((a, b))
+            degree.update((a.id, b.id))
+        for a, b in matches:
+            if degree[a.id] != 1 or degree[b.id] != 1:
+                continue
+            # Keep established evidence ahead of new labels and partial views.
+            def rank(t):
+                votes = a.semantic_counts.get(t.category, 0.) + b.semantic_counts.get(t.category, 0.)
+                return (t.observations >= ESTABLISHED_VIEWS, t.category != "unknown",
+                        t.observations, votes, -t.first_seen, 0 if _different_contents(a, b) else -t.footprint)
+            keep, drop = sorted((a, b), key=rank, reverse=True)
+            _absorb_hardware_views(keep, drop)
+            _absorb_semantics(keep, drop)
+            keep.observations += drop.observations
+            keep.existence = max(keep.existence, drop.existence)
+            keep.last_seen = max(keep.last_seen, drop.last_seen)
+            self._drop(drop, "merged: overlapping observations", into=keep)
+            if cam_p is not None and keep.voxels is not None:
+                self._rebuild_geometry(keep, cam_p, 2.0)
+
+    def _merge_walls(self, cam_p: np.ndarray) -> None:
+        """Join wall tracks that lie in one plane and meet or nearly meet along it: separate views
+        of one wall, each cut by the image border."""
+        walls = [t for t in self.tracks.values() if t.category == "wall" and t.voxels is not None]
+        for i, a in enumerate(walls):
+            for b in walls[i + 1:]:
+                if self._protected_pair(a, b):
+                    continue
+                turn = abs(math.remainder(a.yaw - b.yaw, math.pi))
+                if turn > 0.2:
+                    continue
+                normal = np.array([-math.sin(a.yaw), math.cos(a.yaw)])
+                along = np.array([math.cos(a.yaw), math.sin(a.yaw)])
+                d = b.pos[:2] - a.pos[:2]
+                if abs(float(d @ normal)) > 0.1:
+                    continue
+                if abs(float(d @ along)) - (a.size[0] + b.size[0]) / 2 > 0.4:
+                    continue
+                keep, drop = (a, b) if a.observations >= b.observations else (b, a)
+                keep.voxels = self._union(keep.voxels, drop.voxels)
+                _absorb_span(keep, drop)
+                for cat, n in drop.category_counts.items():
+                    keep.category_counts[cat] = keep.category_counts.get(cat, 0.0) + n
+                _absorb_semantics(keep, drop)
+                keep.observations += drop.observations
+                keep.existence = max(keep.existence, drop.existence)
+                self._drop(drop, "merged: one wall", into=keep)
+                self._rebuild_geometry(keep, cam_p, 2.0)
+
+    def _merge_parts(self, cam_p: np.ndarray) -> None:
+        """Fold a track into a larger one (furniture, walls) when it lies inside the larger box at
+        the same base height: both were partial views of the same object."""
+        for big in sorted(self.tracks.values(), key=lambda t: -t.footprint):
+            if big.id not in self.tracks or big.footprint <= 0.3 or big.held or big.category == "wall":
+                continue
+            for small in list(self.tracks.values()):
+                if small.id == big.id or small.footprint >= big.footprint or self._protected_pair(small, big):
+                    continue
+                if not _inside(big, small.pos, 0.1) or abs(small.bottom() - big.bottom()) > 0.15:
+                    continue
+                if _stacked(big.bottom(), big.top(), small.bottom(), small.top(), float(small.pos[2]),
+                            big.bottom_seen and small.bottom_seen):
+                    continue
+                if (small.category == "bowl" and big.category == "bowl"
+                        and (self._separate_bowls(small.footprint, big.footprint, small.pos[:2], big.pos[:2],
+                                                  small.size, big.size)
+                             or (small.bottom() > float(big.pos[2]) and small.footprint < 0.8 * big.footprint))):
+                    continue  # a smaller bowl sitting in a larger one, even when the upper base was not seen:
+                    # its base is above the larger bowl's middle, where a partial view of one bowl never is
+                if small.footprint < 0.3 and small.bottom() > 0.05:
+                    continue  # tableware on furniture is not part of it
+                if big.category == "drawer" and small.footprint < 0.45 and small.bottom() > 0.45 \
+                        and float(small.size[2]) < 0.20:
+                    continue  # a smear of the contents shares the drawer floor and is still the contents
+                if small.footprint >= 0.3 and small.observations >= ESTABLISHED_VIEWS and small.category != big.category:
+                    continue  # an established piece of furniture is not a part of something else (a sideboard
+                    # in front of a wall piece misread as furniture)
+                if _drawer_beside_furniture(small, big):
+                    continue  # a drawer shares the furniture's footprint and base, and is still its own object
+                if (small.category == "drawer" and big.category == "drawer"
+                        and float(small.size[2]) <= DRAWER_MAX_HEIGHT < float(big.size[2])):
+                    continue  # the tall box is the furniture face; the short one is the drawer
+                if small.voxels is not None:
+                    big.voxels = self._union(big.voxels, small.voxels)
+                _absorb_span(big, small)
+                _absorb_views(big, small)
+                for cat, n in small.category_counts.items():
+                    big.category_counts[cat] = big.category_counts.get(cat, 0.0) + n
+                _absorb_semantics(big, small)
+                big.observations += small.observations
+                big.existence = max(big.existence, small.existence)
+                # The larger track keeps its id however well the small one was seen: a track that
+                # swaps ids mid-episode is, to every consumer, a second object appearing.
+                self._drop(small, "merged: part of a larger object", into=big)
+                if big.voxels is not None:
+                    self._rebuild_geometry(big, cam_p, 2.0)
+
+    def _merge_same_spot(self) -> None:
+        """After a drawer moves, use the same identity checks as in RGB-D."""
+        self._merge_same_place(None, same_category=True)
+
+    def _apply_cloud_pairs(self, measurements, pairs, cam_p, advice):
+        """Use native one-to-one assignment and the same birth checks in both RGB-D profiles."""
+        composite = {i for i, m in enumerate(measurements)
+                     if not m["deferred"] and self._over_several_objects(m)}
+        matched, used = set(), set()
+        for _, i, tid in sorted(advice.rank(pairs) if advice else pairs):
+            if i in composite or i in used or tid in matched:
+                continue
+            used.add(i)
+            matched.add(tid)
+            if not measurements[i]["deferred"]:
+                track = self.tracks[tid]
+                before = track.observations
+                self._ingest_cloud(track, measurements[i], cam_p)
+                if advice:
+                    advice.apply(i, track, before)
+        for i, m in enumerate(measurements):
+            if i in composite or m["deferred"] or (advice and i in advice.skip):
+                continue
+            # A region cut by the image border is only part of something and waits for a full view,
+            # except a wall: a near wall always fills the image edge to edge.
+            is_wall = m["probs"].get("wall", 0.0) >= 0.5
+            if m["concave"] and not is_wall:
+                continue  # the inside of a corner is room, not a solid object
+            if _mixed_ranges(m["seg"].points, cam_p, m["size"]) and m["probs"].get("wall", 0.0) < 0.5:
+                continue  # near surface and far background in one mask: a wide thick blob, not an object
+            if i not in used and (not m["seg"].border or is_wall):
+                if (not any(name in _CONTENT for name in (m["seg"].semantics or {}))
+                        and self._inside_shut_furniture(m["centre"], m["size"], m["footprint"])):
+                    continue  # a handle or an edge of a shut cabinet; nothing inside it can be seen
+                if self._in_held_drawer(m["centre"], m["footprint"]):
+                    continue  # the frame shows the sliding drawer where it was; its contents are tracked
+                if self._is_the_pulled_drawer(m):
+                    continue  # the drawer that is out already has a track; a second one would be seated shut
+                if advice and i in advice.defer:
+                    self.plugins.counts["births_deferred"] += 1
+                    continue
+                track = self._new_cloud_track(m, cam_p)
+                if track is not None:
+                    matched.add(track.id)
+                    if advice:
+                        advice.apply(i, track, 0)
+        return matched
+
+    def _new_cloud_track(self, m: dict, cam_p: np.ndarray) -> Track | None:
+        return self.lifecycle.observe(self, m, cam_p)
+
+    def _seed_cloud(self, m: dict, cam_p: np.ndarray, token: str) -> Track | None:
+        probs = m["probs"]
+        perceived = max(probs, key=probs.get) if probs else "unknown"
+        if _assembly_enabled() and sr.reject(self, None, m['size'], 'new_track', perceived):
+            return None
+        shape = SHAPES.get(perceived)
+        suspect = shape is not None and shape.get("floor") is False \
+            and float(m["centre"][2] - m["size"][2] / 2) <= self.config.rest_gap_m + 2 * 0.05
+        track = Track(id=token, category_counts=dict(m["probs"]), pos=m["centre"].copy(),
+                      var=np.full(3, 0.05**2), yaw=m["yaw"], yaw_var=0.1**2, size=m["size"].copy(), observations=0,
+                      first_seen=self.stamp, last_seen=self.stamp,
+                      # The depth-fill chain reads floor ripples with the smallest shape prior it
+                      # has; a birth of a never-on-the-floor kind lying on the floor starts doubted.
+                      existence=self.config.floor_suspect_existence if suspect else 0.5)
+        # Observers may read the dictionary while a frame is being processed.
+        # Publish only after sensor fusion has accepted the first measurement.
+        self._ingest_cloud(track, m, cam_p)
+        if not track.observations or track.voxels is None or not len(track.voxels):
+            return None
+        return track
+
+    def _ingest_cloud(self, track, measurement, camera_pos):
+        """Retain the raw box only when native fusion accepted this sensor exposure."""
+        previous, count = track.assembly_observation, track.observations
+        # A rejected cloud is not a sighting, a placement confirmation or new precision.
+        before = (track.last_seen, track.existence, list(track.absent_views), track.settled,
+                  track.predicted_spot, track.recent.copy(), track.mean_rgb, track.mean_invalid, track.bottom_seen)
+        self._fuse_cloud(track, measurement, camera_pos)
+        if track.interface_sample_status.get("outcome") in {
+                "swollen_union", "hollow_union", "fusion_rejected", "held_or_carried"}:
+            (track.last_seen, track.existence, track.absent_views, track.settled, track.predicted_spot,
+             track.recent, track.mean_rgb, track.mean_invalid, track.bottom_seen) = before
+            track.observations = count
+            return
+        raw = track.assembly_observation
+        stamp = measurement.get("acquiredAt")
+        if (stamp is None or not math.isfinite(stamp) or raw is None or raw is previous
+                or raw["stamp"] != stamp or track.observations <= count):
+            return
+        camera = measurement.get("camera") or self.primary_camera
+        if any(r["stamp"] == stamp and r["camera"] == camera for r in track.rgbd_measurements):
+            return
+        seg = measurement["seg"]
+        across = [not _faces_camera(measurement["yaw"], i, measurement["centre"], camera_pos)
+                  for i in range(2)]
+        track.rgbd_measurements.append({
+            **raw, "entity": track.id, "camera": camera, "across": across, "bottomSeen": bool(seg.bottom_seen),
+            "semantics": {k: float(v) for k, v in (seg.semantics or {}).items() if math.isfinite(v)},
+        })
+        # Check live depth against the program box, not the candidate just fused.
+        corrections.restore(track)
+        corrections.observe(track, track.rgbd_measurements[-1], seg.points)
+
+    def _fuse_cloud(self, track: Track, m: dict, cam_p: np.ndarray) -> None:
+        if self.measured_objects and (track.visible_only or m["footprint"] < SMALL_M):
+            track.interface_sample_status = {"stamp": float(self.stamp), "outcome": "fusion_rejected"}
+            if not (track.held or track.carried or track.pinned) and measured_geometry.update(self, track, m):
+                track.interface_sample_status["outcome"] = "fused"
+                self._record_box(track, m)
+            return
+        # Record an independent raw sample even while the fused pose is protected.
+        # It is never copied from a held/carried prediction or the stationary overlay.
+        if (track.category in ASSEMBLY_PARTS or track.category == 'toy_airplane') and 'seg' in m:
+            from steward.ego.fasten_geometry import directed_tool
+            seg = m['seg']
+            pts = seg.points[np.linspace(0, len(seg.points)-1, min(2048, len(seg.points)), dtype=int)]
+            track.manipulation_view = {'stamp': float(self.stamp), 'source': 'rgbd_segment',
+                'points': pts.copy(), 'centreM': np.asarray(m['centre']).tolist(),
+                'visibleSizeM': np.asarray(m['size']).tolist(), 'boxYawRad': float(m['yaw']), 'rangeM': float(seg.range),
+                'truncated': bool(seg.border), 'invalidDepthFraction': float(seg.invalid_frac)}
+            if _assembly_enabled():
+                track.manipulation_view.update(camera=m.get('camera'), detectorResolution=m.get('detectorResolution'),
+                                               segmentPixels=getattr(seg, 'pixels', None), segmentPointCount=len(seg.points))
+            if not seg.border and seg.invalid_frac <= .05:
+                track.tool_feature = directed_tool(pts, track.category, self.stamp)
+        track.interface_sample_status = {'stamp': float(self.stamp), 'outcome': 'fusion_rejected'}
+        # Registration uses independently checked raw views. Long-lived voxel unions
+        # may be swollen by an earlier mask; rejecting that union must not starve
+        # registration of a later complete, close observation.
+        if 'seg' in m:
+            self._sample_interface(track, m, cam_p)
+        if track.pinned:
+            track.interface_sample_status['outcome'] = 'pinned'
+            return
+        seg = m["seg"]
+        moving = track.held or track.carried
+        if not moving and track.voxels is not None:
+            centre, grown, yaw = box_of(np.vstack([_points(track.voxels), seg.points]))
+            grown_m = max(float(grown[0]), float(grown[1]))
+            tall = float(grown[2]) > DRAWER_MAX_HEIGHT
+            if track.category == "drawer" and (grown_m > DRAWER_MAX_M or tall):
+                return  # those points belong to the furniture around the drawer
+            if track.category in ("cabinet", "sideboard", "counter") and track.observations >= ESTABLISHED_VIEWS:
+                # An open drawer sticks out toward the camera. A longer piece, seen across
+                # the view, is still the furniture.
+                if prototype(track.category) is None:
+                    depth = min(float(grown[0]), float(grown[1]))
+                    if grown_m > track.footprint + 0.12 or depth > 0.62:
+                        return
+                elif _over_furniture_cap(track, grown, yaw, centre, cam_p):
+                    return
+        # _ingest_cloud restores sighting and placement state for rejected regions.
+        track.observations += 1
+
+        track.last_seen = self.stamp
+        track.existence = min(1.0, track.existence + 0.2 * (1.0 - track.existence))
+        track.absent_views.clear()
+        if track.category == "drawer" and not moving:
+            self._note_front(track, seg.points)
+        rgb = np.asarray(seg.color, float)
+        n = track.observations
+        track.mean_rgb = rgb if track.mean_rgb is None else track.mean_rgb + (rgb - track.mean_rgb) / n
+        track.mean_invalid += (seg.invalid_frac - track.mean_invalid) / n
+        track.bottom_seen = track.bottom_seen or seg.bottom_seen
+        if moving:
+            track.interface_sample_status['outcome'] = 'held_or_carried'
+            # What the robot holds was identified before the grasp; views of it in the gripper are
+            # partly hidden and may mix with what lies around, so they do not relabel it.
+            return
+        # A wide view of the counter lip is one slab longer than a bowl. Unioning it into a bowl
+        # that already fits the bowl moves the centre onto the lip.
+        incoming_long = float(max(np.asarray(m["size"][:2], float)))
+        held_long = float(max(track.size[0], track.size[1]))
+        if track.category == "bowl" and incoming_long > 0.32 and 0.05 < held_long <= 0.28:
+            return
+        track.settled = True
+        if not _assembly_enabled():
+            track.predicted_spot = None  # seen again where it stands: the planned spot is superseded
+        if not (seg.border and len(track.recent) >= WHOLE_VIEWS):
+            # A view cut by the image border boxes a part of the object, and it is often the nearest
+            # view, which is the one the size of a small object is taken from. Until enough views
+            # have boxed it, a cut one is still the best there is.
+            track.recent.append((np.asarray(m["centre"], float).copy(), np.asarray(m["size"], float).copy(),
+                                 float(seg.range), float(m["yaw"]), not seg.border and not seg.invalid_frac))
+        if track.voxels is not None:
+            union = np.vstack([_points(track.voxels), seg.points])
+            centre, grown, yaw = box_of(union)
+            # Rejected views still refresh existence / mean appearance above, but must not cast a
+            # category vote: otherwise a swollen or hollow neighbour (often ``unknown``) can outvote
+            # a well-sized transparent glass that rarely accepts new points.
+            if track.observations > 2 and max(grown[0], grown[1]) > 1.5 * max(track.footprint, 0.05) and track.footprint < 0.3:
+                track.interface_sample_status['outcome'] = 'swollen_union'
+                return  # the region would swell an established box: not this object's surface
+            if track.category == "wall" and min(grown[0], grown[1]) > 0.35:
+                return  # a second wall around a corner, not this wall
+            if max(grown[0], grown[1]) > CONVEX_CHECK_M and _footprint_fill(union, centre, grown, yaw) < MIN_FOOTPRINT_FILL:
+                track.interface_sample_status['outcome'] = 'hollow_union'
+                return  # the points would outline an L or a hollow (two walls at a corner), which no single
+                # box describes: filled in, the concave corner would become a solid cube
+        # A depth fill has no name. On a content, whether the segmenter or the drawer rule
+        # named it, its shape-prior vote is a vote for whatever the drawer floor made the
+        # box look like, not for the object.
+        if not (track.category in _CONTENT and not seg.semantics):
+            for cat, prob in m["probs"].items():
+                track.category_counts[cat] = track.category_counts.get(cat, 0.0) + prob
+        if seg.semantics:
+            for cat, score in seg.semantics.items():
+                track.semantic_counts[cat] = track.semantic_counts.get(cat, 0.0) + score
+            track.semantic_views += 1
+        name = color_name(seg.color, seg.invalid_frac)
+        track.color_counts[name] = track.color_counts.get(name, 0.0) + 1.0
+        points = seg.points
+        if len(points) > self.config.points_per_cloud:
+            points = points[self._rng.choice(len(points), self.config.points_per_cloud, replace=False)]
+        track.voxels = self._union(track.voxels, _voxelize(points))
+        if seg.span is not None:
+            track.span = _larger_span(track.span, seg.span)
+        self._rebuild_geometry(track, cam_p, seg.range)
+        track.interface_sample_status['outcome'] = 'sampled' if track.interface_sample_status.get('registration') == 'accepted' else 'fused'
+        self._record_box(track, m)
+
+    def _record_box(self, track, m):
+        seg = m["seg"]
+        track.assembly_observation = {
+            "stamp": float(self.stamp), "source": "rgbd_segment",
+            "centreM": np.asarray(m["centre"], float).tolist(),
+            "visibleSizeM": np.asarray(m["size"], float).tolist(), "boxYawRad": float(m["yaw"]), "rangeM": float(seg.range),
+            "truncated": bool(seg.border), "invalidDepthFraction": float(seg.invalid_frac),
+        }
+        if track.placement is not None and self.stamp > track.placement["releasedAt"]:
+            previous = track.placement["observation"]
+            if "orientationTarget" in track.placement and previous is not None and previous["stamp"] < self.stamp:
+                track.placement["previousObservation"] = previous
+            track.placement["observation"] = {
+                "stamp": float(self.stamp), "source": "rgbd_segment",
+                "centreM": np.asarray(m["centre"], float).tolist(),
+                "visibleSizeM": np.asarray(m["size"], float).tolist(),
+                **({"boxYawRad": float(m["yaw"])} if "orientationTarget" in track.placement else {}),
+                "truncated": bool(seg.border), "invalidDepthFraction": float(seg.invalid_frac),
+            }
+
+    if _assembly_enabled():
+        _fuse_cloud = observation_wins(sr.guard_fusion(_fuse_cloud))
+
+    def _merge_duplicates(self, apart: list[set[str]] | None = None) -> None:
+        """Merge compatible tracks whose centres lie inside each other's uncertainty-expanded
+        footprint; the track with more observations keeps its id. Two tracks one camera saw as two
+        detections in this frame (``apart``: the tracks each camera's detections went to) are two
+        objects, however close: pieces lying edge to edge are not one piece."""
+        ids = sorted(self.tracks, key=lambda t: -self.tracks[t].observations)
+        for i, keep_id in enumerate(ids):
+            keep = self.tracks.get(keep_id)
+            if keep is None:
+                continue
+            for drop_id in ids[i + 1:]:
+                drop = self.tracks.get(drop_id)
+                if drop is None or self._protected_pair(keep, drop):
+                    continue
+                if not compatible(drop.perceived_category, keep.perceived_category):
+                    continue
+                if apart and any(keep_id in seen and drop_id in seen for seen in apart):
+                    continue
+                if not self._size_match(drop.footprint, keep.footprint):
+                    continue
+                z_tol = max(0.5 * max(keep.size[2], drop.size[2], 0.1), 3.0 * _sigma_z(keep, drop))
+                if abs(drop.pos[2] - keep.pos[2]) > z_tol:
+                    continue
+                if not (_inside(keep, drop.pos, 3.0 * keep.sigma) or _inside(drop, keep.pos, 3.0 * drop.sigma)):
+                    continue
+                if (_content_named(keep) and _content_named(drop)
+                        and float(np.linalg.norm(drop.pos[:2] - keep.pos[:2])) > 0.12):
+                    continue  # two contents in one drawer, not one bottle seen twice
+                if apart is None:
+                    if max(keep.footprint, drop.footprint) < .55 and not _same_body(keep, drop):
+                        continue
+                elif _flat_pair(keep, drop) and not _flat_overlap(keep, drop):
+                    continue
+                if (keep.category == "bowl" and drop.category == "bowl" and _tighter_bowl(drop, keep)) \
+                        or _slice_of(drop, keep):
+                    # Averaging with the wider bowl walks the centre onto the smear, and a slab
+                    # cut from a piece of furniture is the whole piece's box, not a second centre.
+                    keep.pos = drop.pos.copy()
+                    keep.size = drop.size.copy()
+                    keep.yaw = drop.yaw
+                    keep.var = drop.var.copy()
+                elif _slice_of(keep, drop):
+                    pass  # the slab adds its views to the piece; its centre is one edge of it
+                else:
+                    w_keep, w_drop = 1.0 / keep.var, 1.0 / drop.var
+                    keep.pos = (keep.pos * w_keep + drop.pos * w_drop) / (w_keep + w_drop)
+                    keep.var = 1.0 / (w_keep + w_drop)
+                for cat, n in drop.category_counts.items():
+                    keep.category_counts[cat] = keep.category_counts.get(cat, 0.0) + n
+                _absorb_semantics(keep, drop)
+                for col, n in drop.color_counts.items():
+                    keep.color_counts[col] = keep.color_counts.get(col, 0.0) + n
+                keep.observations += drop.observations
+                keep.existence = max(keep.existence, drop.existence)
+                keep.last_seen = max(keep.last_seen, drop.last_seen)
+                _absorb_hardware_views(keep, drop)
+                self._drop(drop, "merged: duplicate", into=keep)
+
+    def placement_evidence(self, track_id: str) -> dict:
+        """Report a post-release sensor sample, never the position written by release_at.
+
+        A single view's bounding centre is a measurement of visible surfaces, not proof of
+        support, orientation, mating or fastening. Without a task-supplied acceptance criterion
+        it cannot certify completion, even when its XY residual is zero. An id the belief merged
+        away still names the object: it resolves to the surviving track, and the result reports
+        both names (``entity`` as asked, ``resolvedEntity`` as believed).
+        """
+        resolved = self.canonical_id(track_id)
+        track = self.tracks.get(resolved)
+        record = track.placement if track is not None else None
+        result = {"ok": None, "status": "unknown", "entity": track_id, "resolvedEntity": resolved,
+                  "reason": "no independent post-release observation; observe from a clear view before continuing"}
+        if record is None:
+            result["reason"] = "release track unavailable or identity changed; re-identify before continuing"
+            return result
+        if track.held or track.carried:
+            result["reason"] = "object is being carried; previous placement evidence no longer applies"
+            return result
+        result.update({"releasedAt": record["releasedAt"], "expectedXYM": list(record["expectedXYM"])})
+        if _assembly_enabled():
+            result.update({k:record[k] for k in ('id', 'placementId', 'restoredPrior', 'processId',
+                'memoryRestoredAt', 'releasedAfterMemoryRestore', 'referenceSource', 'referencePrecision',
+                'geometryUnconfirmed') if k in record})
+        if "orientationTarget" in record:
+            result["orientation"] = {"marker": "[RSI_PLACE_YAW]", "status": "unknown", "directedDeltaDeg": None,
+                                     "reason": "no independent post-release axis observation"}
+        obs = record["observation"]
+        if obs is None or obs["stamp"] <= record["releasedAt"]:
+            return result
+        centre = obs["centreM"]
+        if not all(math.isfinite(v) for v in centre):
+            result["reason"] = "post-release depth measurement is invalid; obtain another view"
+            return result
+        result.update({"observation": {**obs, "centreM": list(centre), "visibleSizeM": list(obs["visibleSizeM"])},
+                       "deltaXYM": [centre[k] - record["expectedXYM"][k] for k in range(2)],
+                       "reason": "visible-surface centre measured; verify identity, pose and required relation separately"})
+        if obs["truncated"] or obs["invalidDepthFraction"] > 0:
+            result["reason"] = "partial view or missing depth; residual is diagnostic only, obtain another view"
+        else:
+            result["status"] = "observed"
+        if "orientationTarget" in record:
+            self._placement_orientation(track, record, result)
+        return result
+
+
+def _flat_overlap(a: Track, b: Track) -> bool:
+    return math.dist(a.pos[:2], b.pos[:2]) <= FLAT_PAIR_OVERLAP_M * min(*a.size[:2], *b.size[:2])
+
+
+def _same_body(a: Track, b: Track, *, shared: int | None = None) -> bool:
+    """Require overlapping height and footprint, with mutual depth support if observed."""
+    small, large = sorted((a.footprint, b.footprint))
+    if small <= 0:
+        return False
+    # Compare area as well as the long side: an elongated, partial view may
+    # still have a similar short side. A support enclosing a part cannot.
+    if large > 2 * small:
+        areas = sorted((a.size[0] * a.size[1], b.size[0] * b.size[1]))
+        if areas[1] > 2.5 * areas[0]:
+            return False
+    dx, dy = a.pos[0] - b.pos[0], a.pos[1] - b.pos[1]
+    if math.hypot(dx, dy) >= min(.5 * large, .75 * small):
+        return False
+    if _flat_pair(a, b) and not _flat_overlap(a, b):
+        return False
+    if min(a.top(), b.top()) - max(a.bottom(), b.bottom()) < .5 * max(a.size[2], b.size[2]):
+        return False
+    if a.voxels is None and b.voxels is None:
+        return True  # box observations without depth
+    if a.voxels is None or b.voxels is None:
+        return False
+    # Sharing only a tiny patch of the larger track (e.g. the supporting
+    # surface under an object) cannot establish that both IDs name one body.
+    na, nb = len(a.voxels), len(b.voxels)
+    required = max(3, math.ceil(.5 * max(na, nb)))
+    if min(na, nb) < required:
+        return False
+    if shared is None:
+        shared = len(set(map(tuple, a.voxels)).intersection(map(tuple, b.voxels)))
+    return shared >= required
 
 
 def _hand_tool_apart(a: np.ndarray, b: np.ndarray) -> bool:

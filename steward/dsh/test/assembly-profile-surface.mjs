@@ -6,7 +6,11 @@ const stub = source => `data:text/javascript,${encodeURIComponent(source)}`
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-tools') return { url: stub('export const defineTool=x=>x'), shortCircuit:true }
-    if (specifier === '@steward/dsh-ego') return { url:stub('export const recordingId=x=>x; export class EgoError extends Error {}'), shortCircuit:true }
+    if (specifier === '@steward/dsh-ego') return { url:stub(`export const recordingId=x=>x; export class EgoError extends Error {}
+      export function stateTolerances(_entity, opts={}) {
+        if (["position_tolerance_mm","size_tolerance_mm","max_age_s"].some(k => opts[k] !== undefined))
+          throw new Error("Use the runtime-client tests for entity tolerance queries");
+      }`), shortCircuit:true }
     return next(specifier,context)
   },
   load(url,context,next) {
@@ -23,7 +27,7 @@ const receipt={id:'receipt',skill:'fasten_onto',params:{},feasible:true,risk:0.1
 const job={id:'job',skill:'fasten_onto',receipt:'receipt',state:'succeeded',message:'executed',log:['one','two'],
   postcondition:{executed:true,verified:false,released:1,confirmed:0,required:2,actionStatus:'continue',
   nextAction:{skill:'fasten_onto'},holeProgress:[{hole:'h1',screw:'s1',released:true,status:'executed_unverified'}]}}
-const ego={summary:async()=>({objects:[],held:null}),predict:async()=>receipt,job:async()=>job,run:async()=>job,wait:async()=>job}
+const ego={summary:async()=>({objects:[],held:null}),predict:async(_skill,params)=>({...receipt,params}),job:async()=>job,run:async()=>job,wait:async()=>job}
 const tools=egoTools(ego), outputs={}
 for (const name of ['ego_state','ego_predict','skill_status','skill_run']) {
   const tool=tools.find(t=>t.name===name),args={skill:'fasten_onto',params:{part:'part',body:'body'},job:'job',receipt:'receipt',wait:false}

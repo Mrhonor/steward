@@ -1,7 +1,7 @@
 /**
  * Consumer of `ctx.ego`: the robot tools the Ego Harness model calls.
  *
- * The model sees the world only through the robot's Ego-State. Every motion that can collide
+ * The model inspects its Ego-State and can program measurements of its own RGB-D observations. Every motion that can collide
  * or drop something follows predict → run: `ego_predict` asks ESim for a Prediction Receipt and
  * `skill_run` executes exactly that receipt's plan. Looking around in place needs no receipt.
  * @module @steward/dsh-tool-ego
@@ -9,13 +9,19 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type InferValue, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { recordingId } from '@steward/dsh-ego'
+import { recordingId, stateTolerances } from '@steward/dsh-ego'
 import type { EgoService, JsonObject, PredictionReceipt, SkillJob } from '@steward/dsh-ego'
 
 export const name = 'steward-tool-ego'
-export const inject = ['tools', 'ego']
+export const inject = ['tools', 'ego', 'attachments']
 
 const JSON_OUTPUT = { type: 'json' } as const
+const STATE_PARAMETERS = {
+  entity: { type: 'string', description: 'Perceived entity ID for field-by-field evidence.' },
+  position_tolerance_mm: { type: 'number', description: 'Acceptable center error in mm for this entity. Default 20.' },
+  size_tolerance_mm: { type: 'number', description: 'Acceptable extent error in mm for this entity. Default 20.' },
+  max_age_s: { type: 'number', description: 'Oldest acceptable sensor evidence for this entity in robot seconds. Default 10.' },
+} as const
 type Json = InferValue<typeof JSON_OUTPUT>
 
 /** Lossless JSON copy of a runtime response, typed as a tool value. */
@@ -27,23 +33,112 @@ function text(value: unknown): [{ type: 'text'; text: string }] {
   return [{ type: 'text', text: JSON.stringify(value, null, 1) }]
 }
 
+// Shared by both tool profiles, the model-facing schema and the prediction receipt.
+// Describe possible effects. A prediction does not certify which stages will finish.
+const skillEffects = {
+  place: 'Carry the load along a planned base route, turn and dock as needed. Reach, lower, release, withdraw and possibly back away. Choose one of on (support ID) or at (floor object XY).',
+  navigate: 'Drive the base to odometry x,y and optionally turn to yaw. Include the gripper and any carried load in clearance checks.',
+  pick: 'Approach, dock, align, close the gripper, lift and possibly retreat with the load. Check grasp and identity afterwards.',
+  pour: 'Dock, tilt over the selected spot, right the container and back away still holding it.',
+  wipe: 'Dock and stroke between the two surface offsets with the held cloth.',
+  open: 'Dock, grasp the handle, pull by moving the base along the drawer axis, release, retreat and possibly inspect.',
+  close: 'Dock, grasp the handle, push with the base along the drawer axis, release and retreat.',
+  regrasp_upright: 'May pick up, stand up and release the object before grasping it again from above.',
+  assemble_onto: 'Change views, register, fetch, carry, align, release and inspect the part. Fastening is separate.',
+  fasten_onto: 'Assemble, fetch and seat screws across stations. Only drive screws when drive=true.',
+  seat_screw: 'May fetch a screw, align it, release into one hole, check and retry.',
+  drive_screw: 'May fetch and reorient a driver, dock, press and lift. The tool may remain held.',
+  flip_assembly: 'Lift, optionally turn over, set down and inspect. Even turnOver=false moves the assembly.',
+  insert_screw_into_hole: 'Lower the screw tip into a hole, release and check. Retries can include another grasp.',
+  complete_assembly: 'Run a multi-station sequence with inspections, transfers, possible flips, fastening and retries within the session budget.',
+} as const
+
+function effectGuide(toy: boolean): string {
+  const excluded = toy ? 'insert_screw_into_hole' : 'complete_assembly'
+  return Object.entries(skillEffects).filter(([key]) => key !== excluded)
+    .map(([key, effect]) => key + ' — ' + effect).join(' ')
+}
+
+const predictionGuide = 'Plan only. No physical motion until skill_run. Every listed skill can move the base, including place. '
+  + 'Check motion and plan before execution. Path length in metres covers the planned route only. Zero or absent length never guarantees a stationary base. '
+  + 'Place can carry the object over metres before release. Distinguish objectTargetXYM from basePredockXYM and baseDockXYM. '
+  + 'Compare targetShiftM (planned vs requested XY, when known) to task tolerance before running. Check robot and load throughout turns, alignment and retreat. '
+const runGuide = 'Start one single-use receipt from ego_predict. Even place may drive, dock and retreat automatically. '
+  + 'wait=false returns immediately. A wait timeout does not cancel the job. Poll skill_status with the same job ID instead of resubmitting. '
+  + 'A failed or stopped job may have moved the base or released the object. Check the actual pose and grip before replanning. '
+const statusGuide = 'Read a job without starting or stopping motion. While running, poll the same job. '
+  + 'lastMotion is the latest monitored intent (stage, base_motion, target_xy in odometry m, target_yaw in rad when known). Compare odometry for actual movement. Unknown is no guarantee of rest. '
+  + 'Verify physical effects after completion or interruption.'
+const affordanceGuide = 'Explicit affordances replace the entire set, including defaults. [] clears it. '
+  + 'Use only observed capabilities, e.g. graspable for pick, support-surface for ordinary place on, receptacle for containment, '
+  + 'stackable on the held object for nesting, container, pourable, flat, screwdriver or pullable. '
+  + 'Use exact strings. A category label or "surface" alone does not grant "support-surface". '
+
+function placementRequest(r: PredictionReceipt, plan: Record<string, unknown>): number[] | undefined {
+  // Only compare points in a known common frame. The controller owns the actual plan.
+  const { at, offset } = r.params
+  const xy = (a: unknown): a is number[] => Array.isArray(a) && a.length === 2 && a.every(Number.isFinite)
+  if (plan.floor && xy(at)) return at
+  const box = plan.supportBox as { cx: number, cy: number, yaw: number } | undefined
+  if (!plan.spot || !xy(offset) || !box || ![box.cx, box.cy, box.yaw].every(Number.isFinite)) return
+  const c = Math.cos(box.yaw), s = Math.sin(box.yaw)
+  return [box.cx + c * offset[0] - s * offset[1], box.cy + s * offset[0] + c * offset[1]]
+}
+
+function motionView(r: PredictionReceipt): JsonObject {
+  const plan = r.plan as Record<string, unknown>
+  const motion: JsonObject = {
+    mayMoveBase: true, frame: 'odometry', effects: skillEffects[r.skill as keyof typeof skillEffects],
+    pathScope: 'Planned route only. Docking, alignment, turns, recovery or retreat can move the base even with zero route length.',
+  }
+  if (!r.feasible) return motion
+  if (typeof plan.pathLength === 'number') motion.routeLengthM = plan.pathLength
+  if (Array.isArray(plan.predock)) motion.basePredockXYM = plan.predock
+  if (Array.isArray(plan.dock)) motion.baseDockXYM = plan.dock
+  if (typeof plan.yaw === 'number' && (plan.dock || r.skill === 'navigate')) motion.baseYawRad = plan.yaw
+  if (r.skill === 'place') {
+    const point = plan.floor ?? plan.spot
+    if (Array.isArray(point) && point.length >= 2 && point.slice(0, 2).every(Number.isFinite)) {
+      motion.objectTargetXYM = point.slice(0, 2)
+      const requested = placementRequest(r, plan)
+      if (requested) {
+        motion.requestedObjectXYM = requested
+        motion.targetShiftM = Math.hypot(point[0] - requested[0], point[1] - requested[1])
+      }
+    }
+    if (plan.floor) motion.destination = 'floor'
+    else if (plan.support) motion.destination = plan.support
+  }
+  return motion
+}
+
+// Keep extensions from the experiment gate and the execution monitor when reducing a reply.
+function telemetry(source: object): JsonObject {
+  const fields = source as Record<string, unknown>
+  const out: JsonObject = {}
+  for (const key of ['lastMotion', 'trialClock']) if (fields[key] !== undefined) out[key] = fields[key]
+  return out
+}
+
 function receiptView(r: PredictionReceipt): JsonObject {
   const plan = r.plan as Record<string, unknown>
   const brief: JsonObject = {}
-  for (const key of ['arm', 'drive', 'correctOnce', 'method', 'selectedHoleIds', 'stageScrews', 'closeRelease', 'recoverDropped', 'wingRetry', 'part', 'screw', 'body', 'stages', 'stagedPrediction', 'target', 'object', 'support', 'spot', 'dock', 'reach', 'lift', 'pathLength', 'wristYaw', 'roll']) {
+  for (const key of ['arm', 'drive', 'correctOnce', 'method', 'selectedHoleIds', 'stageScrews', 'closeRelease', 'recoverDropped', 'wingRetry', 'part', 'screw', 'body', 'stages', 'stagedPrediction', 'target', 'object', 'support', 'spot', 'floor', 'predock', 'dock', 'reach', 'lift', 'pathLength', 'wristYaw', 'roll']) {
     if (key in plan) brief[key] = plan[key]
   }
   const view: JsonObject = {
     receipt: r.id, skill: r.skill, feasible: r.feasible, risk: r.risk, maxRisk: r.maxRisk,
     withinRiskLimit: r.withinRiskLimit, issues: r.issues, expiresAt: r.expiresAt, plan: brief,
+    motion: motionView(r), ...telemetry(r),
   }
+  if (r.beliefForecast !== undefined) view.beliefForecast = r.beliefForecast
   if (r.params.arm !== undefined) view.arm = r.params.arm
   if (r.blockers && r.blockers.length) view.blockers = r.blockers.map(b => ({ ...b }))
   return view
 }
 
 function jobView(job: SkillJob): JsonObject {
-  return { job: job.id, skill: job.skill, state: job.state, message: job.message, timing: job.timing, log: job.log.slice(-8),
+  return { job: job.id, skill: job.skill, ...telemetry(job), state: job.state, message: job.message, timing: job.timing, log: job.log.slice(-8),
     ...(job.postcondition === undefined ? {} : { postcondition: job.postcondition }) }
 }
 
@@ -53,12 +148,120 @@ function jobView(job: SkillJob): JsonObject {
  * @param profile - resolved runtime profile, or the environment for standalone factories.
  * @returns tool definitions in registration order.
  */
-export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY_PROFILE): ToolDefinition[] {
-  if (profile === 'toy') return assemblyTools(ego)
+export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY_PROFILE,
+  attachments?: Context['attachments']): ToolDefinition[] {
+  const tools = profile === 'toy' ? assemblyTools(ego) : standardTools(ego)
+  const mode = ego.pythonBeliefMode?.()
+  if (ego.supportsPerceptionPython?.() === true) tools.push(pythonTool(ego, attachments, mode))
+  if (mode) {
+    const allowed = new Set(['ego_state','ego_run_python','ego_predict','skill_run','skill_status','body_stop','report_problem'])
+    const selected = tools.filter(tool => allowed.has(tool.name))
+    if (mode === 'python-only') {
+      const index = selected.findIndex(tool => tool.name === 'ego_state')
+      selected[index] = defineTool({
+        name: 'ego_state',
+        description: 'Read robot pose, current skill, rgbdCameras and programOperations without commanding motion. No native object estimates or entity queries. '
+          + 'Use ego_run_python for object measurements. If present, programTracks and lastMotion summarize program tracks and past action feedback.',
+        parameters: {},
+        output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
+        async execute(_args, exec) { return json(await ego.summary(exec.signal)) },
+      })
+    }
+    const runtime = 'supportsRuntimePlugins' in ego && typeof ego.supportsRuntimePlugins === 'function' && ego.supportsRuntimePlugins()
+    if ((mode === 'correct-egostate' && ego.supportsEstimatorPlugins?.()) || runtime) {
+      selected.push(...pluginTools(ego).filter(tool => mode !== 'python-only' || tool.name !== 'ego_plugin_select'))
+    }
+    return selected
+  }
+  return tools
+}
+
+function pluginTools(ego: EgoService): ToolDefinition[] {
+  const name = { type: 'string', description: 'Bundle name, ASCII letter followed by letters, digits, _ or -.' } as const
+  const revision = { type: 'number', description: 'Expected revision from the last inspection or test.' } as const
+  const source = { type: 'string', description: 'Complete isolated Python with one or more on_* hooks. See ego_estimator_inspect for signatures. Use ctx["state"] for memory.' } as const
+  const frames = { type: 'number', description: 'Replay 1 to 8 recent native RGB-D frames, default 4. Python-only uses the current exposure.' } as const
+  const operations = [
+    ['inspect', 'Inspect the Python hook API. on_estimate reads RGB-D, on_plan shapes or vetoes plans, and on_motion monitors running skills. Check ctx.execution.stage and base_motion for every skill including place. Share ctx["state"] across hooks.'],
+    ['status', 'Read the current revision, active hooks, latest proposals, obstacle layer, counts, faults and available native passes.'],
+    ['select', 'Select the full set of optional native passes by names from ego_plugin_status. [] returns to core only. Keeps Python hooks. Predict again after changing.'],
+    ['test', 'Test hooks on sensor samples in a disposable sandbox. Preview uses synthetic navigation and issues no commands. It cannot validate actual place, dock or retreat behavior.'],
+    ['install', 'Install optional on_estimate, on_plan and on_motion hooks together in one sandbox. Read ego_estimator_inspect first. Monitor base and carried load for every skill, including place. Predict again after edits.'],
+    ['update', 'Validate and replace the named Python bundle with fresh memory. Failed validation preserves the live revision. Predict again after edits.'],
+    ['rollback', 'Restore the previous Python bundle with fresh memory. Does not rewind the robot or its observations.'],
+    ['remove', 'Unload the Python bundle. The active perception mode and explicit ego_run_python corrections stay in effect.'],
+  ] as const
+  return operations.map(([action, description]) => {
+    const read = action === 'inspect' || action === 'status'
+    const code = action === 'install' || action === 'test' || action === 'update'
+    return defineTool({
+      name: action === 'inspect' ? 'ego_estimator_inspect' : 'ego_plugin_' + action,
+      description,
+      parameters: { ...(action === 'select' ? {
+        names: { type: 'array' as const, items: { type: 'string' as const }, required: true, description: 'Native plugin names from the catalog. Empty disables all.' },
+        revision: { ...revision, required: true },
+      } : !read ? { name: { ...name, required: true }, revision } : {}),
+        ...(code && { source: { ...source, required: true }, frames }) },
+      output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
+      async execute(args, exec) {
+        return json(await ego.estimatorPlugin({ ...args, action }, exec.signal))
+      },
+    })
+  })
+}
+
+function pythonTool(ego: EgoService, attachments?: Context['attachments'], mode?: 'python-only' | 'correct-egostate'): ToolDefinition {
+  const writes = mode ? ' To write real object tracks, set result={"ego_updates":[...], ...}. A new record needs key (stable name), '
+    + 'label, center_m [x,y,z] in odometry, size_m [length,width,height]. A correction uses id or your stable key and measured fields. '
+    + 'Optional yaw_deg, sigma_m, confidence, affordances. ' + affordanceGuide
+    + 'Supply a list of strings. Omit it to retain existing annotations or use defaults. Inspect writes[].id and writes[].affordances before ego_predict. '
+    + 'Read ego_state.programOperations for supported edits. Only update measured fields of the same ID. No delete flag. '
+    + (mode === 'python-only' ? 'You get no native object estimates. Only your own published object measurements feed planning. '
+      : 'Read json.loads(str(f["ego_objects_json"])) for the current native tracks, including their ids and geometric estimates. Correct the existing id for the same object. Held poses are controlled by the gripper. ')
+    : ''
+  return defineTool({
+    name: 'ego_run_python',
+    description: 'Run Python once on a fresh RGB-D sample without commanding motion. Reuse re-executes the program. Continuous monitoring requires a runtime hook. '
+      + 'Use import numpy as np; f=np.load(DATA/"f0.npz",allow_pickle=False). Fields: rgb uint8 RGB; depth_mm uint16 axial depth '
+      + '(0 invalid); K pixel intrinsics; T_odom_camera maps OpenCV [right,down,forward,1] in metres to odometry; stamp; camera. '
+      + 'sam=true adds frame-local IDs (never track IDs) in sam_mask (0 background) and labels_json (JSON id to category scores). '
+      + 'previous frame IDs appear as f1.npz etc. NumPy, cv2, SciPy and Pillow are installed. Assign JSON-safe result and '
+      + 'optionally view (RGB array or PIL image) for feedback. Supply exactly one of source or reuse. '
+      + 'reuse runs a prior successful program on fresh f0 with your selected camera, sam and previous frame IDs. '
+      + 'Each reply lists recent_programs with program_id, camera and time. For an action review, read the current '
+      + 'action_review_json from f0, measure the relevant ROI and submit the verdict requested by the ticket.' + writes,
+    parameters: {
+      source: { type: 'string', description: 'Complete Python program. Set result and optionally view. Use source or reuse.' },
+      reuse: { type: 'string', description: 'Run this episode’s successful program_id on the new camera sample.' },
+      camera: { type: 'string', description: 'RGB-D camera ID, defaults to the primary camera.' },
+      previous: { type: 'array', items: { type: 'string' }, description: 'Up to four frame IDs from this episode.' },
+      sam: { type: 'boolean', description: 'Also request registered SAM masks on the new RGB frame.' },
+    },
+    output: { schema: JSON_OUTPUT, render: (_a, v) => {
+      const { image, ...fields } = v as Record<string, Json>
+      const content = text(fields)
+      if (!image) return content
+      type SavedImage = Awaited<ReturnType<NonNullable<typeof attachments>['saveImage']>>
+      return [...content, { type: 'image' as const, attachment: image as unknown as SavedImage }]
+    } },
+    async execute(args, exec) {
+      if ((args.source === undefined) === (args.reuse === undefined)) throw new Error('Provide exactly one of source or reuse')
+      const { jpeg, ...fields } = await ego.runPerceptionPython(args, exec.signal)
+      if (typeof jpeg !== 'string') return json(fields)
+      if (!attachments) throw new Error('Image attachment store unavailable')
+      const image = await attachments.saveImage({ data: Buffer.from(jpeg, 'base64'), mediaType: 'image/jpeg',
+        name: 'ego-perception.jpg' })
+      return json({ ...fields, image })
+    },
+  })
+}
+
+function standardTools(ego: EgoService): ToolDefinition[] {
   return [
     defineTool({
       name: 'ego_state',
-      description: 'Read your current understanding of the world: your own position, what you are holding, the skill '
+      description: (ego.pythonBeliefMode?.() === 'correct-egostate' ? 'Check rgbdCameras and programOperations before Python corrections. ' : '')
+        + 'Read your current understanding of the world: your own position, what you are holding, the skill '
         + 'in progress, and every object you have perceived with its estimated position, position uncertainty in '
         + 'metres, size, what it rests on, and when you last saw it. Objects you have not seen are absent, and '
         + 'positions are estimates. orientation explains whether yawDeg is only a box axis: front/back and near-square '
@@ -68,11 +271,11 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
         + 'drive alignment: reobserve dimensions/features or use ordinary placement. A label alone is not registration. '        + 'appearance says what you remember of an object\'s top face: how long ago you '
         + 'saw it, the share seen, plain / interiorColors (plain true or interiorColors under about 20: a cardboard '
         + 'back; do not use spread alone — lighting makes a plain back look varied) and stale (put down since, look '
-        + 'again); ego_match_face compares remembered faces.',
-      parameters: {},
+        + 'again); ego_match_face compares remembered faces. Use entity to inspect fieldTrust and its current visual evidence.',
+      parameters: STATE_PARAMETERS,
       output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
-      async execute(_args, exec) {
-        return json(await ego.summary(exec.signal))
+      async execute(args, exec) {
+        return json(await ego.summary(exec.signal, args.entity, stateTolerances(args.entity, args)))
       },
     }),
     defineTool({
@@ -92,7 +295,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'ego_observe',
-      description: 'Report what your available cameras detect right now (categories, distances, which camera, and screwHoles on '
+      description: 'Read current camera detections without commanding motion (categories, distances, which camera, and screwHoles on '
         + 'parts that show mating holes). Your world model also updates continuously; use ego_state for the '
         + 'accumulated picture, including screwHoles once a detection has been fused.',
       parameters: {},
@@ -166,8 +369,8 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'ego_explore',
-      description: 'Turn in place through a full circle to perceive your surroundings. Use it first in a new place '
-        + 'or when an object you need is not in ego_state.',
+      description: 'Starts physical motion directly. Rotate a full circle. If closed-drawer inspection is configured, '
+        + 'the robot may also drive and operate drawers. For a stationary reading use ego_observe. Poll skill_status on timeout.',
       parameters: {
         timeoutS: { type: 'number', description: 'Maximum seconds to wait for completion (default 120).' },
       },
@@ -179,7 +382,10 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'ego_predict',
-      description: 'Predict the consequences of a skill before doing it. Returns a receipt with a risk score, the '
+      description: predictionGuide + (ego.pythonBeliefMode?.() === 'python-only'
+        ? 'Use your own published measurements and verify uncertain geometry with ego_run_python. '
+        : 'Use beliefForecast with ego_state fieldTrust to decide whether to capture a new view. ')
+        + 'Predict the consequences of a skill before doing it. Returns a receipt with a risk score, the '
         + 'issues found (for example a target whose position is too uncertain to grasp reliably), and the planned '
         + 'motion. For a component that must be fastened, prefer "fasten_onto"; use "assemble_onto" for placement only onto a stationary supported body: params {part: ego id, body: ego id, hole?: complete body feature prefix, heldHole?: complete component prefix}. '
         + 'Start empty-handed. The skill actively obtains close views aimed at the body with independent camera baselines, then freezes the registered body frame. If baselines are insufficient it can use checked single/two-view geometry at low confidence; registrationAttempts reports sample rejection reasons. It picks only the loose part while retaining its pre-grasp heading, fits the complete interfaces, places, retreats and reobserves all released components. '
@@ -235,7 +441,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
         + 'Catalogue group/mates data restrict default interface pairing; explicit hole/heldHole override it. Supply yaw to choose a candidate; '
         + 'if several offsets remain, also supply offset. Base the choice on camera evidence and verify after release; alignHoles: false keeps a manual '
         + 'offset). Ordinary planar placement of an interface part also restores its grasp heading when yaw is omitted; explicit yaw overrides it. '
-        + 'Check the predicted spot against the intended feature: ordinary placement can move an occupied spot and provides no precision mating guarantee; '
+        + 'Check the predicted spot against the intended feature. Ordinary placement can move an occupied spot and provides no precision mating guarantee. '
         + 'optional roll in radians tips it about the arm before release, e.g. π/2 = 90° '
         + 'to set a flat object down on its side; not together with flip), "insert_screw_into_hole" (needs a held toy_screw and on: the part with screw holes; optional hole / maxAttempts; places the screw tip-down into the hole, senses that it stands head-up in the hole, and re-picks / retries if it falls or misses), "pour" (the held object must be pourable; needs on: a surface; tips it over the '        + 'spot so its contents slide out there in a heap, then holds it upright again, still in the gripper; the spot '
         + 'keeps the contents\' slide from every edge so nothing falls off; count the contents before pouring, since '
@@ -257,7 +463,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
         + 'A correction proposal keeps the measured centre: re-identify the object, predict pick, then predict '
         + 'the supplied place parameters and reobserve. Confirm asymmetric features before accepting a directed orientation.',
       parameters: {
-        skill: { type: 'string', enum: ['regrasp_upright', 'assemble_onto', 'fasten_onto', 'seat_screw', 'drive_screw', 'flip_assembly', 'insert_screw_into_hole', 'navigate', 'pick', 'place', 'pour', 'wipe', 'open', 'close'], required: true, description: 'Skill to predict.' },
+        skill: { type: 'string', enum: ['regrasp_upright', 'assemble_onto', 'fasten_onto', 'seat_screw', 'drive_screw', 'flip_assembly', 'insert_screw_into_hole', 'navigate', 'pick', 'place', 'pour', 'wipe', 'open', 'close'], required: true, description: effectGuide(false) },
         turnOver: { type: 'boolean', description: 'flip_assembly: turn the assembly over (default true); false lifts and sets down to inspect following.' },
         drive: { type: 'boolean', description: 'fasten_onto: false seats screws without using a powered driver; default false; explicitly set true to drive. Action choice only, independent of environment mode.' },
         correctOnce: { type: 'boolean', description: 'Simple seating: observe and compensate a fresh out-of-capture landing error (default true).' },
@@ -271,16 +477,16 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
         body: { type: 'string', description: 'assembly/fastening/flip_assembly: supported body id; for a newly released body use releasedReference.entity and inspect its low-confidence frame.' },
         arm: { type: 'string', enum: ['L', 'R'], description: 'Dual-arm body: select the physical arm for prediction and execution. Omit to retain the working arm (initially L). Each gripper retains its own object load; release a drawer handle before switching arms.' },
         target: { type: 'string', description: 'pick: id of the object to grasp; open/close: id of the drawer; drive_screw: id of the seated toy_screw to tighten.' },
-        on: { type: 'string', description: 'place / insert_screw_into_hole: id of the surface, screw-hole part, open drawer, box or larger bowl to put the held object on or in. A held lid lands on the box rim. wipe: id of the table or counter. pour: id of the surface.' },
-        offset: { type: 'array', items: { type: 'number' }, description: 'wipe: start [dx, dy] in metres from the surface centre. place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If something already lies at the requested spot, the free spot nearest it is used instead and the issues say where (the receipt plan.spot holds the spot used). During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit.' },
+        on: { type: 'string', description: 'For place omit at and inspect plan.spot for adjustments. place / insert_screw_into_hole: id of the surface, screw-hole part, open drawer, box or larger bowl to put the held object on or in. A held lid lands on the box rim. wipe: id of the table or counter. pour: id of the surface.' },
+        offset: { type: 'array', items: { type: 'number' }, description: 'wipe: start [dx, dy] in metres from the surface centre. place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If occupied, the planner may shift the spot or reject an exact request. Inspect issues, plan.spot and motion.targetShiftM before execution. During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit.' },
         endOffset: { type: 'array', items: { type: 'number' }, description: 'wipe: end [dx, dy] in the same surface frame as offset. Hold the cloth and use an axis-aligned stroke from 0.06 to 0.26 m on the table or counter given in on.' },
         alignTo: { type: 'string', description: 'place: id of the part whose screw holes the held part should seat on. Use when on is a table or other surface and the mate is another object on it; omit when on itself is the mate.' },
         hole: { type: 'string', description: 'place/assemble_onto/fasten_onto: mate hole id or complete prefix; seat_screw/drive_screw: one exact body hole id. Overrides catalogue interface pairing; ambiguous geometry still returns a default plan and alternatives for post-release verification.' },
         heldHole: { type: 'string', description: 'place/assemble_onto: observed or registered prior held-object hole id or prefix to use; with no selectors, catalogue-compatible complete groups are tried; without group data all held holes must fit. Explicit selection overrides catalogue pairing.' },        alignHoles: { type: 'boolean', description: 'place: seat screw holes when both parts have them (default true when on is the mate or alignTo is set). Set false to keep a manual offset.' },
         maxAttempts: { type: 'number', description: 'insert_screw_into_hole: how many place+verify cycles to try if the screw falls or misses (default 3, max 8).' },
-        at: { type: 'array', items: { type: 'number' }, description: 'place on the floor: [x, y] in metres.' },
-        x: { type: 'number', description: 'navigate: goal x in metres.' },
-        y: { type: 'number', description: 'navigate: goal y in metres.' },
+        at: { type: 'array', items: { type: 'number' }, description: 'place only. Floor target of the held object [x,y] in odometry metres. Omit on. The base may drive to a different dock, align and retreat. Verify plan.floor.' },
+        x: { type: 'number', description: 'navigate only. Base goal x in odometry metres.' },
+        y: { type: 'number', description: 'navigate only. Base goal y in odometry metres.' },
         yaw: { type: 'number', description: 'navigate: goal heading; place: optional absolute world yaw of the held object\'s estimated frame (as ego_state yawDeg reports it), in radians, not a relative wrist turn. A single hole does not constrain yaw: omitting it restores the estimated world heading recorded at grasp, cancelling transport rotation (falls back to the current held heading if no grasp snapshot exists). This preserves initial orientation uncertainty; supply a visually grounded yaw to change orientation. For circular or near-square objects the frame may have no observable physical direction, so this command cannot certify a semantic front. Verify asymmetric features after release. If template holes are unregistered, yaw alone does not register them; use observed features or explicit ordinary placement with alignHoles=false and offset.' },
         flip: { type: 'boolean', description: 'place: turn the held object upside down before setting it down. pick: take it so that it can be turned over later; some arms take it tilted for that, and a place with flip says when the object must be picked again with flip.' },
         roll: { type: 'number', description: 'place: tip the held object about the arm before setting it down, radians (π/2 = 90° onto its side). Not together with flip. drive_screw: optional stand angle (default ±π/2, bit down).' },
@@ -370,7 +576,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'ego_annotate',
-      description: 'Record what you have identified an object to be when the perceived category is wrong or unknown '
+      description: affordanceGuide + 'Edit the planning belief only. Record what you have identified an object to be when the perceived category is wrong or unknown '
         + '(for example "unknown" for a box or a puzzle piece). Your label replaces its category, and the affordances '
         + 'you name replace the category\'s defaults, so prediction and planning treat it accordingly: graspable (can be '
         + 'picked), support-surface (things can be put on it), receptacle (things can be put in it), container, '
@@ -387,7 +593,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'ego_forget',
-      description: 'Remove an object from the Ego State as a false perception. Use it only for an object that is '
+      description: 'Remove a false perception from memory only. The physical object stays in place. Use it only for an object that is '
         + 'physically implausible (marked `unsupported`: floating with nothing under it, or inside another solid object) '
         + 'and that you looked for again, with ego_observe from a place where its spot is in view, without perceiving it '
         + '(its lastSeenAgoS keeps growing). The robot refuses an object it holds or perceived in the last few seconds.',
@@ -420,9 +626,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'skill_run',
-      description: 'Execute the plan of a receipt from ego_predict. Waits for the skill to finish unless wait is '
-        + 'false. Staged assembly skills can take tens of minutes: a wait timeout leaves the job running. '
-        + 'Poll its status; keep each run_code wait at most 240 seconds and do not body_stop just because a poll times out. '
+      description: runGuide + 'Staged assembly can take many minutes. Use bounded waits and check remaining trial time. '
         + 'While such a skill runs the robot may leave the table, change viewpoints and fetch parts on its own; a status that stays running or docked for many minutes is normal. '
         + 'Interrupting a running assembly skill usually leaves the part placed but not fastened. When it ends, confirm with ego_state that the part is on its body before the next step. '
         + 'If one sub-goal shows no real progress after three high-level attempts, switch to another sub-goal and return to it later. '
@@ -430,7 +634,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
       parameters: {
         receipt: { type: 'string', required: true, description: 'Receipt id returned by ego_predict.' },
         wait: { type: 'boolean', description: 'Wait for completion (default true).' },
-        timeoutS: { type: 'number', description: 'Maximum seconds to wait (default 180).' },
+        timeoutS: { type: 'number', description: 'Seconds to wait for a reply (default 180). The job can continue after timeout. The episode deadline still applies.' },
       },
       output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
       async execute(args, exec) {
@@ -441,7 +645,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'skill_status',
-      description: 'Read the state of a running or finished skill.',
+      description: statusGuide,
       parameters: { job: { type: 'string', required: true, description: 'Job id from skill_run.' } },
       output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
       async execute(args, exec) {
@@ -450,7 +654,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'body_stop',
-      description: 'Stop all motion immediately and hold the current pose.',
+      description: 'Request a stop and hold. Check skill_status and the gripper afterwards. This cannot undo a release or roll back motion.',
       parameters: {},
       output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
       async execute(_args, exec) {
@@ -459,7 +663,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
     }),
     defineTool({
       name: 'report_problem',
-      description: 'Alert the operator that you hit a situation you cannot resolve by yourself: an unexpected '
+      description: 'Send an operator alert only. This does not stop the robot. Report an unresolved situation such as an unexpected '
         + 'error, a skill that keeps failing, or a task that cannot be done from here. Before calling, review your own '
         + 'tool calls in this turn and diagnose: which prediction or skill failed, the error text, how often it '
         + 'repeated, where you were, and how it relates to blockers, uncertainty, or missing or duplicate objects in '
@@ -481,7 +685,7 @@ export function egoTools(ego: EgoService, profile = process.env.STEWARD_ASSEMBLY
 
 export async function apply(ctx: Context): Promise<void> {
   const profile = await ctx.ego.assemblyProfile()
-  const tools = egoTools(ctx.ego, profile)
+  const tools = egoTools(ctx.ego, profile, ctx.attachments)
   if (profile === 'toy') {
     console.error('STEWARD_HARNESS_INTERFACE ' + JSON.stringify({ profile: 'toy', module: import.meta.url,
       tools: tools.map(tool => tool.name), predict: tools.find(tool => tool.name === 'ego_predict')?.parameters }))
@@ -495,7 +699,7 @@ function assemblyReceiptView(r: PredictionReceipt): JsonObject {
   const details: JsonObject = { ...r }
   const plan = r.plan as Record<string, unknown>
   const brief: JsonObject = {}
-  for (const key of ['finalPoseBudgetEstimate', 'flipAdvice', 'drive', 'correctOnce', 'method', 'selectedHoleIds', 'stageScrews', 'closeRelease', 'recoverDropped', 'wingRetry', 'part', 'screw', 'body', 'stages', 'stagedPrediction', 'target', 'object', 'support', 'spot', 'supportTargetCheck', 'navigationEvidence', 'driverTipGeometry', 'releaseGapM', 'dock', 'reach', 'lift', 'pathLength', 'wristYaw', 'roll']) {
+  for (const key of ['finalPoseBudgetEstimate', 'flipAdvice', 'drive', 'correctOnce', 'method', 'selectedHoleIds', 'stageScrews', 'closeRelease', 'recoverDropped', 'wingRetry', 'part', 'screw', 'body', 'stages', 'stagedPrediction', 'target', 'object', 'support', 'spot', 'floor', 'predock', 'supportTargetCheck', 'navigationEvidence', 'driverTipGeometry', 'releaseGapM', 'dock', 'reach', 'lift', 'pathLength', 'wristYaw', 'roll']) {
     if (key in plan) brief[key] = plan[key]
   }
   const seat = plan.seatTarget as Record<string, unknown> | undefined
@@ -506,8 +710,10 @@ function assemblyReceiptView(r: PredictionReceipt): JsonObject {
   const view: JsonObject = {
     receipt: r.id, skill: r.skill, feasible: r.feasible, risk: r.risk, maxRisk: r.maxRisk,
     withinRiskLimit: r.withinRiskLimit, issues: r.issues, expiresAt: r.expiresAt, plan: brief,
+    motion: motionView(r), ...telemetry(r),
   }
   if (r.blockers && r.blockers.length) view.blockers = r.blockers.map(b => ({ ...b }))
+  if (r.beliefForecast !== undefined) view.beliefForecast = r.beliefForecast
   const edgeOptions = details.edgeOptions
   if (edgeOptions !== undefined) view.edgeOptions = edgeOptions as JsonObject
   for (const key of ['warnings', 'procedurePreconditions', 'driveTarget', 'capabilityConfiguration']) {
@@ -536,7 +742,7 @@ function assemblyReceiptView(r: PredictionReceipt): JsonObject {
 function assemblyJobView(job: SkillJob): JsonObject {
   if (job.skill === 'complete_assembly') {
     const source = job.postcondition ?? {}
-    const result: JsonObject = { job: job.id, skill: job.skill,
+    const result: JsonObject = { job: job.id, skill: job.skill, ...telemetry(job),
       decision: source.decision ?? (job.state === 'running' ? 'running' : 'needs_input') }
     for (const key of ['session', 'interface', 'released', 'confirmed', 'required',
       'nextInternalAction', 'reason', 'remainingSimS', 'held', 'logError', 'finalPose']) {
@@ -577,7 +783,7 @@ function assemblyJobView(job: SkillJob): JsonObject {
     const row = value as JsonObject
     return { hole: row.hole, screw: row.screw, released: row.released, status: row.status }
   })
-  return { job: job.id, skill: job.skill, state: job.state, decision,
+  return { job: job.id, skill: job.skill, ...telemetry(job), state: job.state, decision,
     ...(Object.keys(postcondition).length ? { postcondition } : {}) }
 
 }
@@ -592,7 +798,8 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
   return [
     defineTool({
       name: 'ego_state',
-      description: 'Read your current understanding of the world: your own position, what you are holding, the skill '
+      description: (ego.pythonBeliefMode?.() === 'correct-egostate' ? 'Check rgbdCameras and programOperations before Python corrections. ' : '')
+        + 'Read your current understanding of the world: your own position, what you are holding, the skill '
         + 'in progress, and every object you have perceived with its estimated position, position uncertainty in '
         + 'metres, size, what it rests on, and when you last saw it. Objects you have not seen are absent, and '
         + 'positions are estimates. orientation explains whether yawDeg is only a box axis: front/back and near-square '
@@ -603,11 +810,11 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
         + 'appearance says what you remember of an object\'s top face: how long ago you '
         + 'saw it, the share seen, plain / interiorColors (plain true or interiorColors under about 20: a cardboard '
         + 'back; do not use spread alone — lighting makes a plain back look varied) and stale (put down since, look '
-        + 'again); ego_match_face compares remembered faces.',
-      parameters: {},
+        + 'again); ego_match_face compares remembered faces. Use entity to inspect fieldTrust and its current visual evidence.',
+      parameters: STATE_PARAMETERS,
       output: { schema: JSON_OUTPUT, render: (_a, v) => assemblyText(v) },
-      async execute(_args, exec) {
-        return json(await ego.summary(exec.signal))
+      async execute(args, exec) {
+        return json(await ego.summary(exec.signal, args.entity, stateTolerances(args.entity, args)))
       },
     }),
     defineTool({
@@ -627,7 +834,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'ego_observe',
-      description: 'Report what your available cameras detect right now (categories, distances, which camera, and screwHoles on '
+      description: 'Read current camera detections without commanding motion (categories, distances, which camera, and screwHoles on '
         + 'parts that show mating holes). Your world model also updates continuously; use ego_state for the '
         + 'accumulated picture, including screwHoles once a detection has been fused.',
       parameters: {},
@@ -701,8 +908,8 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'ego_explore',
-      description: 'Turn in place through a full circle to perceive your surroundings. Use it first in a new place '
-        + 'or when an object you need is not in ego_state.',
+      description: 'Starts physical motion directly. Rotate a full circle. If closed-drawer inspection is configured, '
+        + 'the robot may also drive and operate drawers. For a stationary reading use ego_observe. Poll skill_status on timeout.',
       parameters: {
         timeoutS: { type: 'number', description: 'Exploration wall budget in seconds (default 120); returns partial observations when it expires.' },
       },
@@ -715,7 +922,10 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'ego_predict',
-      description: 'Predict the consequences of a skill before doing it. Returns a receipt with a risk score, the '
+      description: predictionGuide + (ego.pythonBeliefMode?.() === 'python-only'
+        ? 'Use your own published measurements and verify uncertain geometry with ego_run_python. '
+        : 'Use beliefForecast with ego_state fieldTrust to decide whether to capture a new view. ')
+        + 'Predict the consequences of a skill before doing it. Returns a receipt with a risk score, the '
         + 'issues found (for example a target whose position is too uncertain to grasp reliably), and the planned '
         + 'motion. complete_assembly owns the whole user-selected assembly goal: bind interfaces, materials, tools and budgetSimS once; run its receipt and wait. Its decision is the sole session control result. Do not schedule separate motion while running/recovering. '
         + (process.env.STEWARD_ASSEMBLY_OUTCOME === '0'
@@ -779,7 +989,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
         + 'Catalogue group/mates data restrict default interface pairing; explicit hole/heldHole override it. Supply yaw to choose a candidate; '
         + 'if several offsets remain, also supply offset. Base the choice on camera evidence and verify after release; alignHoles: false keeps a manual '
         + 'offset). Ordinary planar placement of an interface part also restores its grasp heading when yaw is omitted; explicit yaw overrides it. '
-        + 'Check the predicted spot against the intended feature: ordinary placement can move an occupied spot and provides no precision mating guarantee; '
+        + 'Check the predicted spot against the intended feature. Ordinary placement can move an occupied spot and provides no precision mating guarantee. '
         + 'optional roll in radians tips it about the arm before release, e.g. π/2 = 90° '
         + 'to set a flat object down on its side; not together with flip), "pour" (the held object must be pourable; needs on: a surface; tips it over the '
         + 'spot so its contents slide out there in a heap, then holds it upright again, still in the gripper; the spot '
@@ -802,7 +1012,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
         + 'A correction proposal keeps the measured centre: re-identify the object, predict pick, then predict '
         + 'the supplied place parameters and reobserve. Confirm asymmetric features before accepting a directed orientation.',
       parameters: {
-        skill: { type: 'string', enum: ['complete_assembly', 'regrasp_upright', 'assemble_onto', 'fasten_onto', 'seat_screw', 'drive_screw', 'flip_assembly', 'navigate', 'pick', 'place', 'pour', 'wipe', 'open', 'close'], required: true, description: 'Skill to predict.' },
+        skill: { type: 'string', enum: ['complete_assembly', 'regrasp_upright', 'assemble_onto', 'fasten_onto', 'seat_screw', 'drive_screw', 'flip_assembly', 'navigate', 'pick', 'place', 'pour', 'wipe', 'open', 'close'], required: true, description: effectGuide(true) },
         interfaces: { type: 'json', description: 'complete_assembly: user-selected [{part,body,hole?,heldHole?}], each one complete compatible interface. Support dependencies and reachability determine internal order.' },
         materials: { type: 'json', description: 'complete_assembly: explicitly bound [{entity,source}] from current observations and user task; no category-wide or cross-task supply.' },
         tools: { type: 'json', description: 'complete_assembly: {mode:"none"|"one"|"all",entity?}; a tool entity is required for one/all. Tool actions run only after every requested interface is released without contradiction.' },
@@ -822,16 +1032,16 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
         part: { type: 'string', description: 'assemble_onto/fasten_onto: perceived loose component id; seat_screw: the already aligned, released component id.' },
         body: { type: 'string', description: 'assembly/fastening/flip_assembly: supported body id; for a newly released body use releasedReference.entity and inspect its low-confidence frame.' },
         target: { type: 'string', description: 'pick: id of the object to grasp; open/close: id of the drawer.' },
-        on: { type: 'string', description: 'place: id of the surface, screw-hole part, open drawer, box or larger bowl to put the held object on or in. A held lid lands on the box rim. wipe: id of the table or counter. pour: id of the surface.' },
-        offset: { type: 'array', items: { type: 'number' }, description: 'wipe: start [dx, dy] in metres from the surface centre. place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If something already lies at the requested spot, the free spot nearest it is used instead and the issues say where (the receipt plan.spot holds the spot used). During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit.' },
+        on: { type: 'string', description: 'For place omit at and inspect plan.spot for adjustments. place: id of the surface, screw-hole part, open drawer, box or larger bowl to put the held object on or in. A held lid lands on the box rim. wipe: id of the table or counter. pour: id of the surface.' },
+        offset: { type: 'array', items: { type: 'number' }, description: 'wipe: start [dx, dy] in metres from the surface centre. place, pour: [dx, dy] of the spot from the surface centre in the surface frame, metres; without it the free spot nearest you. If occupied, the planner may shift the spot or reject an exact request. Inspect issues, plan.spot and motion.targetShiftM before execution. During hole alignment, selects a fitted candidate offset within sensor tolerance; incompatible offsets are rejected, never substituted for the hole fit.' },
         endOffset: { type: 'array', items: { type: 'number' }, description: 'wipe: end [dx, dy] in the same surface frame as offset. Hold the cloth and use an axis-aligned stroke from 0.06 to 0.26 m on the table or counter given in on.' },
         alignTo: { type: 'string', description: 'place: id of the part whose screw holes the held part should seat on. Use when on is a table or other surface and the mate is another object on it; omit when on itself is the mate.' },
         hole: { type: 'string', description: 'place/assemble_onto/fasten_onto: mate hole id or complete prefix; seat_screw/drive_screw: one exact body hole id. Overrides catalogue interface pairing; ambiguous geometry still returns a default plan and alternatives for post-release verification.' },
         heldHole: { type: 'string', description: 'place/assemble_onto: observed or registered prior held-object hole id or prefix to use; with no selectors, catalogue-compatible complete groups are tried; without group data all held holes must fit. Explicit selection overrides catalogue pairing.' },
         alignHoles: { type: 'boolean', description: 'place: seat screw holes when both parts have them (default true when on is the mate or alignTo is set). Set false to keep a manual offset.' },
-        at: { type: 'array', items: { type: 'number' }, description: 'place on the floor: [x, y] in metres.' },
-        x: { type: 'number', description: 'navigate: goal x in metres.' },
-        y: { type: 'number', description: 'navigate: goal y in metres.' },
+        at: { type: 'array', items: { type: 'number' }, description: 'place only. Floor target of the held object [x,y] in odometry metres. Omit on. The base may drive to a different dock, align and retreat. Verify plan.floor.' },
+        x: { type: 'number', description: 'navigate only. Base goal x in odometry metres.' },
+        y: { type: 'number', description: 'navigate only. Base goal y in odometry metres.' },
         yaw: { type: 'number', description: 'navigate: goal heading; place: optional absolute world yaw of the held object\'s estimated frame (as ego_state yawDeg reports it), in radians, not a relative wrist turn. A single hole does not constrain yaw: omitting it restores the estimated world heading recorded at grasp, cancelling transport rotation (falls back to the current held heading if no grasp snapshot exists). This preserves initial orientation uncertainty; supply a visually grounded yaw to change orientation. For circular or near-square objects the frame may have no observable physical direction, so this command cannot certify a semantic front. Verify asymmetric features after release. If template holes are unregistered, yaw alone does not register them; use observed features or explicit ordinary placement with alignHoles=false and offset.' },
         flip: { type: 'boolean', description: 'place: turn the held object upside down before setting it down. pick: take it so that it can be turned over later; some arms take it tilted for that, and a place with flip says when the object must be picked again with flip.' },
         roll: { type: 'number', description: 'place: tip the held object about the arm before setting it down, radians (π/2 = 90° onto its side). Not together with flip.' },
@@ -907,7 +1117,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'ego_annotate',
-      description: 'Record what you have identified an object to be when the perceived category is wrong or unknown '
+      description: affordanceGuide + 'Edit the planning belief only. Record what you have identified an object to be when the perceived category is wrong or unknown '
         + '(for example "unknown" for a box or a puzzle piece). Your label replaces its category, and the affordances '
         + 'you name replace the category\'s defaults, so prediction and planning treat it accordingly: graspable (can be '
         + 'picked), support-surface (things can be put on it), receptacle (things can be put in it), container, '
@@ -924,7 +1134,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'ego_forget',
-      description: 'Remove an object from the Ego State as a false perception. Use it only for an object that is '
+      description: 'Remove a false perception from memory only. The physical object stays in place. Use it only for an object that is '
         + 'physically implausible (marked `unsupported`: floating with nothing under it, or inside another solid object) '
         + 'and that you looked for again, with ego_observe from a place where its spot is in view, without perceiving it '
         + '(its lastSeenAgoS keeps growing). The robot refuses an object it holds or perceived in the last few seconds.',
@@ -957,14 +1167,12 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'skill_run',
-      description: 'Execute the plan of a receipt from ego_predict. Waits for the skill to finish unless wait is '
-        + 'false. Staged assembly skills can take tens of minutes: a wait timeout leaves the job running. '
-        + 'Poll its status; keep each run_code wait at most 240 seconds and do not body_stop just because a poll times out. '
+      description: runGuide + 'Staged assembly can take many minutes. Use bounded waits and check remaining trial time. '
         + 'The robot refuses receipts that are infeasible, expired, already used, or above the risk limit.',
       parameters: {
         receipt: { type: 'string', required: true, description: 'Receipt id returned by ego_predict.' },
         wait: { type: 'boolean', description: 'Wait for completion (default true).' },
-        timeoutS: { type: 'number', description: 'Maximum seconds to wait (default 180).' },
+        timeoutS: { type: 'number', description: 'Seconds to wait for a reply (default 180). The job can continue after timeout. The episode deadline still applies.' },
       },
       output: { schema: JSON_OUTPUT, render: (_a, v) => assemblyText(v) },
       async execute(args, exec) {
@@ -975,7 +1183,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'skill_status',
-      description: 'Read the state of a running or finished skill.',
+      description: statusGuide,
       parameters: { job: { type: 'string', required: true, description: 'Job id from skill_run.' } },
       output: { schema: JSON_OUTPUT, render: (_a, v) => assemblyText(v) },
       async execute(args, exec) {
@@ -984,7 +1192,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'body_stop',
-      description: 'Stop all motion immediately and hold the current pose.',
+      description: 'Request a stop and hold. Check skill_status and the gripper afterwards. This cannot undo a release or roll back motion.',
       parameters: {},
       output: { schema: JSON_OUTPUT, render: (_a, v) => assemblyText(v) },
       async execute(_args, exec) {
@@ -993,7 +1201,7 @@ function assemblyTools(ego: EgoService): ToolDefinition[] {
     }),
     defineTool({
       name: 'report_problem',
-      description: 'Alert the operator that you hit a situation you cannot resolve by yourself: an unexpected '
+      description: 'Send an operator alert only. This does not stop the robot. Report an unresolved situation such as an unexpected '
         + 'error, a skill that keeps failing, or a task that cannot be done from here. Before calling, review your own '
         + 'tool calls in this turn and diagnose: which prediction or skill failed, the error text, how often it '
         + 'repeated, where you were, and how it relates to blockers, uncertainty, or missing or duplicate objects in '

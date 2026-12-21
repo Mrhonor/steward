@@ -584,6 +584,8 @@ def _imaged_pixels(cam: dict, intrinsics: dict, corners: np.ndarray, rows_per_de
 
 
 class EgoRuntime:
+    estimator_class = EgoEstimator
+
     if _assembly_enabled():
         @cached_property
         def observation_audit(self):
@@ -618,7 +620,7 @@ class EgoRuntime:
         self._fusion_stats = {"mappedHeaders": 0, "visualFrames": 0, "acceptedVisual": 0,
                               "independentSamRequests": 0, "visualErrors": 0}
         self._localization_segmenter = None
-        self.estimator = EgoEstimator(robot_model=robot_model)
+        self.estimator = self.estimator_class(robot_model=robot_model)
         self.localizer = None
         self._localization_status = {"enabled": False}
         if self.config.localization_config is not None:
@@ -1158,7 +1160,7 @@ class EgoRuntime:
                          "zeroCells": [np.argwhere(layer).ravel().tolist() for layer in occupied]}
 
     def _feedback_header(self, header: dict | None) -> dict | None:
-        if header is None or not self.config.localization_apply:
+        if header is None or not getattr(getattr(self, "config", None), "localization_apply", False):
             return header
         projected = self._feedback.project(header)
         if projected is not header:
@@ -1717,7 +1719,7 @@ class EgoRuntime:
             memory = getattr(self, "_memory_checkpoint", None)
             if memory is not None:
                 memory.reset()
-        self.estimator = EgoEstimator(robot_model=self.estimator.robot_model, config=self.estimator.config)
+        self.estimator = self.estimator_class(robot_model=self.estimator.robot_model, config=self.estimator.config)
         if _assembly_enabled():
             self.estimator.precision_probe_path = self.out_dir / 'precision_probe.jsonl' if self.out_dir is not None else None
             self._support_hole_watch = None
@@ -2030,13 +2032,21 @@ class EgoRuntime:
         """After a place or tighten, take the look a pick gets and report what the belief now says
         about the object: its observed height and settled state, and whether the position it stands
         at is still the release plan's prediction rather than an observation."""
+        object_id = self.estimator.canonical_id(object_id)
         self._fresh_look(object_id)  # the raw look, not the pick's throttle: this one is the evidence
         with self._lock:
             # A merge mid-skill can have replaced the id; the old name still names the object.
             track = self.estimator.tracks.get(self.estimator.canonical_id(object_id))
             if track is None:
                 return {"observed": False, "note": f"{object_id} is no longer believed"}
-            return {"observed": track.predicted_spot is None, "settled": bool(track.settled),
+            observation = (track.placement or {}).get("observation") or {}
+            verified_after_release = (observation.get("stamp", -1) > (track.placement or {}).get("releasedAt", math.inf)
+                                      and observation.get("truncated") is False
+                                      and observation.get("invalidDepthFraction") == 0)
+            if getattr(self, "perception_mode", None) == "detections":
+                verified_after_release = track.last_seen > (track.placement or {}).get("releasedAt", math.inf)
+            return {"observed": track.predicted_spot is None and verified_after_release,
+                    "settled": bool(track.settled),
                     "existence": round(float(track.existence), 2),
                     "z": round(float(track.pos[2]), 3),
                     "p": [round(float(v), 3) for v in track.pos],
@@ -2150,6 +2160,15 @@ class EgoRuntime:
             return {}
         return {"base": FIXED_HEADING_NOTE if self.fixed_heading else FIXED_BASE_NOTE}
 
+    def object_belief(self, entity: str, tolerances: dict | None = None) -> dict:
+        """Read evidence, possible identities and representative poses for one public track."""
+        with self._lock:
+            if getattr(self, "belief_mode", None) == "python-only":
+                raise ValueError("python-only mode exposes RGB-D and the agent's own program results")
+            if entity not in self.estimator.tracks:
+                raise KeyError(f"unknown Ego object {entity!r}")
+            return self.estimator.field_belief(entity, getattr(self, "program_sources", None), tolerances=tolerances)
+
     def summary(self) -> dict:
         if _assembly_enabled():
             from steward.ego import supply_reliability as sr
@@ -2172,7 +2191,7 @@ class EgoRuntime:
             objects.append({
                 "id": ent.id,
                 "category": ent.category.value,
-                "categoryConfidence": round(ent.category.unc["p"].get(ent.category.value, 1.0), 3),
+                "categoryConfidence": None,  # vote share is not calibrated class confidence
                 "categories": ent.category.unc["p"],
                 "position": [round(v, 3) for v in ent.pose.value["p"]],
                 "yawDeg": round(math.degrees(yaw_from_quat(ent.pose.value["q"])), 1),
@@ -2197,8 +2216,22 @@ class EgoRuntime:
                 track = self.estimator.tracks.get(obj["id"])
                 if track is not None and self.body_controls is not None:
                     obj["observedAt"] = track.last_seen
+                if track is not None and getattr(self, "belief_mode", None) != "python-only":
+                    evidence = self.estimator.field_belief(track.id, getattr(self, "program_sources", None),
+                                                          include_neighbors=False)
+                    obj["fieldTrust"] = {field: item["status"] for field, item in evidence["fields"].items()}
+                    obj["supported"] = evidence["supported"]
+                    # Keep the vote distribution available as a diagnostic, never a probability of identity.
+                    obj["categoryVoteShare"] = obj["categories"].get(obj["category"])
+                    if track.python_fields:
+                        from steward.ego import corrections
+                        obj["correction"] = corrections.describe(track, self.estimator.stamp)
                 if track is not None and track.held and track.grasp_association is not None:
                     obj["graspAssociation"] = dict(track.grasp_association)
+                if track is not None and self.estimator.measured_objects:
+                    from steward.ego import measured_geometry
+                    measured_geometry.public(track, obj)
+                    obj["needsPythonBeforePick"] = measured_geometry.needs_measurement(self.estimator.tracks, track)
                 if track is not None and track.placement is not None:
                     evidence = self.estimator.placement_evidence(track.id)
                     # Keep repeated state reads compact; the job carries the full explanation.
@@ -2206,6 +2239,10 @@ class EgoRuntime:
                                                 ("ok", "status", "releasedAt", "deltaXYM", "orientation", "correction") if k in evidence}
                     if "observation" in evidence:
                         obj["placementEvidence"]["observedAt"] = evidence["observation"]["stamp"]
+            held_track = self.estimator.tracks.get(held)
+            verified = bool(held_track and (held_track.grasp_association or {}).get("identityVerified"))
+            grip = self.estimator.grippers.get(self.arm.geometry.gripper, self.estimator.gripper)
+            occupancy = grip.get("holding")
             roles = assign_roles(objects, self.config.roles, self._roles)
             self._roles = {oid: role for oid, (role, _) in roles.items()}
         for obj in objects:
@@ -2221,6 +2258,7 @@ class EgoRuntime:
                 "t": round(es.stamp, 3),
                 "self": {**self._base_view(), "x": round(p["p"][0], 3), "y": round(p["p"][1], 3),
                          "yawDeg": round(math.degrees(yaw_from_quat(p["q"])), 1),
+                         "gripperHolding": occupancy, "holdingIdentityVerified": verified,
                          "holding": held, "joints": {k: round(v, 3) for k, v in self.arm.joints_of(
                              {j.id: j.q.value[0] for j in me.rigid.joints if j.q.value},
                              {"x": p["p"][0], "y": p["p"][1], "yaw": yaw_from_quat(p["q"])}).items()}},
@@ -2242,6 +2280,7 @@ class EgoRuntime:
                 "t": round(es.stamp, 3),
                 "self": {**self._base_view(), "x": round(p["p"][0], 3), "y": round(p["p"][1], 3),
                          "yawDeg": round(math.degrees(yaw_from_quat(p["q"])), 1),
+                         "gripperHolding": occupancy, "holdingIdentityVerified": verified,
                          "holding": held, "holdingByGripper": holding_by_gripper, "joints": {k: round(v, 3) for k, v in self.arm.joints_of(
                              {j.id: j.q.value[0] for j in me.rigid.joints if j.q.value},
                              {"x": p["p"][0], "y": p["p"][1], "yaw": yaw_from_quat(p["q"])}).items()}},
@@ -2503,8 +2542,14 @@ class EgoRuntime:
             :returns: refusal message, or None when the held screw tip is observed.
             """
             with self._lock:
-                load = self.estimator.holding_for(None if gripper == "gripper" else gripper) if gripper else None
-                held_id = load.id if load else (self.estimator.held_id if gripper is None else None)
+                if gripper is None:
+                    held_id = self.estimator.held_id
+                else:
+                    load = self.estimator.holding_for(gripper)
+                    # Older single-arm grasps used an unnamed link. Never borrow another arm's load.
+                    if load is None and gripper == "gripper":
+                        load = self.estimator.holding_for(None)
+                    held_id = load.id if load else None
                 if not held_id:
                     return "insert_screw_into_hole needs a toy_screw in the gripper"
                 track = self.estimator.tracks.get(held_id)
@@ -3295,6 +3340,7 @@ class EgoRuntime:
             from steward.ego.memory_checkpoint import result_fields
             receipt.update(result_fields(self))
             with self._lock:
+                receipt["trackCycle"] = self.estimator.lifecycle.cycle
                 self.receipts[receipt["id"]] = receipt
                 self._receipt_generation[receipt["id"]] = self._generation
             from steward.ego.assembly_session import current
@@ -3319,6 +3365,7 @@ class EgoRuntime:
                 receipt = planner._receipt(es, skill, params, 1.0, [issue], {}, feasible=False)
                 receipt.update(withinRiskLimit=False, maxRisk=self.config.max_risk)
                 with self._lock:
+                    receipt["trackCycle"] = self.estimator.lifecycle.cycle
                     self.receipts[receipt["id"]] = receipt
                     self._receipt_generation[receipt["id"]] = self._generation
                 return receipt
@@ -3335,6 +3382,7 @@ class EgoRuntime:
                     receipt["withinRiskLimit"] = False
                     receipt["maxRisk"] = limit
                     with self._lock:
+                        receipt["trackCycle"] = self.estimator.lifecycle.cycle
                         self.receipts[receipt["id"]] = receipt
                         self._receipt_generation[receipt["id"]] = self._generation
                     return receipt
@@ -3373,6 +3421,7 @@ class EgoRuntime:
                     receipt["withinRiskLimit"] = False
                     receipt["maxRisk"] = limit
                     with self._lock:
+                        receipt["trackCycle"] = self.estimator.lifecycle.cycle
                         self.receipts[receipt["id"]] = receipt
                         self._receipt_generation[receipt["id"]] = self._generation
                     return receipt
@@ -3381,6 +3430,7 @@ class EgoRuntime:
             receipt["withinRiskLimit"] = receipt["feasible"] and receipt["risk"] <= limit
             receipt["maxRisk"] = limit
             with self._lock:
+                receipt["trackCycle"] = self.estimator.lifecycle.cycle
                 self.receipts[receipt["id"]] = receipt
                 self._receipt_generation[receipt["id"]] = self._generation
             return receipt
@@ -3958,6 +4008,16 @@ class EgoRuntime:
 
     def _consume_receipt(self, receipt):
         receipt_id = receipt['id']
+        for key in ("target", "object", "on", "body", "part", "support", "seatBody"):
+            ref = (receipt.get("params") or {}).get(key)
+            if not isinstance(ref, str):
+                continue
+            if ref.startswith("c:"):
+                raise PermissionError("candidate is not confirmed; reobserve and call ego_predict again")
+            if self.estimator.lifecycle.reacquired.get(ref, 0) > receipt.get("trackCycle", 0):
+                raise PermissionError(f"{ref} was reacquired; call ego_predict again")
+            if ref.startswith("e:") and ref not in self.estimator.tracks:
+                raise PermissionError(f"{ref} is no longer confirmed; reobserve and call ego_predict again")
         if _assembly_enabled():
             from steward.ego import session_inventory
             ownership = session_inventory.guard(self, receipt.get('skill'), receipt.get('params', {}))

@@ -64,9 +64,21 @@ def floor_obstacles(es: SceneState, exclude: set[str], floor_obstacle_height: fl
     over (judged by its thickness: its height estimate is the noisier one)."""
     out = []
     for ent in es.entities:
-        if ent.id == es.self_id or ent.id in exclude or ent.existence < min_existence:
+        if ent.id == es.self_id or ent.id in exclude:
+            continue
+        nav = getattr(ent, "state_vars", {}).get("navigation")
+        if nav is None and ent.existence < min_existence:
             continue
         box, bottom, top = entity_box(ent)
+        if nav is not None:
+            length, width = nav.value["footprint"]
+            lo, hi = nav.value["occupied_height"]
+            if lo < floor_obstacle_height and hi > ground_clearance:
+                hx, hy = length/2, width/2
+                if bottom < floor_obstacle_height and top > ground_clearance:
+                    hx, hy = max(hx, box.hx), max(hy, box.hy)
+                out.append(Box2D(ent.id, box.cx, box.cy, box.yaw, hx, hy))
+                continue
         flat_on_floor = top - bottom <= ground_clearance and bottom < FLOOR_LYING_M
         if bottom < floor_obstacle_height and not flat_on_floor:
             out.append(box)
