@@ -2,15 +2,24 @@
 
 English | [中文](README.zh.md)
 
-The server receives signed GitHub webhooks, runs the [required suites](../README.md) and publishes the `steward checks passed` commit status. The automatic path needs no Actions workflow, runner or repository secret.
+The server receives signed webhooks from a private GitHub App, runs the [required suites](../README.md) and publishes the `steward checks passed` commit status as that app. It needs no GitHub Actions workflow, runner or repository secret.
 
 ## Connect the repository
 
-1. Before merging the switch, a repository administrator adds an active [webhook](https://github.com/hengliao1972/steward/settings/hooks) for `https://linxlab-research.com/steward_data/ci/webhook`. Select `application/json`, enable SSL verification and subscribe to **Pull requests**. Use the value of `/etc/steward-ci/webhook-secret` from a private server terminal. The signed ping must return HTTP 200 with `pong`.
-2. Give a fine-grained GitHub token access to this repository only with **Commit statuses** set to **Read and write**. On the server, run `sudo python3 /opt/steward-ci/configure_status.py` in an interactive terminal and paste the token at the hidden prompt. The command replaces the root-only credential and restarts the publisher. Never put either credential in a command argument, log or PR.
-3. Check [health](https://linxlab-research.com/steward_data/ci/health) for worker `ok` and reporter `ready`. This checks process availability. Verify write access separately by updating a PR and confirming the status on its latest SHA. Keep `steward checks passed` required on `master` and allow the publishing account as its source. Avoid simultaneously requiring a check pinned to GitHub Actions.
+The default instance serves `hengliao1972/steward`. For `Mrhonor/steward`, apply the instance settings below before connecting the app.
 
-If you enable a merge queue, first configure a [GitHub App webhook](https://docs.github.com/en/webhooks/webhook-events-and-payloads#merge_group) with read access to merge queues to deliver `merge_group` events to the same URL. Repository webhooks alone cover PRs.
+1. Install `PyJWT[crypto]` 2.x for the server’s `/usr/bin/python3`. Store a random secret of at least 32 bytes in `/etc/steward-ci/webhook-secret`. Restrict credential files to root.
+2. Create a private GitHub App. Grant **Pull requests** read access and **Commit statuses** write access. Subscribe to `pull_request`, enable SSL verification and set the app’s webhook URL to `https://linxlab-research.com/steward_data/ci/webhook`. Use the same webhook secret. A signed ping should return HTTP 200 with `pong`.
+3. Install the app on this repository only and generate a private key. In a private server terminal, run `sudo python3 /opt/steward-ci/configure_status.py --github-app`. The [setup tool](configure_status.py) uses the client ID and PEM key to look up the installation and verify access. Keep credentials out of command arguments, logs and PRs.
+4. Check [health](https://linxlab-research.com/steward_data/ci/health) for worker `ok` and reporter `ready`. Update a PR and verify that the app posts the status on its latest SHA. On `master`, require `steward checks passed` and select the app as its source.
+
+For a merge queue, also grant the app read access to merge queues and subscribe to [merge_group](https://docs.github.com/en/webhooks/webhook-events-and-payloads#merge_group).
+
+## Mrhonor instance
+
+Set `Environment=STEWARD_CI_INSTANCE=mrhonor` in all four systemd units to select the repository name, numeric ID and public URL in [jobs.py](jobs.py). Use the `steward-ci-mrhonor-` unit prefix and separate `steward-ci-mrhonor` directories under `/opt`, `/var/lib`, `/var/cache` and `/etc`.
+
+Bind the API to `127.0.0.1:18764` and proxy `/steward_data/ci-mrhonor/` to it in Nginx. Configure this instance’s app with `https://linxlab-research.com/steward_data/ci-mrhonor/webhook` and its own secret. Run `sudo env STEWARD_CI_INSTANCE=mrhonor python3 /opt/steward-ci-mrhonor/configure_status.py --github-app`. Keep the same environment and path for `--deepseek`.
 
 ## Optional live validation
 
@@ -38,12 +47,18 @@ The [worker](worker.py) downloads the archive from the fixed public repository. 
 
 The [test script](run.sh) uses Mesa on ARM64, runs the complete USD test file under userspace x86-64 emulation and runs the remaining core cases, toy suite and CPU texture tests natively. The worker sends a fixed image once per job to the same local SAM replica as the extensions. Inside the container the PR client must construct the same request, decode that fresh response and pass the mask assertions. The job fails on a service outage or dependency file mismatch.
 
-The [publisher](report.py) sends pending and final states to the GitHub Statuses API. Only the newest job for each SHA can update its reporting record. It retries failed writes with backoff for up to one day from delivery for required checks and three days from the latest progress update for extensions. Inspect the journal for `steward-ci-api`, `steward-ci-worker` and `steward-ci-report`. The worker logs each job ID. The status link shows a summary. Test output stays in `/var/cache/steward-ci/<id>.log`. New jobs prune records and logs older than seven days. Waiting and running matrices retain their queue records.
+The [publisher](report.py) sends pending and final states with a short-lived [installation token](github_app.py) scoped to commit status writes on this repository. It refreshes the token before expiry and retries once with a new token on HTTP 401. Only the newest job for each SHA can update its reporting record. It retries failed writes with backoff for up to one day from delivery for required checks and three days from the latest progress update for extensions.
+
+Inspect the journal for `steward-ci-api`, `steward-ci-worker` and `steward-ci-report`. The worker logs each job ID. The status link shows a summary. Test output stays in `/var/cache/steward-ci/<id>.log`. New jobs prune records and logs older than seven days. Waiting and running matrices retain their queue records.
 
 ## Server maintenance
 
-Keep the trusted code under `/opt/steward-ci`. The API uses a virtual environment with [pinned dependencies](api.lock). The four systemd units use the shared `steward-ci` group for `/var/lib/steward-ci`. Only the two workers access Docker and its private cache. The [Nginx include](steward-ci.location.conf) routes the CI prefix to loopback and uses the existing dataset connection limits. The dataset route stays read-only.
+Keep the trusted code under `/opt/steward-ci`. In `/etc/steward-ci`, systemd `LoadCredential` reads `webhook-secret` for the API and `github-client-id`, `github-app-key.pem` and `github-installation-id` for the publisher.
 
-After reviewing dependency changes, run `bash build.sh /path/to/reviewed/steward` from the trusted CI directory while the worker is idle. Use a Linux ARM64 host with Docker, Python 3.11 slim image, curl, tar and xz. The build verifies Node 24 and the locked wheels, prepares the USD loader links and generates the SAM input. Never rebuild from an unreviewed PR. Run `venv/bin/python -B -m unittest -v test_api test_report test_sam test_optional test_relay` to test admission and reporting with temporary databases and no GitHub writes.
+The API uses a virtual environment with [pinned dependencies](api.lock). The four systemd units use the shared `steward-ci` group for `/var/lib/steward-ci`. Only the two workers access Docker and its private cache. The [Nginx include](steward-ci.location.conf) routes the CI prefix to loopback and uses the existing dataset connection limits. The dataset route stays read-only.
+
+After reviewing dependency changes, run `bash build.sh /path/to/reviewed/steward` from the trusted CI directory while the worker is idle. Use a Linux ARM64 host with Docker, Python 3.11 slim image, curl, tar and xz. The build verifies Node 24 and the locked wheels, prepares the USD loader links and generates the SAM input. Never rebuild from an unreviewed PR.
+
+Install `PyJWT[crypto]` 2.x in the test environment, then run `venv/bin/python -B -m unittest -v test_api test_github_app test_report test_sam test_optional test_relay` to test admission and reporting with temporary databases and no GitHub writes.
 
 Before starting `steward-ci-extensions.service`, run `bash build-extensions.sh /path/to/reviewed/steward` after the required image build. It uses the trusted ARM64 libraries and pinned data archives under `/mnt/sfs_steward/steward-benchmarks`. Keep the extension worker idle while rebuilding. Each job compiles the submitted Harness against offline dependencies. Changes to locked dependencies require a reviewed rebuild.

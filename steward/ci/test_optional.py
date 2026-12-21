@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import api
 import cases
@@ -24,6 +24,8 @@ class ExtensionsTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
         jobs.init()
+        self.app = Mock(spec=report.GitHubApp)
+        self.app.token.return_value = "placeholder"
         self.sha = "c" * 40
         self.id = jobs.submit("delivery", 96, self.sha, report=True)
 
@@ -112,7 +114,7 @@ class ExtensionsTests(unittest.TestCase):
             download.assert_not_called()
         self.assertIsNone(jobs.claim_extension())
         self.assertEqual(jobs.get(self.id)["state"], "queued")
-        client = api.create_app(b"x" * 32).test_client()
+        client = api.create_app(b"x" * 32, 8101).test_client()
         url = f"/jobs/{self.id}/extensions"
         self.assertEqual(client.get(url).json["state"], "error")
         self.assertEqual(client.get("/jobs/not-an-id/extensions").status_code, 404)
@@ -133,9 +135,9 @@ class ExtensionsTests(unittest.TestCase):
         with patch.object(report, "HTTPSConnection") as https:
             conn = https.return_value
             conn.getresponse.return_value.__enter__.return_value.status = 201
-            self.assertTrue(report.publish_next("placeholder"))
-            self.assertTrue(report.publish_next("placeholder", extensions=True))
-            self.assertFalse(report.publish_next("placeholder", extensions=True))
+            self.assertTrue(report.publish_next(self.app))
+            self.assertTrue(report.publish_next(self.app, extensions=True))
+            self.assertFalse(report.publish_next(self.app, extensions=True))
             required, optional_status = [json.loads(call.args[2]) for call in conn.request.call_args_list]
         self.assertEqual((required["context"], required["state"]), ("steward checks passed", "success"))
         self.assertEqual((optional_status["context"], optional_status["state"]), ("Steward extensions", "error"))
@@ -150,7 +152,7 @@ class ExtensionsTests(unittest.TestCase):
         jobs.update_extension(self.id, "failure", "Scored", [])
         jobs.submit("third", 103, "a" * 40)
         with patch.object(report, "post") as post:
-            self.assertTrue(report.publish_next("placeholder", extensions=True))
+            self.assertTrue(report.publish_next(self.app, extensions=True))
             self.assertEqual(post.call_args.args[1]["state"], "failure")
 
     def test_existing_extension_rows_survive_the_timestamp_migration(self):
@@ -166,7 +168,7 @@ class ExtensionsTests(unittest.TestCase):
         new = jobs.submit("new", 96, self.sha, report=True)
         jobs.update_extension(old["id"], "failure", "Old", [])
         with patch.object(report, "post") as post:
-            self.assertTrue(report.publish_next("placeholder", extensions=True))
+            self.assertTrue(report.publish_next(self.app, extensions=True))
             self.assertEqual(post.call_args.args[1]["id"], new)
             self.assertEqual(post.call_args.args[1]["state"], "pending")
-            self.assertFalse(report.publish_next("placeholder", extensions=True))
+            self.assertFalse(report.publish_next(self.app, extensions=True))

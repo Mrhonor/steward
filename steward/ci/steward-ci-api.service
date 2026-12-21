@@ -6,6 +6,7 @@ Wants=steward-ci-worker.service
 [Service]
 User=steward-ci
 Group=steward-ci
+LoadCredential=github-installation-id:/etc/steward-ci/github-installation-id
 LoadCredential=webhook:/etc/steward-ci/webhook-secret
 WorkingDirectory=/opt/steward-ci
 ExecStart=/opt/steward-ci/venv/bin/python -B -m gunicorn --bind 127.0.0.1:18763 --workers 2 --timeout 30 api:create_app()

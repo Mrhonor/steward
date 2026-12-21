@@ -15,12 +15,13 @@ import uuid
 import api
 import jobs
 
-REPO = {"full_name": "hengliao1972/steward", "id": 1433784089}
+REPO = {"full_name": jobs.REPO, "id": jobs.REPOSITORY_ID}
+INSTALLATION = {"id": 8101}
 HEAD = "a" * 40
 
 
 def pull(action="opened", base="master", sha=HEAD):
-    return {"repository": REPO, "action": action, "number": 42,
+    return {"repository": REPO, "installation": INSTALLATION, "action": action, "number": 42,
             "pull_request": {"number": 42, "base": {"ref": base}, "head": {"sha": sha}}}
 
 
@@ -35,7 +36,7 @@ class DeliveryTests(unittest.TestCase):
         self.heartbeat = jobs.ROOT / "heartbeat"
         self.heartbeat.touch()
         self.secret = secrets.token_bytes(32)
-        self.app = api.create_app(self.secret)
+        self.app = api.create_app(self.secret, 8101)
         self.app.testing = True
 
     def post(self, payload, event="pull_request", delivery=None, tamper=False):
@@ -50,11 +51,21 @@ class DeliveryTests(unittest.TestCase):
 
     def test_signature_covers_wire_bytes_and_repository_is_fixed(self):
         with self.assertRaises(ValueError):
-            api.create_app(secrets.token_bytes(31))
+            api.create_app(secrets.token_bytes(31), 8101)
         self.assertEqual(self.app.test_client().post("/webhook", json=pull()).status_code, 401)
         self.assertEqual(self.post(pull(), tamper=True).status_code, 401)
         for repo in ({**REPO, "id": 1}, {**REPO, "full_name": "another/steward"}, None):
             self.assertEqual(self.post({**pull(), "repository": repo}).status_code, 403)
+        self.assertIsNone(jobs.claim())
+
+    def test_only_the_configured_installation_can_enqueue(self):
+        for grant in [None, {}, {"id": 8102}, {"id": 8101.0}, {"id": "8101"}]:
+            self.assertEqual(self.post({**pull(), "installation": grant}).status_code, 403)
+        with self.assertRaises(ValueError):
+            api.create_app(self.secret, 0)
+        self.assertEqual(self.post({}, "ping").json, {"status": "pong"})
+        self.assertEqual(self.post({}, "ping", tamper=True).status_code, 401)
+        self.assertEqual(self.post({}, "installation").json, {"status": "ignored"})
         self.assertIsNone(jobs.claim())
 
     def test_rejects_malformed_deliveries(self):
@@ -62,7 +73,7 @@ class DeliveryTests(unittest.TestCase):
                         {**pull(), "number": True}, pull(sha="../main"), pull(sha=None)):
             self.assertEqual(self.post(payload).status_code, 400)
         self.assertEqual(self.post(pull(), delivery="not-a-uuid").status_code, 400)
-        self.assertEqual(self.post({"repository": REPO, "action": "checks_requested"},
+        self.assertEqual(self.post({"repository": REPO, "installation": INSTALLATION, "action": "checks_requested"},
                                    "merge_group").status_code, 400)
         self.assertIsNone(jobs.claim())
 
@@ -92,7 +103,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_merge_queue_checks_the_synthetic_commit(self):
         group = {"base_ref": "refs/heads/master", "head_sha": "b" * 40}
-        event = {"repository": REPO, "action": "checks_requested", "merge_group": group}
+        event = {"repository": REPO, "installation": INSTALLATION, "action": "checks_requested", "merge_group": group}
         for ignored in ({**event, "action": "destroyed"},
                         {**event, "merge_group": {**group, "base_ref": "refs/heads/other"}}):
             self.assertEqual(self.post(ignored, "merge_group").json, {"status": "ignored"})

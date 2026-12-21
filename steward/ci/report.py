@@ -8,11 +8,20 @@ import os
 from pathlib import Path
 import time
 
+from github_app import GitHubApp
 import jobs
 
 CONTEXT = "steward checks passed"
 EXTENSIONS = "Steward extensions"
-BASE = "https://linxlab-research.com/steward_data/ci/jobs/"
+BASE = jobs.PUBLIC_BASE + "jobs/"
+
+
+class StatusRejected(RuntimeError):
+    """Only the HTTP status is safe to record from a failed publication."""
+
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"GitHub returned HTTP {status}")
 
 
 def post(token, job):
@@ -35,10 +44,24 @@ def post(token, job):
                            })
         with connection.getresponse() as response:
             if response.status != 201:
-                raise RuntimeError(f"GitHub returned HTTP {response.status}")
+                raise StatusRejected(response.status)
 
 
-def publish_next(token, *, extensions=False):
+def _publish(app: GitHubApp, job):
+    """Refresh once on an explicit authentication rejection. The queue owns all other retries."""
+    for attempt in range(2):
+        try:
+            post(app.token(), job)
+            return
+        except StatusRejected as exc:
+            if exc.status != 401:
+                raise
+            app.invalidate()
+            if attempt:
+                raise
+
+
+def publish_next(app: GitHubApp, *, extensions=False):
     """One publisher retries the latest state per SHA, including after restarts."""
     now = int(time.time())
     table = "extensions" if extensions else "reports"
@@ -56,15 +79,15 @@ def publish_next(token, *, extensions=False):
     if job is None:
         return False
     try:
-        post(token, {**job, "extensions": extensions, "state": job["verdict"]})
+        _publish(app, {**job, "extensions": extensions, "state": job["verdict"]})
     except Exception as exc:
-        # Never print an exception from header construction with the token in it.
-        reason = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+        # Authentication and transport exceptions may include credentials.
+        reason = str(exc) if isinstance(exc, StatusRejected) else type(exc).__name__
         logging.error("Cannot publish status for %s (%s). Check repository access", job["sha"], reason)
         delay = min(600, 10 * 2 ** min(6, job["attempts"]))
         with jobs.transaction() as db:
             db.execute(f"UPDATE {table} SET attempts=attempts+1,next_at=? WHERE job=?",
-                       (now + delay, job["id"]))
+                       (int(time.time()) + delay, job["id"]))
     else:
         with jobs.transaction() as db:
             db.execute(f"UPDATE {table} SET sent=?,attempts=0,next_at=0 WHERE job=?",
@@ -75,16 +98,21 @@ def publish_next(token, *, extensions=False):
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "status-token").read_text().strip()
     heartbeat = jobs.ROOT / "reporter"
-    if not token:
+    heartbeat.unlink(missing_ok=True)
+    try:
+        app = GitHubApp(Path(os.environ["CREDENTIALS_DIRECTORY"]), jobs.REPO, jobs.REPOSITORY_ID)
+        while True:
+            # Keep the installation grant current even while both queues are idle.
+            app.token()
+            heartbeat.touch()
+            if not publish_next(app) and not publish_next(app, extensions=True):
+                time.sleep(3)
+    except Exception as exc:
+        raise SystemExit(f"GitHub status publisher stopped ({type(exc).__name__}). "
+                         "Check GitHub App credentials and the job database") from None
+    finally:
         heartbeat.unlink(missing_ok=True)
-        logging.warning("GitHub reporting inactive. Configure status-token and restart steward-ci-report")
-        return
-    while True:
-        heartbeat.touch()
-        if not publish_next(token) and not publish_next(token, extensions=True):
-            time.sleep(3)
 
 
 if __name__ == "__main__":

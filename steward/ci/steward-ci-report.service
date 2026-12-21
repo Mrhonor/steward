@@ -6,7 +6,9 @@ Wants=steward-ci-worker.service
 [Service]
 User=steward-report
 Group=steward-ci
-LoadCredential=status-token:/etc/steward-ci/status-token
+LoadCredential=github-client-id:/etc/steward-ci/github-client-id
+LoadCredential=github-app-key.pem:/etc/steward-ci/github-app-key.pem
+LoadCredential=github-installation-id:/etc/steward-ci/github-installation-id
 WorkingDirectory=/opt/steward-ci
 ExecStart=/usr/bin/python3 -B /opt/steward-ci/report.py
 Restart=on-failure

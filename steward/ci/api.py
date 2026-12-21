@@ -1,4 +1,4 @@
-"""Accept signed GitHub deliveries without access to Docker or the status token."""
+"""Accept signed GitHub deliveries without access to Docker or the GitHub App private key."""
 
 import hashlib
 import hmac
@@ -11,7 +11,6 @@ from flask import Flask, abort, request
 
 import jobs
 
-REPOSITORY_ID = 1433784089
 DELIVERY = re.compile("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
@@ -25,7 +24,7 @@ def available(name):
 def target(event, data):
     """Select an immutable PR head or the synthetic commit GitHub queued for master."""
     repo = data.get("repository")
-    if not isinstance(repo, dict) or (repo.get("id"), repo.get("full_name")) != (REPOSITORY_ID, jobs.REPO):
+    if not isinstance(repo, dict) or (repo.get("id"), repo.get("full_name")) != (jobs.REPOSITORY_ID, jobs.REPO):
         abort(403)
     if event == "pull_request":
         if data.get("action") not in ("opened", "reopened", "synchronize", "ready_for_review"):
@@ -48,9 +47,13 @@ def target(event, data):
     return number, sha
 
 
-def create_app(secret=None):
+def create_app(secret=None, installation=None):
     if secret is None:
-        secret = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "webhook").read_bytes().strip()
+        credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
+        secret = (credentials / "webhook").read_bytes().strip()
+        installation = int((credentials / "github-installation-id").read_text(encoding="ascii"))
+    if type(installation) is not int or installation < 1:
+        raise ValueError("Configure the repository's GitHub App installation ID")
     if len(secret) < 32:
         raise ValueError("Configure a webhook secret of at least 32 bytes")
     app = Flask(__name__)
@@ -76,12 +79,21 @@ def create_app(secret=None):
         if not isinstance(data, dict):
             abort(400)
         event = request.headers.get("X-GitHub-Event")
+        # An app ping need not refer to a repository or installation.
+        if event == "ping":
+            return {"status": "pong"}
+        if event not in ("pull_request", "merge_group"):
+            return {"status": "ignored"}
+        grant = data.get("installation")
+        if (not isinstance(grant, dict) or type(grant.get("id")) is not int
+                or grant["id"] != installation):
+            abort(403)
         try:
             ref = target(event, data)
         except (KeyError, TypeError):
             abort(400)
         if ref is None:
-            return {"status": "pong" if event == "ping" else "ignored"}
+            return {"status": "ignored"}
         if not available("heartbeat"):
             abort(503)
         try:

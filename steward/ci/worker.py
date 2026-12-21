@@ -12,9 +12,9 @@ import jobs
 import sam
 
 IMAGE = "steward-ci:gate"
-NAME = "steward-ci-arm-worker"
-LABEL = "com.linxlab.steward-ci=arm"
-WORK = Path("/var/cache/steward-ci")
+NAME = jobs.SERVICE + "-arm-worker"
+LABEL = f"com.linxlab.{jobs.SERVICE}=arm"
+WORK = Path("/var/cache") / jobs.SERVICE
 
 
 def docker(*args, timeout=30):

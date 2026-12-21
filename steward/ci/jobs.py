@@ -2,14 +2,24 @@
 
 from contextlib import contextmanager, closing
 import json
+import os
 import re
 import secrets
 import sqlite3
 import time
 from pathlib import Path
 
-ROOT = Path("/var/lib/steward-ci")
-REPO = "hengliao1972/steward"
+INSTANCE = os.environ.get("STEWARD_CI_INSTANCE", "upstream")
+if INSTANCE == "upstream":
+    REPO, REPOSITORY_ID = "hengliao1972/steward", 1433784089
+    SERVICE = "steward-ci"
+elif INSTANCE == "mrhonor":
+    REPO, REPOSITORY_ID = "Mrhonor/steward", 1452317890
+    SERVICE = "steward-ci-mrhonor"
+else:
+    raise ValueError("Unknown STEWARD_CI_INSTANCE")
+PUBLIC_BASE = "https://linxlab-research.com/steward_data/" + SERVICE.removeprefix("steward-") + "/"
+ROOT = Path("/var/lib") / SERVICE
 SHA = re.compile("[0-9a-f]{40}")
 JOB = re.compile("[0-9a-f]{64}")
 MAX_AGE = 8400

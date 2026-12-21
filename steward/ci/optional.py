@@ -14,8 +14,8 @@ import relay
 import worker
 
 IMAGE = "steward-ci:extensions"
-NAME = "steward-ci-extensions"
-LABEL = "com.linxlab.steward-ci=extensions"
+NAME = jobs.SERVICE + "-extensions"
+LABEL = f"com.linxlab.{jobs.SERVICE}=extensions"
 DATA = Path("/opt/steward-ci/extensions")
 LOGS = worker.WORK / "extensions"
 TOTAL = sum(map(len, cases.CASES.values()))
