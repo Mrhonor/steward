@@ -22,7 +22,11 @@ import math
 
 from steward.ego.identity import EgoIdentity
 from steward.ego.perception_python import PythonPerception
-if os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}:
+if os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() == "universal_lite":
+    from steward.ego.universal_lite import UniversalLiteRuntime as EgoRuntime
+elif os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() == "universal_plus":
+    from steward.ego.universal_plus import UniversalPlusRuntime as EgoRuntime
+elif os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}:
     from steward.ego.universal_runtime import UniversalEgoRuntime as EgoRuntime
 else:
     from steward.ego.runtime import EgoRuntime
@@ -123,6 +127,8 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         routes[("POST", "/ego/move-tcp-delta")] = lambda q, b: runtime.move_tcp_delta(b)
         routes[("POST", "/ego/gripper")] = lambda q, b: runtime.actuate_gripper(b)
         routes[("POST", "/ego/base-delta")] = lambda q, b: runtime.base_delta(b)
+    if getattr(runtime, "engine_name", None) in {"universal_plus", "universal_lite"}:
+        routes.update(runtime.plus_routes())
     for route in getattr(runtime, "unsupported_ego_routes", ()):
         routes.pop(route, None)
     handlers = {k: guarded(k, recorded(k, v)) for k, v in routes.items()}

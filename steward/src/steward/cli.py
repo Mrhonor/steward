@@ -304,7 +304,11 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
                action_cameras: bool = False, body_controls: bool = False):
     from steward.authoring.imported_kitchens import PANDAOMRON
 
-    universal = os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}
+    engine = os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower()
+    assisted = engine in {"universal_plus", "universal_lite"}
+    if assisted and (body_controls or action_cameras):
+        raise ValueError(f"{engine} expects a standard Robot Port")
+    universal = assisted or engine in {"universal", "direct_macro"}
     universal = universal and not (body_controls or action_cameras)
     if body == PANDAOMRON or universal:
         from steward.ego.server import ego_api
@@ -312,7 +316,7 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
 
         link = DirectRobotLink(robot_url)
         identity = link.require_body(body)
-        native = body == PANDAOMRON and identity.get("nativePandaOmron") is True
+        native = not assisted and body == PANDAOMRON and identity.get("nativePandaOmron") is True
         if native:
             from steward.ego.pandaomron import PandaOmronEgoRuntime
 
@@ -325,9 +329,20 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
                 raise
             return runtime, api
         if universal:
-            runtime = UniversalEgoRuntime(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
+            runtime_type = UniversalEgoRuntime
+            if engine == "universal_plus":
+                from steward.ego.universal_plus import UniversalPlusRuntime
+                runtime_type = UniversalPlusRuntime
+            elif engine == "universal_lite":
+                from steward.ego.universal_lite import UniversalLiteRuntime
+                runtime_type = UniversalLiteRuntime
+            runtime = runtime_type(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
             runtime.start()
-            api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity).start()
+            try:
+                api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity).start()
+            except Exception:
+                runtime.stop()
+                raise
             return runtime, api
     from steward.ego.bodies import declared_arm, declared_base, prepare_body
     from steward.ego.runtime import EgoRuntime, RobotLink
