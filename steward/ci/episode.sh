@@ -10,11 +10,10 @@ group=$1
 index=$2
 python -I /opt/ci/cases.py "$group" "$index" validate
 export STEWARD_EGO_ENGINE=universal STEWARD_ASSEMBLY_PROFILE=off
-export STEWARD_SAM_LOCAL_URL=http://127.0.0.1:18650/sam3 STEWARD_SAM_CONCURRENCY=1 STEWARD_DIRECT_SAM_CHUNK=24
-# The isolated client has one reachable endpoint. Keep its timeout above the relay's.
+export STEWARD_SAM_LOCAL_URL=http://127.0.0.1:18650/sam3
+# Pin only the endpoint. Keep the project's segmentation settings.
 sed -i '/^\[services\.sam3\]$/,/^\[services\.sam3\.endpoints\]$/ {
   s|^urls = .*|urls = ["http://127.0.0.1:18650/sam3"]|
-  s|^timeout_s = .*|timeout_s = 135|
 }' config/perception-services.toml
 export DEEPSEEK_BASE_URL=http://127.0.0.1:18650/anthropic DEEPSEEK_API_KEY=ci-placeholder
 . /opt/node.sh

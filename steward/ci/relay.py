@@ -9,15 +9,17 @@ import re
 from select import select
 import socket
 from socketserver import BaseRequestHandler, TCPServer, ThreadingMixIn
-from threading import BoundedSemaphore, Lock, Thread
-import time
+from threading import BoundedSemaphore, Event, Lock, Thread
 
 
 MESSAGES = "/anthropic/v1/messages"
 SEGMENT = "/sam3/api/segment"
-ROUTES = {MESSAGES: ("deepseek", "api.deepseek.com", 4 * 1024 * 1024),
+# Allow the provider's 20 MiB of inline images plus the conversation and tool definitions.
+ROUTES = {MESSAGES: ("deepseek", "api.deepseek.com", 32 * 1024 * 1024),
           SEGMENT: ("sam", "127.0.0.1", 4 * 1024 * 1024)}
 MAX_REPLY = 8 * 1024 * 1024
+STREAM_IDLE_S = 300  # DSH DeepSeek provider default, per read, not total stream time.
+BRIDGE_IDLE_S = STREAM_IDLE_S + 30
 TOOL_BETA = "mid-conversation-tool-changes-2026-07-01"
 
 
@@ -26,8 +28,7 @@ class Usage:
 
     def __init__(self):
         self.lock = Lock()
-        self.slots = {"deepseek": BoundedSemaphore(1), "sam": BoundedSemaphore(2)}
-        self.next_message = 0.0
+        self.slots = {"deepseek": BoundedSemaphore(1), "sam": BoundedSemaphore(4)}
         self.completed = {"deepseek": 0, "sam": 0}
 
     @contextmanager
@@ -37,11 +38,6 @@ class Usage:
             yield False
             return
         try:
-            if service == "deepseek":
-                delay = self.next_message - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
-                self.next_message = time.monotonic() + 1
             yield True
         finally:
             slot.release()
@@ -56,7 +52,7 @@ class Usage:
 
 
 def _message(body):
-    """Re-encode the approved model and token budget before attaching the host credential."""
+    """Validate the destination model and preserve the project's token budgets."""
     data = json.loads(body)
     if (not isinstance(data, dict) or data.get("model") not in ("deepseek-flash", "deepseek-v4-flash")
             or data.get("stream") is not True or not isinstance(data.get("messages"), list)
@@ -74,14 +70,12 @@ def _message(body):
                 inline_only(child)
 
     inline_only(data["messages"])
-    data["max_tokens"] = min(data["max_tokens"], 4096)
     thinking = data.get("thinking")
     if isinstance(thinking, dict) and "budget_tokens" in thinking:
         budget = thinking["budget_tokens"]
-        if type(budget) is not int or budget < 1 or data["max_tokens"] < 2:
+        if type(budget) is not int or not 0 < budget < data["max_tokens"]:
             raise ValueError("Invalid thinking budget")
-        thinking["budget_tokens"] = min(budget, data["max_tokens"] - 1)
-    return json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -113,6 +107,13 @@ class _Handler(BaseHTTPRequestHandler):
         size = int(lengths[0])
         if size > limit:
             return self._headers(413)
+        # Bound concurrent JSON decoding as well as upstream requests.
+        with self.server.usage.slot(service) as acquired:
+            if not acquired or self.server.closing.is_set():
+                return self._headers(503)
+            self._read_and_forward(service, host, size)
+
+    def _read_and_forward(self, service, host, size):
         body = self.rfile.read(size)
         if len(body) != size:
             return self._headers(400)
@@ -132,10 +133,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not re.fullmatch("multipart/form-data; boundary=[0-9a-f]{32}", mime):
                 return self._headers(415)
             headers = {"Content-Type": mime}
-        with self.server.usage.slot(service) as acquired:
-            if not acquired:
-                return self._headers(503)
-            self._forward(service, host, body, headers)
+        self._forward(service, host, body, headers)
 
     def _forward(self, service, host, body, headers):
         self.started = False
@@ -144,7 +142,7 @@ class _Handler(BaseHTTPRequestHandler):
             if service == "sam":
                 upstream, path = HTTPConnection(host, 18100, timeout=120), "/api/segment"
             else:
-                upstream, path = HTTPSConnection(host, timeout=60), MESSAGES
+                upstream, path = HTTPSConnection(host, timeout=STREAM_IDLE_S), MESSAGES
             with closing(upstream) as connection:
                 connection.request("POST", path, body, headers)
                 with connection.getresponse() as response:
@@ -173,11 +171,11 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected Messages stream")
             self.started = True
             self._headers(200, kind, None)
-            remaining, deadline = MAX_REPLY, time.monotonic() + 120
             while True:
-                line = response.readline(remaining + 1)
-                remaining -= len(line)
-                if not line or remaining < 0 or time.monotonic() > deadline or self.server.key.encode() in line:
+                # Bound one buffered line. DSH and the episode driver own the stream lifetime.
+                line = response.readline(MAX_REPLY + 1)
+                if (not line or len(line) > MAX_REPLY or self.server.closing.is_set()
+                        or self.server.key.encode() in line):
                     raise ValueError("Invalid or incomplete Messages stream")
                 if line.startswith(b"data:"):
                     data = json.loads(line[5:])
@@ -195,6 +193,7 @@ class _Server(ThreadingMixIn, TCPServer):
 
     def __init__(self, address, handler):
         self.slots = BoundedSemaphore(6)
+        self.closing = Event()
         super().__init__(address, handler)
 
     def process_request(self, request, address):
@@ -232,6 +231,7 @@ def serve(socket_path: Path, key: str):
             try:
                 yield server.usage
             finally:
+                server.closing.set()
                 server.shutdown()
                 thread.join()
         finally:
@@ -243,12 +243,12 @@ class _Bridge(BaseRequestHandler):
 
     def handle(self):
         with socket.socket(socket.AF_UNIX) as peer:
-            peer.settimeout(140)
-            self.request.settimeout(140)
+            peer.settimeout(BRIDGE_IDLE_S)
+            self.request.settimeout(BRIDGE_IDLE_S)
             peer.connect(self.server.path)
             sockets = (self.request, peer)
             while True:
-                ready, _, _ = select(sockets, [], [], 140)
+                ready, _, _ = select(sockets, [], [], BRIDGE_IDLE_S)
                 if not ready:
                     return
                 for source in ready:

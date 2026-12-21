@@ -34,12 +34,12 @@ class LiveSamTests(unittest.TestCase):
             f"Content-Length: {len(body) if length is None else length}\r\n\r\n".encode() + body)
         reply = HTTPResponse(socket)
         reply.begin()
-        with patch.object(sam, "HTTPSConnection") as client:
+        with patch.object(sam, "HTTPConnection") as client:
             client.return_value.getresponse.return_value = reply
             sam.fetch(self.output)
-        client.assert_called_once_with("linxlab-research.com", timeout=60)
+        client.assert_called_once_with("127.0.0.1", 18100, timeout=60)
         method, path, data, headers = client.return_value.request.call_args.args
-        self.assertEqual((method, path), ("POST", "/sam3/api/segment"))
+        self.assertEqual((method, path), ("POST", "/api/segment"))
         self.assertEqual(data, sam.multipart(headers["Content-Type"].split("=")[1]))
 
     def test_bounded_response_and_no_overwrite(self):

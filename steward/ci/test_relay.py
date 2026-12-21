@@ -73,34 +73,62 @@ class RelayTests(unittest.TestCase):
                      "/anthropic/v1/messages?key=x", "/sam3/api/sessions"):
             self.assertEqual(self.request(path)[0], 404)
         for changes in ({"model": "other"}, {"stream": False}, {"max_tokens": True}, {"messages": []},
+                        {"max_tokens": 0}, {"thinking": {"budget_tokens": False}},
+                        {"max_tokens": 2000, "thinking": {"budget_tokens": 2000}},
                         {"messages": [{"content": [{"source": {"file_id": "account-file"}}]}]},
                         {"messages": [{"content": [{"source": {"type": "url"}}]}]}):
             self.assertEqual(self.request(body=json.dumps(MESSAGE | changes))[0], 400)
         self.assertEqual(self.request(**{"Transfer-Encoding": "chunked"})[0], 400)
-        self.assertEqual(self.request(**{"Content-Length": "9999999"})[0], 413)
+        limit = relay.ROUTES[relay.MESSAGES][2]
+        self.assertEqual(self.request(**{"Content-Length": str(limit + 1)})[0], 413)
         self.assertEqual(self.request(body=b"bad json")[0], 400)
         self.assertEqual(self.request(relay.SEGMENT)[0], 415)
         self.assertEqual(self.request(mime=FORM)[0], 415)
         self.tls.assert_not_called()
         self.assertEqual(self.usage.counts(), {"deepseek": 0, "sam": 0})
 
-    def test_streamed_message_has_fixed_destination_headers_and_budget(self):
+    def test_streamed_message_preserves_the_provider_budget_and_pins_headers(self):
         self.assertEqual(self.request(**{"anthropic-beta": relay.TOOL_BETA}), (200, STREAM))
-        self.tls.assert_called_once_with("api.deepseek.com", timeout=60)
+        self.tls.assert_called_once_with("api.deepseek.com", timeout=300)
         method, path, body, headers = self.tls.return_value.request.call_args.args
         self.assertEqual((method, path), ("POST", "/anthropic/v1/messages"))
-        self.assertEqual(json.loads(body), MESSAGE | {"max_tokens": 4096})
+        self.assertEqual(json.loads(body), MESSAGE)
         self.assertEqual(headers, {"Content-Type": "application/json", "Accept": "text/event-stream",
                                    "anthropic-version": "2023-06-01", "x-api-key": self.key,
                                    "anthropic-beta": relay.TOOL_BETA})
         self.assertEqual(self.usage.counts(), {"deepseek": 1, "sam": 0})
 
-    def test_thinking_budget_stays_below_output_limit(self):
-        message = MESSAGE | {"model": "deepseek-v4-flash", "max_tokens": 3000,
-                             "thinking": {"type": "enabled", "budget_tokens": 64000}}
-        self.assertEqual(self.request(body=json.dumps(message)), (200, STREAM))
-        body = json.loads(self.tls.return_value.request.call_args.args[2])
-        self.assertEqual((body["max_tokens"], body["thinking"]["budget_tokens"]), (3000, 2999))
+    def test_large_and_small_thinking_budgets_pass_through_unchanged(self):
+        for output, thinking in ((256000, 64000), (3000, 2000)):
+            message = MESSAGE | {"model": "deepseek-v4-flash", "max_tokens": output,
+                                 "thinking": {"type": "enabled", "budget_tokens": thinking}}
+            self.assertEqual(self.request(body=json.dumps(message)), (200, STREAM))
+            self.assertEqual(json.loads(self.tls.return_value.request.call_args.args[2]), message)
+
+    def test_inline_conversation_can_exceed_four_mib(self):
+        body = json.dumps(MESSAGE | {"messages": [{"role": "user", "content": "a" * (4 * 1024 ** 2)}]})
+        self.assertEqual(self.request(body=body), (200, STREAM))
+        self.assertEqual(json.loads(self.tls.return_value.request.call_args.args[2]), json.loads(body))
+
+    def test_stream_memory_bound_applies_to_one_line_not_the_whole_reply(self):
+        delta = b'data: {"type":"content_block_delta"}\n\n'
+        stream = delta * 12 + STREAM
+        self.tls.return_value.getresponse.side_effect = [response(stream), response(b'x' * 65 + STREAM)]
+        with patch.object(relay, "MAX_REPLY", 64):
+            self.assertEqual(self.request(), (200, stream))
+            self.assertEqual(self.request(), (200, b""))
+        self.assertEqual(self.usage.counts()["deepseek"], 1)
+
+    def test_closing_excludes_incomplete_responses(self):
+        handler = object.__new__(relay._Handler)
+        handler.server = Mock()
+        handler.server.closing.is_set.return_value = True
+        handler._headers = Mock()
+        handler.wfile = BytesIO()
+        with self.assertRaises(ValueError):
+            handler._reply(response(), "deepseek")
+        self.assertEqual(handler.wfile.getvalue(), b"")
+        handler.server.usage.record.assert_not_called()
 
     def test_segment_never_receives_deepseek_credentials(self):
         result = b'{"results":[]}'
@@ -115,17 +143,17 @@ class RelayTests(unittest.TestCase):
 
     def test_concurrent_failures_release_the_slot_without_exposing_errors(self):
         self.tls.return_value.getresponse.side_effect = OSError(self.key)
-        with patch.object(relay.time, "sleep"), ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             results = list(pool.map(lambda _: self.request(), range(11)))
         self.assertCountEqual(results, [(502, b"")] * 11)
         self.assertEqual(self.tls.call_count, 11)
         self.assertEqual(self.usage.counts()["deepseek"], 0)
 
-    def test_paid_calls_are_paced_without_an_episode_request_cutoff(self):
-        with patch.object(relay.time, "sleep") as pause:
+    def test_successive_calls_have_no_artificial_delay_or_count_cutoff(self):
+        with patch("time.sleep") as pause:
             for _ in range(10):
                 self.assertEqual(self.request(), (200, STREAM))
-        self.assertTrue(pause.called)
+        pause.assert_not_called()
         self.assertEqual(self.usage.counts()["deepseek"], 10)
 
     def test_bad_response_or_truncated_stream_does_not_count(self):

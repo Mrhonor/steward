@@ -1,11 +1,10 @@
 """Fetch one fixed live SAM result without executing the submitted code on the worker."""
 
 from contextlib import closing
-from http.client import HTTPSConnection
+from http.client import HTTPConnection
 from io import BytesIO
 import json
 from pathlib import Path
-from urllib.parse import urlsplit
 import uuid
 
 TARGET = "https://linxlab-research.com/sam3/api/segment"
@@ -42,10 +41,10 @@ def multipart(boundary: str) -> bytes:
 
 def fetch(output: Path) -> None:
     """Write a fresh, size-limited response for this job. Redirects and service errors fail."""
-    target = urlsplit(TARGET)
     boundary = uuid.uuid4().hex
-    with closing(HTTPSConnection(target.hostname, timeout=60)) as connection:
-        connection.request("POST", target.path, multipart(boundary),
+    # Keep the public URL for the isolated client assertion. Pin live traffic to the extension replica.
+    with closing(HTTPConnection("127.0.0.1", 18100, timeout=60)) as connection:
+        connection.request("POST", "/api/segment", multipart(boundary),
                            {"Content-Type": f"multipart/form-data; boundary={boundary}"})
         with connection.getresponse() as reply:
             if reply.status != 200 or reply.headers.get_content_type() != "application/json":
