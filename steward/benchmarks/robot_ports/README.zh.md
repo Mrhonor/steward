@@ -24,6 +24,12 @@
 
 ## 运行方式
 
+当前检出的端口默认使用原生渲染。在 RoboTwin、ManiSkill3 或使用 MuJoCo 公共工厂的端口进程中设置 `STEWARD_BENCH_RENDERER=t4` 可请求 Ascend C 融合 PBR。CALVIN、ManiSkill2 和 SimplerEnv 会拒绝 T4。[评测与自进化入口](../../npu/validation/T4-GL8.md)在已分配昇腾卡的受支持端口优先使用 T4。显式指定版本时禁止自动切换到 CPU。
+
+MuJoCo T4 在进程内和子进程中均支持 ALOHA 和 MolmoSpaces 的外部相机位姿。MolmoSpaces 切换视角后沿用默认自由相机的头灯方向。工作进程配置一致时，T4Run 可在串行运行的 LIBERO、LIBERO-Plus、LIBERO-PRO、RoboCasa、MetaWorld、ALOHA、VLABench 和 MolmoSpaces 任务间复用进程。RSI 验证清单仍只包含 LIBERO、RoboCasa 和 RoboTwin。
+
+对比 ManiSkill3 时，同时设置 `STEWARD_BENCH_RENDERER=tex_lit` 和 `STEWARD_NPU_PBR_BACKEND=torch`，确保 PyTorch 参考实现与 T4 分开运行。对于两个纹理视图共用同一张内嵌贴图的 glTF 材质，T4 从绿色通道读取粗糙度，从蓝色通道读取金属度。采集后检查 `renderer_runtime.ascendc_captures`。环境每步仍生成原生 RGB-D，控制步与外部相机读取应分开计时。
+
 9 个固定底座单臂 port 通过 `planar_bridge.py` 启动，再让 Steward 连接：
 
 ```sh

@@ -24,6 +24,7 @@ The port adds no motion, camera, gain, retry or clamp. ADAPTER_AUDIT.md (staging
 Rendering (``STEWARD_BENCH_RENDERER``):
   native (default)  the env's own MuJoCo renderer (``MUJOCO_GL=egl`` on GPU hosts, ``MUJOCO_GL=osmesa`` on CPU-only
                     and NPU hosts).
+  t4                T2 visibility with experimental Ascend C deferred PBR.
   npu_tex           the official cameras rendered by ``steward_npu.renderer_tex`` on an Ascend NPU (optional,
                     already part of this repository); robosuite's offscreen renderer is not created (see
                     RENDERER_INTERFACE.md). Not comparable with official RoboCasa numbers.
@@ -773,8 +774,7 @@ class RoboCasaPort:
         if cam not in self.cameras:
             raise KeyError(f"no camera {cam!r}; official cameras: {list(self.cameras)}")
         if self.renderer is not None:
-            w, h = self.cameras[cam]
-            rgb, metres = self.renderer.render(cam, w, h)
+            rgb, metres = rf.render_step_camera(self, cam)
             return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
         from robosuite import macros
         from robosuite.utils.camera_utils import get_real_depth_map
@@ -1158,7 +1158,8 @@ class RoboCasaPort:
             "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
             "success": self.success_step is not None, "success_step": self.success_step,
             "n_frames": self.n_frames, "telemetry_frames": self.telemetry_frames, "body": self.body,
-            "renderer": renderer_choice(),
+            "renderer": rf.effective_renderer(self),
+            "renderer_runtime": getattr(self.renderer, "info", None),
             "official_comparable": renderer_choice() == "native" and STEP_COUNT == "all"})
 
     def _frame(self) -> None:

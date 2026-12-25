@@ -24,6 +24,16 @@ Success is the benchmark's own check after every step, written to `$STEWARD_EVAL
 
 ## Running
 
+The checked-out ports default to native rendering. Set `STEWARD_BENCH_RENDERER=t4` to request fused Ascend C PBR on RoboTwin, ManiSkill3 or a port using the MuJoCo factory. CALVIN, ManiSkill2 and SimplerEnv reject T4. This switch applies to the port process. The [benchmark and RSI launchers](../../npu/validation/T4-GL8.md) prefer T4 on assigned Ascend cards for supported ports. Pin a version to disallow CPU recovery.
+
+LIBERO (including Plus and PRO) and RoboCasa reuse each T4 camera's RGB and depth at the same simulation step, time and resolution. RoboCasa counts idle simulation steps here. The ports rebuild sensor headers on every request and apply LIBERO-Plus noise after the cache. In renderer diagnostics, `captures` counts renders and `cache_hits` counts reused frames.
+
+For these ports, `STEWARD_T4_RGB_SSAA=2` adds a T4 render at twice the width and height on a cache miss. Each 2×2 block averages to one RGB pixel. The original resolution supplies depth, so object edges keep their center-ray distances. The default `1` uses one render per camera. Both modes return the requested dimensions.
+
+MuJoCo T4 accepts external camera poses from ALOHA and MolmoSpaces both in process and through the sidecar. MolmoSpaces keeps the default free camera headlight when the port changes the view. T4Run can reuse one worker across sequential LIBERO, LIBERO-Plus, LIBERO-PRO, RoboCasa, MetaWorld, ALOHA, VLABench and MolmoSpaces episodes with matching worker settings. The RSI validation list remains limited to LIBERO, RoboCasa and RoboTwin.
+
+For ManiSkill3 comparisons, pair `STEWARD_BENCH_RENDERER=tex_lit` with `STEWARD_NPU_PBR_BACKEND=torch` to keep the PyTorch reference separate from T4. T4 reads embedded glTF roughness from green and metallic from blue when both texture views contain the same image. Verify `renderer_runtime.ascendc_captures` after capturing frames. The environment still produces native RGB-D on each step, so time control and external camera reads separately.
+
 Start one of the nine single-arm ports through `planar_bridge.py`, then point Steward at it:
 
 ```sh

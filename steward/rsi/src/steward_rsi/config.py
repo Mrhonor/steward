@@ -16,7 +16,7 @@ CONTROLLER_PROVIDERS = ("deepseek_env", "openai_compat")
 BACKENDS = ("gpu", "npu")
 TASK_BACKENDS = ("toy_assembly", "benchmark")
 TASKS = ("car", "airplane")
-RENDERERS = ("native", "npu_tex", "tex_lit", "torch_render")
+RENDERERS = ("auto", "cpu", "t2", "t3", "t4", "native", "npu_tex", "tex_lit", "torch_render")
 BUNDLED_LIBRARY = Path(__file__).with_name("data") / "world_icl_v2_unified.json"
 WORLD_ICL_MODES = ("inject_only", "rehearse", "full")
 WORLD_ICL_ACTIVATIONS = ("on_demand", "auto", "always", "off")
@@ -106,7 +106,7 @@ class BenchmarkJobConfig:
     task: str
     seeds: list[int]
     command: str
-    renderer: str = "native"
+    renderer: str = "auto"
     env: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
@@ -136,7 +136,7 @@ class TaskConfig:
     kit_body: str
     phase: str
     backend: str = "toy_assembly"
-    renderer: str = "native"
+    renderer: str = "auto"
     jobs: list[BenchmarkJobConfig] = dataclasses.field(default_factory=list)
 
 
@@ -313,7 +313,7 @@ def parse(data: dict, path: Path) -> Config:
     name = _get(t, "name", str, "airplane" if task_backend == "toy_assembly" else "benchmark", "[task]")
     if task_backend == "toy_assembly" and name not in TASKS:
         raise ConfigError(f"[task].name must be car or airplane; got {name!r}")
-    renderer = _get(t, "renderer", str, "native", "[task]")
+    renderer = _get(t, "renderer", str, "auto", "[task]")
     if renderer not in RENDERERS and ":" not in renderer:
         raise ConfigError(f"[task].renderer must be one of {', '.join(RENDERERS)} or module:factory; got {renderer!r}")
     default_task_file = str(Path(__file__).resolve().parent / "tasks" / f"{name}.md")
@@ -343,6 +343,8 @@ def parse(data: dict, path: Path) -> Config:
             if not j_seeds or not all(isinstance(s, int) and not isinstance(s, bool) for s in j_seeds):
                 raise ConfigError(f"{where}.seeds must be a non-empty list of integers")
             j_renderer = _get(item, "renderer", str, renderer, where)
+            if j_renderer not in RENDERERS and ":" not in j_renderer:
+                raise ConfigError(f"{where}.renderer is invalid: {j_renderer!r}")
             j_env = _get(item, "env", dict, {}, where)
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in j_env.items()):
                 raise ConfigError(f"{where}.env values must be strings")

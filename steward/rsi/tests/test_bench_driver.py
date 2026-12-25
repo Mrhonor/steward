@@ -177,6 +177,7 @@ class EpisodeDriverTest(unittest.TestCase):
         template.mkdir()
         (template / "sessions").mkdir()
         cfg = self.config(dsh_template=template, dsh_bin="dsh", instruction="place the cup")
+        cfg.t4_fd = 21
         groups = [Mock() for _ in range(3)]
         order = []
         for name, group in zip(("port", "ego", "dsh"), groups):
@@ -198,6 +199,11 @@ class EpisodeDriverTest(unittest.TestCase):
             self.assertEqual(driver._run_port_episode(cfg), 0)
         self.assertEqual(order, ["dsh", "ego", "port"])
         self.assertEqual([c.args[2]["action"] for c in http.call_args_list], ["acquire", "release"])
+        port = groups[0].spawn.call_args.kwargs
+        self.assertEqual(port["pass_fds"], (21,))
+        self.assertEqual(port["env"]["STEWARD_T4_FD"], "21")
+        for group in groups[1:]:
+            self.assertNotIn("STEWARD_T4_FD", group.spawn.call_args.kwargs["env"])
         child = groups[2].spawn.call_args.kwargs["env"]
         self.assertNotIn("STEWARD_VLM_API_KEY", child)
         self.assertNotIn("DEEPSEEK_API_KEY", child)

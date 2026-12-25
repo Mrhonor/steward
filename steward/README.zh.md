@@ -78,9 +78,9 @@ AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿�
 
 ## World 相机与外观
 
-新启动的 World 默认使用带贴图的 Mesh。控制台、机器人相机、预览和录像共用这套外观，RGB、深度和实例 ID 取自同一套几何体。用 `NPU_DEVICE` 分配昇腾物理卡后默认使用 `npu_tex`，未分配卡时使用 MuJoCo。可用 `--appearance flat` 选择平涂外观。运行中切换控制台外观只影响观察视角。旧版内置场景加载时可以在内存中补上匹配的网格，保留原场景文件、自定义外观、碰撞形状和任务定义。
+新启动的 World 默认使用带贴图的 Mesh。控制台、机器人相机、预览和录像共用这套外观，RGB、深度和实例 ID 取自同一套几何体。用 `NPU_DEVICE` 分配昇腾物理卡后默认使用 [T4](npu/validation/T4-GL8.md)，未分配卡时使用 MuJoCo。可用 `--appearance flat` 选择平涂外观。运行中切换控制台外观只影响观察视角。旧版内置场景加载时可以在内存中补上匹配的网格，保留原场景文件、自定义外观、碰撞形状和任务定义。
 
-要复现共享图库，先运行 `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks`，或将其设为可信的安装目录。Steward 从该目录下的 `sources/steward/assets/visual/` 读取扫描资产，从 `sources/steward/data/` 读取场景。派生网格写入安装目录外的 `$XDG_CACHE_HOME/steward/meshes/` 或 `~/.cache/steward/meshes/`。在内层 `steward/` 目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews`，每个场景会输出一张 JPEG 和一份 JSON 记录。图库支持 `npu_tex` 和 `mujoco`。如需使用 `STEWARD_RENDER_BACKEND=npu_hybrid` 等实验后端，请手动启动 World。
+要复现共享图库，先运行 `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks`，或将其设为可信的安装目录。Steward 从该目录下的 `sources/steward/assets/visual/` 读取扫描资产，从 `sources/steward/data/` 读取场景。派生网格写入安装目录外的 `$XDG_CACHE_HOME/steward/meshes/` 或 `~/.cache/steward/meshes/`。在内层 `steward/` 目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews`，每个场景会输出一张 JPEG 和一份 JSON 记录。图库支持 `t4`、`npu_tex` 和 `mujoco`。如需使用 `STEWARD_RENDER_BACKEND=npu_hybrid` 等实验后端，请手动启动 World。
 
 ## Doro 控制器
 

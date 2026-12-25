@@ -174,6 +174,8 @@ def build_env(ep: dict):
 def _parse_renderer_spec(raw: str | None = None) -> tuple[str, str]:
     """Return ``(canonical_mode, raw_spec)``. Lazily uses ``robot_ports.renderer_factory`` if present."""
     spec = (raw if raw is not None else os.environ.get("STEWARD_BENCH_RENDERER", "native")).strip() or "native"
+    if spec.lower() == "t4":
+        raise SystemExit("SimplerEnv does not support T4. Select native, npu_tex, tex_lit or a plugin.")
     try:
         import sys
 

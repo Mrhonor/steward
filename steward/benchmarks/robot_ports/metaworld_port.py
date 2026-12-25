@@ -263,7 +263,8 @@ class MetaWorldPort(lb.LiberoPort):
                "horizon_steps": self.max_steps, "steps": self.steps, "sim_t": round(float(self.d.time), 3),
                "success_now": self.success_now, "success": self.success_step is not None,
                "success_step": self.success_step, "info": self.last_info, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": lb.renderer_choice(),
+               "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": rf.effective_renderer(self),
+               "renderer_runtime": getattr(self.renderer, "info", None),
                "official_comparable": rf.is_native(),
                "cameras": list(self.cameras), "image": IMG,
                "rot_ignored_deg": round(self.rot_ignored, 2)}

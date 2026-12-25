@@ -49,6 +49,8 @@ def test_preview_resume_does_not_reuse_a_hybrid_frame(tmp_path, monkeypatch, bac
     monkeypatch.setenv("NPU_DEVICE", "0")
     assert not _can_resume(tmp_path, "room", 8, 6)
     record.write_text(json.dumps(meta | {"backend": "npu_tex"}))
+    assert not _can_resume(tmp_path, "room", 8, 6)
+    record.write_text(json.dumps(meta | {"backend": "t4"}))
     assert _can_resume(tmp_path, "room", 8, 6)
     assert not _can_resume(tmp_path, "room", 16, 12)
 
@@ -95,7 +97,7 @@ def test_assigned_npu_draws_mesh_even_with_previous_hybrid_settings(monkeypatch,
     monkeypatch.setenv("STEWARD_HYBRID_MANIFEST", "unused.json")
     model = object()
     assert world_renderer(model, 120, 160, scene=None) is tex.TexNpuRenderer.return_value
-    tex.TexNpuRenderer.assert_called_once_with(model, 120, 160)
+    tex.TexNpuRenderer.assert_called_once_with(model, 120, 160, t4=True)
     hybrid.HybridNpuRenderer.assert_not_called()
 
 
@@ -160,7 +162,8 @@ def test_free_camera_keeps_cutaway_until_deferred_render_finishes(monkeypatch, b
     groups = sim.model.geom_group.copy()
     models = []
 
-    def deferred(model, height, width):
+    def deferred(model, height, width, *, t4):
+        assert t4
         models.append(model)
         renderer = Mock()
         renderer.scene.flags = {}
