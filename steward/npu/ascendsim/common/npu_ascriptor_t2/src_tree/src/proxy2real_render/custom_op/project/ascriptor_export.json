@@ -173,7 +173,7 @@
     "op_kernel/robocasa_batch_transform_vertices.cpp": "11f5e52de1352740a4bc8b005f9f736a8b57520b89977fba6796cb82e723a698",
     "op_kernel/robocasa_batch_transform_vertices_vec.h": "a7b74d79a28d8eee5bbb59f084bcaddf446a3e852f9bbcd9ca4b546372b8a6c8",
     "op_kernel/sapien_batch_pbr_shade.cpp": "731e4025288ff1941a22f7e7509dd3fd1788ed91ede0e5c324c56ecf3c3b9c11",
-    "op_kernel/sapien_batch_pbr_shade_vec.h": "630b3659a28371bc501f410d0b26bfaea39f87b6612cdddf34cd33af26017aa1",
+    "op_kernel/sapien_batch_pbr_shade_vec.h": "63244767fd6f3529e0bd850a6c8465034df58702a54b4ea8f708004059d31bf1",
     "op_kernel/sapien_batch_shade.cpp": "5d4fd76b54bf7940b99d5e200fd39271c9f3f43738893e99d04f986a48e57481",
     "op_kernel/sapien_batch_shade_vec.h": "248413838eb972074a99c56e3152b9fb1a607af3d87a6761ead9be5f95023673",
     "op_kernel/scalar_math.h": "38961ffec978690b6b165108fad3bb740774845a9bc3ba30ac92b56519ea80de",

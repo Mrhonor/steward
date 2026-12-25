@@ -213,6 +213,38 @@ def test_gouraud_clamps_before_interpolation_and_uses_light_specular(tmp_path: P
     shader.close()
 
 
+def test_gouraud_keeps_constant_texture_coordinates_at_a_snapped_edge(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    from steward_npu.sim_bridge import DeferredPBRShader
+
+    snap = _make_snapshot()
+    # At unit focal length the long edge rounds to the pixel center on the GL8 grid.
+    # Unsnapped weights there are (-0.02, 0.51, 0.51).
+    snap.V[:] = [[0., -.051, 0.], [.5, -.001, 0.], [-.5, -.001, 0.]]
+    snap.uv[:] = [.5, .5]
+    snap.base[:] = 1.
+    snap.ambient = [1., 1., 1.]
+    snap.lights = []
+    snap.tb[:] = 0
+    atlas = np.full((8, 256, 3), 224, np.uint8)
+    atlas[:, 127:129] = 32
+    snap.textures = [(atlas, None, False, 1)]
+    pairs, scenes, ep, _, _ = SceneCache(tmp_path).get_or_write(
+        snap, task="mj", name="edge", cam_name="front", width=1, height=1,
+        K=np.eye(3), cam2world_cv=np.eye(4), include_lit=True)
+    shader = DeferredPBRShader(pairs / ep / "pack.npz", scenes / "mj", "cpu", mujoco_gouraud=True)
+    try:
+        cam = np.diag([1., -1., -1., 1.])
+        cam[2, 3] = 1
+        z = torch.ones((1, 1, 1))
+        rgb, depth = shader.shade_batch(z, torch.zeros_like(z, dtype=torch.int32), np.eye(4)[None],
+                                        cam[None], ((1., 1., .5, .5),), 1, 1)
+        assert rgb.tolist() == [[[[32, 32, 32]]]]
+        assert torch.equal(depth, z)
+    finally:
+        shader.close()
+
+
 def test_gouraud_filters_odd_textures_at_lower_mip_levels(tmp_path: Path):
     pytest.importorskip("torch")
     from steward_npu.sim_bridge import DeferredPBRShader

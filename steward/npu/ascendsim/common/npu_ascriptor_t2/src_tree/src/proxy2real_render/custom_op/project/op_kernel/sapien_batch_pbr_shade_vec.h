@@ -1632,6 +1632,17 @@ __aicore__ inline void sapien_batch_pbr_shade_vec(
             v_clamp_64(c1, c1, 0.0f, 1.0f);
             v_clamp_64(c2, c2, 0.0f, 1.0f);
             PipeBarrier<PIPE_V>();
+            // GL8 can cover a pixel just outside the unsnapped shading triangle.
+            // Keep the weights on its edge so constant UVs stay constant.
+            if ((feature_flags & 128) != 0) {
+                v_add_64(utmp0, c1, c2);
+                PipeBarrier<PIPE_V>();
+                v_maxs_64(utmp0, utmp0, 1.0f);
+                PipeBarrier<PIPE_V>();
+                v_div_64(c1, c1, utmp0);
+                v_div_64(c2, c2, utmp0);
+                PipeBarrier<PIPE_V>();
+            }
             v_sub_64(c0, OFF_ONES, c1);
             PipeBarrier<PIPE_V>();
             v_sub_64(c0, c0, c2);

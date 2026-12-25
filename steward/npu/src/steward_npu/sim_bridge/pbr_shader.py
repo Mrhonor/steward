@@ -1213,6 +1213,10 @@ class DeferredPBRShader:
         third = torch.full_like(den, 1.0 / 3.0)
         c1 = torch.where(good, w1.clamp(0.0, 1.0), third)
         c2 = torch.where(good, w2.clamp(0.0, 1.0), third)
+        if self.feature_flags & MUJOCO_GOURAUD:
+            # Clamping a negative first weight alone shifts even a constant UV.
+            scale = (c1 + c2).clamp_min(1.0)
+            c1, c2 = c1 / scale, c2 / scale
         c0 = torch.where(good, (1.0 - c1 - c2).clamp(0.0, 1.0), third)
 
         # ONE 32-byte-aligned gather for ALL 24 float material/UV/normal attributes!

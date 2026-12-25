@@ -93,7 +93,7 @@ NPU 在头部大图上比 CPU 快，小图更慢；三种画面均比 A800 慢�
 
 ## T4 版本选择与评测
 
-分配昇腾卡后，支持的评测与自进化入口默认优先使用 T4。MuJoCo 默认 Gouraud 着色与 GL8 覆盖规则，需重新构建算子。`STEWARD_MUJOCO_COVERAGE=legacy` 可恢复旧投影。详见[版本与 PR 对照、回退规则、逐场景数据和测量方式](validation/T4-GL8.md)。
+分配昇腾卡后，支持的评测与自进化入口默认优先使用 T4。MuJoCo 默认 Gouraud 着色与 GL8 覆盖规则。视口量化使三角形额外覆盖像素时，Gouraud 着色会归一化插值权重，避免纹理采样越过边缘。使用前需重新构建包括 `SapienBatchPbrShade` 在内的算子。`STEWARD_MUJOCO_COVERAGE=legacy` 可恢复旧投影。详见[版本与 PR 对照、回退规则、逐场景数据和测量方式](validation/T4-GL8.md)。
 
 ## T2 贴图白模渲染（`npu_tex`）
 

@@ -134,7 +134,7 @@ progress.
 
 ## T4 selection and evaluation
 
-Supported benchmark and RSI launchers prefer T4 with an assigned Ascend card. MuJoCo uses Gouraud shading and GL8 coverage by default. Rebuild the operators first. Set `STEWARD_MUJOCO_COVERAGE=legacy` for the previous projection. See [version history, recovery and measurements](validation/T4-GL8.md).
+Supported benchmark and RSI launchers prefer T4 with an assigned Ascend card. MuJoCo uses Gouraud shading and GL8 coverage by default. When viewport rounding brings a pixel into a triangle, Gouraud shading normalizes the interpolation weights to keep texture samples on the edge. Rebuild the operators, including `SapienBatchPbrShade`, before use. Set `STEWARD_MUJOCO_COVERAGE=legacy` for the previous projection. See [version history, recovery and measurements](validation/T4-GL8.md).
 
 ## T2 texture renderer (`npu_tex`)
 
