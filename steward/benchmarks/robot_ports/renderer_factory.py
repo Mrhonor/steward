@@ -1,6 +1,6 @@
 """Shared renderer selection and loading for benchmark robot ports.
 
-Controlled by ``STEWARD_BENCH_RENDERER`` (default ``"native"``):
+Port scripts resolve auto before importing the simulator. The factory accepts these resolved modes:
   - ``native``: the benchmark environment's built-in renderer (official-comparable).
   - ``npu_tex`` (alias ``t2``): textured clay NPU renderer (``steward_npu.renderer_tex.TexNpuRenderer``),
     in-process when MuJoCo >= 3 and importable (unless ``STEWARD_RENDER_SIDECAR=1`` or ``LB_SIDE_PY`` is set),
@@ -43,6 +43,40 @@ _ALIASES = {
     "torch_lit": ("tex_lit", "tex_lit"),
     "torch_render": ("torch_render", "torch_render"),
 }
+
+
+def record_cpu_recovery(exc: Exception) -> None:
+    """Keep a late CPU switch visible even when the simulator exits before its next score dump."""
+    marker = os.getenv("STEWARD_RENDER_FAILURE_FILE")
+    if marker:
+        with open(marker, "w", encoding="utf-8") as out:
+            out.write(type(exc).__name__ + "\n")
+
+
+def configure_port(group: str) -> None:
+    """Resolve a directly launched port once, before importing a simulator or GL."""
+    if os.getenv("STEWARD_RENDER_REQUESTED"):
+        return  # A launcher already selected the backend and configured recovery.
+    import runpy
+    from pathlib import Path
+
+    requested = os.getenv("STEWARD_BENCH_RENDERER") or "auto"
+    root = Path(__file__).resolve().parents[2]
+    policy = root / "src/steward/render_policy.py"
+    if policy.is_file():
+        configure = runpy.run_path(str(policy))["configure"]
+    else:
+        # A standalone adapter bundle may have neither the checkout nor the Python SDK.
+        try:
+            from steward.render_policy import configure
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("steward", "steward.render_policy"):
+                raise
+            if requested == "auto":
+                warnings.warn("No Steward render policy installed, using native rendering", RuntimeWarning)
+                os.environ["STEWARD_BENCH_RENDERER"] = "native"
+            return
+    configure(group, requested, os.environ, root.parent)
 
 
 def parse_renderer(value: str | None = None) -> tuple[str, str]:
@@ -549,6 +583,7 @@ class RecoveringCameras:
         if os.getenv("MUJOCO_GL") != "osmesa":
             raise RuntimeError("CPU fallback requires MUJOCO_GL=osmesa before startup") from exc
         warnings.warn(f"T4 failed ({exc}), switching to CPU MuJoCo", RuntimeWarning)
+        record_cpu_recovery(exc)
         self.backend = InProcessMjCameras(self.port, mujoco.Renderer, **self.options)
         self.info.update(mode="cpu", requested="t4", fallback=type(exc).__name__, t4_captures=previous)
 

@@ -29,7 +29,7 @@ Environment variables (defaults in brackets):
   RT_CPU_SHADOWS         with RT_CPU_SHADER: 0 disables light shadow maps for faster CPU raster [1]
   RT_WARMUP_CAPTURE      1 = warm up one initial camera capture before serving HTTP [1]
   RT_SEED_INSTRUCTION    1 = seed Python random with task:key for reproducible instruction selection [1]
-  STEWARD_BENCH_RENDERER native | npu_tex | tex_lit | t3_pre93 | t4 | torch_render | module:factory [native]
+  STEWARD_BENCH_RENDERER auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | t3_pre93 | torch_render | module:factory [auto]
   RT_POST_NET_CKPT       optional RoboTwin post-net checkpoint for tex_lit (with ASCENDSIM_ROOT) [unset]
 
 Usage:
@@ -720,6 +720,10 @@ class RoboTwinPort:
         if self.cams:
             self.cams.close()
         warnings.warn(f"T4 failed ({exc}), switching to CPU SAPIEN", RuntimeWarning)
+        if os.getenv("STEWARD_RENDER_FAILURE_FILE"):
+            from renderer_factory import record_cpu_recovery
+
+            record_cpu_recovery(exc)
         self.cams = OfficialCameras(self.env, list(self.camera_ids))
         self.renderer_mode = "cpu"
         self.renderer_info = self.cams.info
@@ -1158,4 +1162,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    from renderer_factory import configure_port
+
+    configure_port("robotwin")
     main()

@@ -20,6 +20,7 @@ VENVS = Path(os.environ.get("STEWARD_VENVS", ROOT / "venvs")).expanduser().resol
 sys.path[:0] = [str(ROOT), str(SRC / "src")]
 import validation_cases as cases
 from steward import benchmark
+from steward.render_policy import VERSIONS, configure
 
 def save(f,v):
     tmp=f.with_suffix('.'+uuid.uuid4().hex)
@@ -43,13 +44,13 @@ def _validation(g, i):
     params = benchmark._parameters(row, [f"seed={cases.KITCHENS[i]}"] if g == "robocasa" else [])
     spec = scenes[g]
     body = spec.get("suite_bodies", {}).get(params.get("suite"), spec["body"])
-    row.update(params=params, mode="agent", renderer="npu_tex", group=g,
+    row.update(params=params, mode="agent", group=g,
                body=body, task=cases.CASES[g][i])
     cases.check_selection(g, i, row)
     return spec, row
 
 
-def select(g, i):
+def select(g, i, card=None, renderer=None):
     if os.environ.get("STEWARD_AGENT_SPLIT", "validation") != "validation":
         raise ValueError("Only pinned validation cases are supported")
     spec, row = _validation(g, i)
@@ -60,7 +61,22 @@ def select(g, i):
     if g == "libero" and (VENVS / "LIBERO-master").is_dir():
         env["PYTHONPATH"] = str(VENVS / "LIBERO-master")
         env["LIBERO_CONFIG_PATH"] = str(VENVS / "config-libero")
-    env.update(STEWARD_BODY=row["body"], STEWARD_BENCH_RENDERER="npu_tex")
+    requested = renderer or os.getenv("STEWARD_BENCH_RENDERER", "auto")
+    row["renderer_requested"] = requested
+    env["STEWARD_BODY"] = row["body"]
+    if card is not None:
+        env["NPU_DEVICE"] = str(card)
+        row["renderer"] = configure(g, requested, env, SRC.parent)
+        # The asset catalog may still contain adapters from before the T4 changes.
+        for pos, arg in enumerate(argv):
+            if arg.startswith("adapters/benchmarks/") and arg.endswith(".py"):
+                script = SRC / arg.removeprefix("adapters/")
+                if not script.is_file():
+                    raise FileNotFoundError(script)
+                argv[pos] = str(script)
+                break
+        else:
+            raise ValueError(f"Missing checkout adapter for {g}")
     return row, argv, env
 
 
@@ -74,15 +90,17 @@ def _revision():
         return "unversioned"
 
 
-def start(d, g, i, card, port):
-    row, args, env = select(g, i)
+def start(d, g, i, card, port, renderer=None):
+    row, args, env = select(g, i, card, renderer)
     d = Path(d).resolve()
     excluded = {"PYTHONPATH", "STEWARD_EVAL_FD", "BRIDGE_EVAL_FD", "DSH_HOME", "STEWARD_AGENT_ENV"}
     env0 = {k: v for k, v in os.environ.items()
             if not k.startswith(("RSI_", "STEWARD_RSI_", "DEEPSEEK_", "OPENAI_"))
             and k not in excluded
             and not any(x in k.upper() for x in ("KEY", "PASSWORD", "TOKEN", "SECRET"))}
+    env0.pop("STEWARD_RENDER_FALLBACK", None)
     env0.update(env)
+    env0["STEWARD_RENDER_FAILURE_FILE"] = str(d / "renderer-failure.txt")
     env0.update(STEWARD_SOURCE=str(SRC), PYTHONDONTWRITEBYTECODE="1", OPENBLAS_NUM_THREADS="1",
                 MKL_NUM_THREADS="1", OMP_NUM_THREADS="1", NUMBA_CACHE_DIR=str(d / "numba"))
     (d / "port").mkdir()
@@ -95,6 +113,30 @@ def start(d, g, i, card, port):
                              stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
     (d / "port.pid").write_text(str(p.pid))
     return p
+
+
+def npu_records(d, device, group):
+    """Reject fallback, mixed, or mislabelled frames in NPU-only trials."""
+    if (d / "renderer-failure.txt").exists():
+        raise ValueError("CPU fallback invalidates a pure NPU run")
+    mode = read(d / "selector.json")["renderer"]
+    if mode not in ("npu_tex", "t4"):
+        raise ValueError(f"No NPU audit for {mode}")
+    path = d / "npu_frames.jsonl"
+    if not path.exists():
+        return []
+    records = [json.loads(line) for line in path.read_bytes().splitlines()]
+    if any(
+        r.get("card") != device
+        or r.get("backend") != mode
+        or (mode == "t4" and r.get("operator") != "SapienBatchPbrShade")
+        or r.get("group") != group
+        or r.get("device") != "npu:0"
+        or not r.get("batch")
+        for r in records
+    ):
+        raise ValueError("Wrong renderer, group or card in NPU audit")
+    return records
 
 
 def stop(p):
@@ -144,12 +186,13 @@ def main():
     parser.add_argument("card", type=int)
     parser.add_argument("port", type=int)
     parser.add_argument("tag")
+    parser.add_argument("--renderer", choices=VERSIONS)
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.tag):
         parser.error("Use an alphanumeric tag, optionally with hyphens and underscores")
     d = ROOT / "preflight" / args.tag
     d.mkdir(parents=True, exist_ok=False)
-    proc = start(d, args.group, args.index, args.card, args.port)
+    proc = start(d, args.group, args.index, args.card, args.port, args.renderer)
     try:
         data = ready(d, proc, args.port)
         save(d / "identity.json", data)
@@ -161,10 +204,13 @@ def main():
         if not raw:
             raise RuntimeError("Empty RGB-D response")
         (d / "sensor.npz").write_bytes(raw)
-        evidence = [json.loads(line) for line in (d / "npu_frames.jsonl").read_text().splitlines()]
-        if not evidence or any(r["card"] != args.card or r["device"] != "npu:0" for r in evidence):
-            raise RuntimeError("Missing or inconsistent NPU rendering evidence")
-        print("NPU RGBD PASS", cam, len(raw), "bytes")
+        mode = read(d / "selector.json")["renderer"]
+        if mode in ("npu_tex", "t4"):
+            if not npu_records(d, args.card, args.group):
+                raise RuntimeError("Missing NPU rendering evidence")
+            print("NPU RGBD PASS", mode, cam, len(raw), "bytes")
+        else:
+            print("RGBD response received", mode, cam, len(raw), "bytes (no NPU audit)")
     finally:
         stop(proc)
 

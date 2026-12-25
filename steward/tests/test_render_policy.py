@@ -45,7 +45,9 @@ def test_auto_robotwin_pins_lavapipe_before_import(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="OSMesa is a Linux backend")
-def test_auto_recovers_live_rgbd_once_and_pinned_failure_propagates(monkeypatch):
+def test_auto_recovers_live_rgbd_once_and_pinned_failure_propagates(monkeypatch, tmp_path):
+    marker = tmp_path / "renderer-failure.txt"
+    monkeypatch.setenv("STEWARD_RENDER_FAILURE_FILE", str(marker))
     import mujoco
 
     monkeypatch.syspath_prepend(str(ROOT / "steward/benchmarks/robot_ports"))
@@ -70,6 +72,7 @@ def test_auto_recovers_live_rgbd_once_and_pinned_failure_propagates(monkeypatch)
         assert depth[32, 32] == pytest.approx(.8, abs=.01)
         assert rf.effective_renderer(port) == "cpu" and port.renderer.info["t4_captures"] == 3
         np.testing.assert_array_equal(rf.render_step_camera(port, "cam")[1], depth)
+        assert marker.read_text().strip() == "RuntimeError"
         broken.close.assert_called_once()
         broken.render.assert_called_once()
     finally:
@@ -108,6 +111,8 @@ def test_robotwin_recovers_one_capture_and_marks_the_report(monkeypatch, tmp_pat
     monkeypatch.syspath_prepend(str(ROOT / "steward/benchmarks/robot_ports"))
     import robotwin_port as rt
 
+    marker = tmp_path / "renderer-failure.txt"
+    monkeypatch.setenv("STEWARD_RENDER_FAILURE_FILE", str(marker))
     port = object.__new__(rt.RoboTwinPort)
     port.steps = port.n_commands = 0
     port.renderer_mode = "t4"
@@ -123,6 +128,7 @@ def test_robotwin_recovers_one_capture_and_marks_the_report(monkeypatch, tmp_pat
     monkeypatch.setenv("STEWARD_RENDER_FALLBACK", "cpu")
     with pytest.warns(RuntimeWarning, match="CPU SAPIEN"):
         assert port.capture() is cpu.capture.return_value
+    assert marker.read_text().strip() == "RuntimeError"
     camera.close.assert_called_once()
     assert port.renderer_info["t4_captures"] == 3
     assert port.renderer_mode == "cpu"

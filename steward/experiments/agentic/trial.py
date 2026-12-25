@@ -1,6 +1,6 @@
 """Run a Bridge or Universal Lite episode with independent port scoring."""
 
-from port96 import ROOT, SRC, read, save, start, stop, ready
+from port96 import ROOT, SRC, read, save, start, stop, ready, npu_records
 from steward_rsi.bench_driver import _classify_port_end, INFRA_END_REASONS
 import os, sys, threading, subprocess, json, time, shutil, socket, hashlib, traceback, re, collections
 from http.server import ThreadingHTTPServer
@@ -209,23 +209,6 @@ def precheck(d, port, device, group):
         raise ValueError("No NPU precheck evidence")
 
 
-def npu_records(d, device, group):
-    path = d / "npu_frames.jsonl"
-    if not path.exists():
-        return []
-    records = [json.loads(line) for line in path.read_bytes().splitlines()]
-    if any(
-        r.get("card") != device
-        or r.get("backend") != "npu_tex"
-        or r.get("group") != group
-        or r.get("device") != "npu:0"
-        or not r.get("batch")
-        for r in records
-    ):
-        raise ValueError("Wrong renderer, group or card in NPU audit")
-    return records
-
-
 def evidence(d, events, status, score, valid):
     calls = [e for e in events if e["type"] == "tool_call"]
     finals = [e for e in events if e["type"] == "final"]
@@ -308,6 +291,8 @@ def episode(g, i, device, p, tag):
         credential()
         sim = start(d, g, i, device, p)
         selector = read(d / "selector.json")
+        if selector["renderer"] not in ("npu_tex", "t4"):
+            raise ValueError("This experiment requires audited T2 or T4 rendering")
         ident = ready(d, sim, p)
         save(d / "identity.json", ident)
         if selector["body"] != ident.get("embodiment"):

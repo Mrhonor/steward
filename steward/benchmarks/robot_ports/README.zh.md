@@ -24,7 +24,7 @@
 
 ## 运行方式
 
-当前检出的端口默认使用原生渲染。在 RoboTwin、ManiSkill3 或使用 MuJoCo 公共工厂的端口进程中设置 `STEWARD_BENCH_RENDERER=t4` 可请求 Ascend C 融合 PBR。CALVIN、ManiSkill2 和 SimplerEnv 会拒绝 T4。[评测与自进化入口](../../npu/validation/T4-GL8.md)在已分配昇腾卡的受支持端口优先使用 T4。显式指定版本时禁止自动切换到 CPU。
+直接启动端口脚本和 `planar_bridge.py` 时默认使用 `STEWARD_BENCH_RENDERER=auto`。分配单张 `NPU_DEVICE` 后，LIBERO（含 Plus 和 PRO）、RoboCasa、MetaWorld 和 RoboTwin 优先 T4。遇到可恢复的渲染错误时告警并切换到 CPU。其余基准在自动模式下使用原生渲染。在 RoboTwin、ManiSkill3 或使用 MuJoCo 公共工厂的端口进程中设置 `STEWARD_BENCH_RENDERER=t4` 可请求 Ascend C 融合 PBR。CALVIN、ManiSkill2 和 SimplerEnv 会拒绝 T4。[评测与自进化入口](../../npu/validation/T4-GL8.md)、三个八卡配置与 `launch_npu_8card.sh` 使用同一默认策略。显式指定版本时禁止自动切换到 CPU。RoboTwin 的 `t3` 固定使用 #93 前的着色器，`tex_lit` 沿用历史选择逻辑。
 
 MuJoCo T4 在进程内和子进程中均支持 ALOHA 和 MolmoSpaces 的外部相机位姿。MolmoSpaces 切换视角后沿用默认自由相机的头灯方向。工作进程配置一致时，T4Run 可在串行运行的 LIBERO、LIBERO-Plus、LIBERO-PRO、RoboCasa、MetaWorld、ALOHA、VLABench 和 MolmoSpaces 任务间复用进程。RSI 验证清单仍只包含 LIBERO、RoboCasa 和 RoboTwin。
 

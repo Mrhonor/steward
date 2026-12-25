@@ -16,10 +16,13 @@ WORLD = "steward_bot"
 def configure(group: str, requested: str, env: dict[str, str], repo: Path) -> str:
     """Set a child environment. Explicit versions fail closed, auto can recover on CPU."""
     card = env.get("NPU_DEVICE", os.getenv("NPU_DEVICE", ""))
+    group = group.replace("-", "_")
     mode = requested
     env.pop("STEWARD_RENDER_FALLBACK", None)
     if mode == "auto":
         if group not in AUTO_PORTS and group != WORLD:
+            if card:
+                warnings.warn(f"{group}: no automatic T4 path, using native rendering", RuntimeWarning)
             mode = "native"
         elif card.isdecimal():
             mode = "t4"

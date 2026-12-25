@@ -7,6 +7,7 @@ from dataclasses import replace
 from http.client import HTTPException
 import json
 import os
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -104,6 +105,10 @@ class BenchmarkConsole:
         scenario = group["splits"][split][index]["name"] if name == "steward" else name
         args = [sys.executable, "-m", "steward.cli", "--root", str(self.root), "up", "--scenario",
                 "bench:" + scenario, "--split", split, "--index", str(index), "--bench-mode", mode, "--api-port", "0"]
+        # Inherit the requested policy, not the backend resolved for the parent World.
+        requested = os.getenv("STEWARD_RENDER_REQUESTED") or os.getenv("STEWARD_BENCH_RENDERER")
+        if requested:
+            args.extend(["--renderer", "native" if mode == "smoke" else requested])
         if save:
             args.append("--save-trajectory")
         if save_failed:

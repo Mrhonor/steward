@@ -74,6 +74,21 @@ from urllib.parse import parse_qs, urlparse
 if os.environ.get("SIMPLER_ASSET_DIR"):
     os.environ["MS2_REAL2SIM_ASSET_DIR"] = os.environ["SIMPLER_ASSET_DIR"]
 
+if __name__ == "__main__" and not os.getenv("STEWARD_RENDER_REQUESTED"):
+    import sys
+
+    ports = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "robot_ports")
+    if os.path.isfile(os.path.join(ports, "renderer_factory.py")):
+        sys.path.insert(0, ports)
+        from renderer_factory import configure_port
+
+        configure_port("simplerenv")
+    elif os.getenv("STEWARD_BENCH_RENDERER") == "auto":
+        import warnings
+
+        warnings.warn("Standalone SimplerEnv uses native rendering", RuntimeWarning)
+        os.environ["STEWARD_BENCH_RENDERER"] = "native"
+
 import numpy as np
 import sapien.core as sapien
 from transforms3d.euler import euler2quat

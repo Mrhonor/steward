@@ -39,7 +39,7 @@ Environment (defaults in brackets):
   STEWARD_PROFILE_DIR [auto]              directory holding <id>.yaml; auto = the first
                                           ``steward/embodiments/generated`` or ``embodiments/generated``
                                           found walking up from this file
-  STEWARD_BENCH_RENDERER [native]         native | npu_tex | tex_lit | torch_render | module:factory
+  STEWARD_BENCH_RENDERER [auto]           auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | torch_render | module:factory
   STEWARD_EVAL_FD [unset]                 file descriptor of the evaluator pipe; unset = <out>/eval.json
   --replay DIR                            rebuild a recorded episode from DIR/{ep_meta.json,model.xml,state0.npy}, as
                                           RoboCasa's playback_dataset.reset_to does
@@ -57,7 +57,6 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-import mujoco
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,6 +64,12 @@ _ROBOT_PORTS = os.path.join(os.path.dirname(HERE), "robot_ports")
 if os.path.isdir(_ROBOT_PORTS) and _ROBOT_PORTS not in sys.path:
     sys.path.insert(0, _ROBOT_PORTS)
 import renderer_factory as rf  # noqa: E402
+
+if __name__ == "__main__":
+    rf.configure_port("robocasa")
+
+import mujoco  # noqa: E402
+
 SPLITS = ("pretrain", "target")  # RoboCasa's evaluation splits (docs/benchmarking/benchmarking_overview.md)
 
 

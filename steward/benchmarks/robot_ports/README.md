@@ -24,7 +24,7 @@ Success is the benchmark's own check after every step, written to `$STEWARD_EVAL
 
 ## Running
 
-The checked-out ports default to native rendering. Set `STEWARD_BENCH_RENDERER=t4` to request fused Ascend C PBR on RoboTwin, ManiSkill3 or a port using the MuJoCo factory. CALVIN, ManiSkill2 and SimplerEnv reject T4. This switch applies to the port process. The [benchmark and RSI launchers](../../npu/validation/T4-GL8.md) prefer T4 on assigned Ascend cards for supported ports. Pin a version to disallow CPU recovery.
+Direct port scripts and `planar_bridge.py` default to `STEWARD_BENCH_RENDERER=auto`. With one `NPU_DEVICE`, LIBERO (including Plus and PRO), RoboCasa, MetaWorld and RoboTwin prefer T4. A handled T4 failure emits a warning and switches to CPU rendering. Other groups stay native in auto mode. Set `STEWARD_BENCH_RENDERER=t4` to request fused Ascend C PBR on RoboTwin, ManiSkill3 or a port using the MuJoCo factory. CALVIN, ManiSkill2 and SimplerEnv reject T4. The [benchmark and RSI launchers](../../npu/validation/T4-GL8.md), the three eight-card profiles and `launch_npu_8card.sh` share the default. Pin a version to disallow CPU recovery. On RoboTwin, `t3` selects the pre-#93 shader and `tex_lit` keeps legacy shader selection.
 
 LIBERO (including Plus and PRO) and RoboCasa reuse each T4 camera's RGB and depth at the same simulation step, time and resolution. RoboCasa counts idle simulation steps here. The ports rebuild sensor headers on every request and apply LIBERO-Plus noise after the cache. In renderer diagnostics, `captures` counts renders and `cache_hits` counts reused frames.
 
