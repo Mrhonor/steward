@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{% if active %}<meta http-equiv="refresh" content="30">{% endif %}
+<title>{{ repo }} · {{ job.sha[:10] }} · CI 报告</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; color: #203649; background: #f1f5f7; font: 16px/1.6 system-ui, "Microsoft YaHei", sans-serif; font-variant-numeric: tabular-nums }
+header { background: #112f44; color: white; padding: 26px max(4vw, (100% - 1120px) / 2) }
+header a { color: #b3efdb }
+header p { color: #c3d5e0; margin: 0 }
+h1 { font-size: clamp(23px, 4vw, 32px); margin: 4px 0 }
+main { width: min(1120px, 94%); margin: 22px auto }
+section { border: 1px solid #d9e3e7; border-radius: 14px; background: white; padding: clamp(14px, 3vw, 28px); margin-bottom: 18px; scroll-margin: 15px }
+a { color: #006956; text-underline-offset: 3px }
+h2 { font-size: 20px; line-height: 1.35; margin: 0 }
+p { margin: 10px 0; overflow-wrap: anywhere }
+.flex, form { display: flex; align-items: center; flex-wrap: wrap; gap: 12px }
+.flex { justify-content: space-between }
+.muted, form { color: #516979; font-size: 14px }
+.tag { display: inline-block; font-size: 13px; font-weight: 650; padding: 3px 9px; border-radius: 6px; color: #235276; background: #e6f1fa; white-space: nowrap }
+.success, .passed { background: #ddf6ec; color: #05654e }
+.error { background: #ffe8e7; color: #9f2435 }
+.failure, .incomplete { background: #fff1d6; color: #80510d }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 18px 0 10px }
+.stats div { border-radius: 9px; border: 1px solid #e0e7ec; background: #f7f9fb; padding: 12px 16px }
+.stats div:first-child { background: #e8f4f2; border-color: #d4e8e4 }
+.stats b { display: block; font-size: 24px }
+progress { accent-color: #007b64; height: 8px; width: 100%; display: block; margin: 8px 0 }
+.suites { display: flex; flex-wrap: wrap; gap: 8px 22px; background: #f0f6f7; padding: 12px 16px; border-radius: 9px; margin: 13px 0 }
+form { border-top: 1px solid #e0e7ec; margin: 18px 0 12px; padding-top: 18px }
+select, button { font: inherit; color: #203649; background: white; border: 1px solid #afc0cb; border-radius: 6px; padding: 7px 11px; cursor: pointer }
+button { background: #076859; color: white; border-color: #076859 }
+.scroll { overflow-x: auto }
+table { border-collapse: collapse; width: 100%; text-align: left; font-size: 14px }
+th, td { border-bottom: 1px solid #e2e9ed; white-space: nowrap; padding: 10px }
+td:nth-child(n+5), th:nth-child(n+5) { text-align: right }
+th { background: #eef3f6; color: #3f5c70; font-weight: 600 }
+tr:hover td { background: #f5faf9 }
+@media(max-width: 760px) {
+  .stats { grid-template-columns: repeat(2, 1fr); gap: 8px }
+  .stats div { padding: 10px }
+  .stats b { font-size: 20px }
+  form { gap: 8px }
+}
+</style>
+</head>
+{% set labels = {'queued':'排队中', 'running':'运行中', 'success':'通过', 'failure':'未通过', 'error':'执行异常'} %}
+{% macro metric(value) %}{{ value if value is number else '—' }}{% endmacro %}
+{% macro score(name, result) %}
+<div>{{ name }}<b>{{ result.passed }} / {{ result.total }}</b>
+<progress max="{{ result.total }}" value="{{ result.passed }}"></progress>
+<span class="muted">{% if result.done == result.total %}成功率 {{ '%.1f'|format(result.passed * 100 / result.total) }}%{% else %}已返回 {{ result.done }} 项{% endif %}</span></div>
+{% endmacro %}
+<body>
+<header>
+<div class="flex"><strong>{{ repo }}</strong>{% if active %}<span>每 30 秒自动刷新</span>{% endif %}</div>
+<h1>{% if job.pr %}PR #{{ job.pr }}{% else %}提交{% endif %} · CI 报告</h1>
+<p>提交 <a href="https://github.com/{{ repo }}/commit/{{ job.sha }}">{{ job.sha[:12] }}</a>　任务 {{ job.id[:12] }}</p>
+</header>
+<main>
+<section>
+<div class="flex"><h2>steward checks passed</h2><span class="tag {{ job.state }}">合并必需 · {{ labels[job.state] }}</span></div>
+{% if job.counts %}
+<p><strong>{{ job.counts.values()|sum }} 项测试通过</strong>，MuJoCo EGL 渲染检查通过。</p>
+<div class="suites">
+{% for key, name in [('usd','USD'),('sam','实时 SAM'),('core','其他核心'),('toy','Toy'),('texture','纹理')] %}
+<span>{{ name }}　<b>{{ job.counts[key] }}</b></span>
+{% endfor %}
+</div>
+{% else %}<p>{{ job.summary }}</p>{% endif %}
+<a class="muted" href="{{ raw }}?format=json">必需检查 JSON</a>
+</section>
+{% if job.ext_state %}
+<section id="extensions">
+<div class="flex"><h2>Steward extensions</h2><span class="tag {{ job.ext_state }}">不阻塞合并 · {{ labels[job.ext_state] }}</span></div>
+<p class="muted">v2 验证集　·　universal　·　已返回 {{ stats.done }}/{{ stats.total }} 项　·　<a href="{{ raw }}/extensions?format=json">扩展 JSON</a></p>
+{% if stats.done < stats.total %}<p>{{ job.ext_summary }}</p>{% endif %}
+<div class="stats">
+{{ score("合计", stats) }}
+{% for group in stats.scores %}{{ score(group.name, group) }}{% endfor %}
+</div>
+<p>通过 <b>{{ stats.passed }}</b> 项，未完成 <b>{{ stats.incomplete }}</b> 项，异常 <b>{{ stats.errors }}</b> 项。</p>
+<p class="muted">{% for provider in stats.usage %}{{ provider.name }} 响应 {{ metric(provider.total) }} 次（{{ provider.recorded }} 项有记录）{% if not loop.last %}　·　{% endif %}{% endfor %}</p>
+<form method="get" action="#extensions">
+<label>数据集 <select name="benchmark"><option value="">全部</option>
+{% for key, name in benchmarks.items() %}<option value="{{ key }}"{% if benchmark == key %} selected{% endif %}>{{ name }}</option>{% endfor %}
+</select></label>
+<label>结果 <select name="outcome"><option value="">全部</option>
+{% for key, name in outcomes.items() %}<option value="{{ key }}"{% if outcome == key %} selected{% endif %}>{{ name }}</option>{% endfor %}
+</select></label>
+<button type="submit">筛选</button><a href="?benchmark=&amp;outcome=#extensions">清除筛选</a>
+<span>显示 {{ rows|length }} / {{ stats.done }} 项</span>
+</form>
+<div class="scroll">
+<table>
+<thead><tr><th>数据集</th><th>索引</th><th>任务</th><th>结果</th><th>步数 / 上限</th><th>DeepSeek</th><th>SAM</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.dataset }}</td><td>{{ row.index }}</td>
+<td>{{ row.task }}{% if row.seed is defined %}<br><span class="muted">种子 {{ row.seed }}</span>{% endif %}</td>
+<td><span class="tag {{ row.kind }}">{{ row.reason }}</span></td>
+<td>{{ metric(row.steps) }} / {{ metric(row.limit) }}</td><td>{{ metric(row.deepseek) }}</td><td>{{ metric(row.sam) }}</td></tr>
+{% else %}<tr><td colspan="7">暂无符合条件的结果。</td></tr>{% endfor %}
+</tbody>
+</table>
+</div>
+<p class="muted">索引从 0 开始。最后两列是成功响应次数，破折号表示未采集。筛选仅影响表格。</p>
+</section>
+{% endif %}
+</main>
+</body>
+</html>

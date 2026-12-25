@@ -1,0 +1,26 @@
+#!/usr/local/bin/python3 -I
+"""Bridge the reviewed renderer's binary stdin/stdout to its private host socket."""
+import os
+import socket
+import sys
+import threading
+
+with socket.socket(socket.AF_UNIX) as channel:
+    channel.connect(os.path.join(os.environ["T2_RUN"], "t2.sock"))
+
+    def send():
+        try:
+            while data := os.read(0, 131072):
+                channel.sendall(data)
+        except OSError as exc:
+            print(f"T2 upload stopped: {exc}", file=sys.stderr)
+        finally:
+            try:
+                channel.shutdown(socket.SHUT_WR)
+            except OSError as exc:
+                print(f"T2 shutdown: {exc}", file=sys.stderr)
+
+    threading.Thread(target=send, daemon=True).start()
+    while chunk := channel.recv(131072):
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
