@@ -138,6 +138,7 @@ class GarmentView:
         self.mesh.vertices[:] = vertices
         _replace_vertices(self.view.renderer.scene, self.mesh, CHUNK_SIZE)
         self.view.shader.update_garment(self.mesh)
+        self.view.shader.fabric_light.update(self.view.renderer.scene["V"][:len(vertices)])
         self.view.previous = None
         self.frames = frames
         self.updates += 1

@@ -28,10 +28,12 @@ def topology(vertices, faces):
     if len(x) > CAPACITY:
         raise ValueError(f"Cloth has {len(x)} particles, maximum {CAPACITY}")
     edges, bend = {}, []
+    incident = [[] for _ in x]
     for i, j, k in mapping[faces]:
         if i == j or j == k or k == i:
             raise ValueError("Degenerate triangle after welding garment seams")
         for a, b, opposite in ((i, j, k), (j, k, i), (k, i, j)):
+            incident[a].extend((b, opposite))
             key = min(a, b), max(a, b)
             if key in edges:
                 if edges[key] != opposite:
@@ -39,7 +41,7 @@ def topology(vertices, faces):
             else:
                 edges[key] = opposite
     neighbours = [[] for _ in x]
-    model = np.zeros((len(x), 3 + 2 * SPRINGS), dtype=np.float32)
+    model = np.zeros((len(x), 4 + 4 * SPRINGS), dtype=np.float32)
     # Each vertex owns a third of every incident triangle in the unloaded shirt.
     a, b, c = points[faces].transpose(1, 0, 2)
     share = np.linalg.norm(np.cross(b-a, c-a), axis=1)/6
@@ -56,6 +58,11 @@ def topology(vertices, faces):
         raise ValueError("Isolated particle or unsupported garment spring count")
     for i, row in enumerate(neighbours):
         model[i, 2:2+len(row)] = row
+        start = 2 + 2*SPRINGS
+        if len(incident[i]) > 2*SPRINGS:
+            raise ValueError("Too many incident cloth triangles")
+        model[i, start] = len(incident[i])//2
+        model[i, start+1:start+1+len(incident[i])] = incident[i]
     return x, mapping, model
 
 
@@ -84,6 +91,8 @@ def coefficients(layout, pads=None):
     else:
         if np.shape(pads) != (7,) or not np.isfinite(pads).all() or min(pads[4:]) <= 0:
             raise ValueError("Expected seven X5 pad values with positive half-extents")
+        if not 0 < diameter < 2*system["rest_offset"] < .034:
+            raise ValueError("Expected solid rest offset below the wall rest offset and both below 17 mm")
         # Count a single particle diameter of overhang at the edge of the pad.
         area = (2*pads[4]+diameter)*(2*pads[5]+diameter)
         thickness_per_area = diameter / area
@@ -92,7 +101,7 @@ def coefficients(layout, pads=None):
         material["friction"], 2 * system["solid_rest_offset"],
         material["friction"] * material["particle_friction_scale"], force * DT**2 / mass / (32 // SPLIT),
         mass / (garment["stretch_stiffness"] * DT**2), mass / (garment["bend_stiffness"] * DT**2),
-        1.95, .48, system["rest_offset"], thickness_per_area, *pads,
+        1.95, .48, system["rest_offset"], thickness_per_area, *pads, garment["bend_stiffness"],
     ], dtype=np.float32)
     if not np.isfinite(values).all() or min(values[[4, 6, 8, 9, 10, 13]]) <= 0:
         raise ValueError("Invalid garment simulation parameters")
@@ -110,7 +119,7 @@ class NpuCloth:
             raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
         self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
         try:
-            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v2
+            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v3
         except AttributeError as exc:
             raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3
@@ -119,7 +128,7 @@ class NpuCloth:
         x, self.mapping, model = topology(mesh.vertices, mesh.faces)
         self.n = len(x)
         self.stride = (self.n + 31) // 32 * 32
-        state = np.zeros(self.stride * 24, np.float32)
+        state = np.zeros(self.stride * 30, np.float32)
         state[:3*self.n] = x.ravel()
         self.data = torch.from_numpy(state).to(device)
         self.scratch = torch.empty((self.stride, SCRATCH), dtype=torch.float32, device=device)
@@ -131,7 +140,7 @@ class NpuCloth:
         self.vertices = x[self.mapping]
 
     def advance(self, motion):
-        """Advance 40 ms using device-side flange transforms and physical half openings."""
+        """Advance 40 ms using device-side flange transforms and unloaded pad coordinates."""
         if motion.shape != (10*SPLIT+1, 2, 16):
             raise ValueError("Expected a full X5 control interval, including its initial pose")
         self._launch(motion, 10*SPLIT)
@@ -193,7 +202,7 @@ class NpuCloth:
     def evidence(self):
         return dict(device=str(self.device), kernel_sha256=self.digest, particles=self.n,
                     microsteps=self.steps * 10 * SPLIT, microstep_s=DT, iterations=32//SPLIT,
-                    grasp_particles=list(self.counts), grip_model="volume-limited-pad-attachment")
+                    grasp_particles=list(self.counts), grip_model="compressible-pad-contact")
 
     def close(self):
         self.data = self.params = self.model = self.scratch = self.feedback = None

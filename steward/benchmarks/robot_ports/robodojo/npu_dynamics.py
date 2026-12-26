@@ -89,7 +89,7 @@ class NpuWorld:
         self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
         try:
             library = ctypes.CDLL(str(path))
-            self.kernel = library.advance_x5_fold_v2 if garment else library.advance_x5_v4
+            self.kernel = library.advance_x5_fold_v3 if garment else library.advance_x5_v4
         except AttributeError as exc:
             raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*4 + ([ctypes.c_void_p]*3 + [ctypes.c_int] if garment else [])

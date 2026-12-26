@@ -11,7 +11,7 @@ pytest.importorskip("cv2")
 
 import npu_garment as garment
 from npu_normals import LinkNormals
-from npu_surface import HandOcclusion, StudioShader, _attributes
+from npu_surface import GarmentReflection, HandOcclusion, StudioShader, _attributes
 from port import Rig
 
 
@@ -121,7 +121,8 @@ def test_garment_uses_home_order_and_per_capture_optics(monkeypatch):
     monkeypatch.setattr(garment, "stand_meshes", lambda path, scale: {})
     scene = dict(V=torch.zeros(6, 3), Fg=torch.arange(6).reshape(-1, 3), cc=torch.zeros(1, 3), cr=torch.zeros(1))
     backend = SimpleNamespace(renderer=SimpleNamespace(scene=scene), previous=np.eye(4),
-                              shader=SimpleNamespace(update_garment=lambda mesh: None),
+                              shader=SimpleNamespace(update_garment=lambda mesh: None,
+                                                     fabric_light=SimpleNamespace(update=lambda vertices: None)),
                               render=lambda frames, camera, spec: (camera, spec["K"]),
                               evidence=lambda: {}, close=lambda: setattr(backend, "renderer", None))
     monkeypatch.setattr(garment, "NpuView", lambda *args: backend)
@@ -158,6 +159,7 @@ def test_garment_uses_home_order_and_per_capture_optics(monkeypatch):
     with pytest.raises(RuntimeError, match="closed"):
         view.update(mesh.vertices, home)
 
+
 def test_hand_shadow_follows_the_nearest_palm_and_fingertip_in_world_space():
     # Both hands share one pose. Coincident disks must contribute only once.
     xyz = torch.tensor([[0., 0., 0.], [0., .02, 0.], [0., 1., 0.]])
@@ -172,3 +174,33 @@ def test_hand_shadow_follows_the_nearest_palm_and_fingertip_in_world_space():
     assert shade.visibility(poses, xyz)[1, 0] == 0
     poses[:, 1, 3] += .01
     assert shade.visibility(poses, xyz)[0, 0] > 0
+
+
+def test_finger_reflections_use_nearby_fabric_and_leave_other_surfaces_alone():
+    mesh = SimpleNamespace(vertices=np.zeros((2, 3), np.float32),
+                           texture=np.full((4, 4, 3), [100, 180, 254], np.uint8))
+    light = GarmentReflection({"target": mesh, "L_link7": mesh, "R_link8": mesh, "table": mesh}, "cpu")
+    grid = light.distance2.reshape(light.size)
+    i, j, k = (-light.origin/light.pitch).round().long()
+    assert grid[i, j, k] == 0
+    for distance in (1, 2):
+        expected = (distance*light.pitch)**2
+        torch.testing.assert_close(grid[i+distance, j-distance, k+distance], expected)
+    assert grid[i, j, k+3] >= 1
+    owner = torch.arange(4, dtype=torch.int32).repeat(32, 8)
+    xyz = torch.zeros((32, 32, 3))
+    rays = torch.zeros_like(xyz)
+    rays[..., 0] = 1.
+    raw = torch.full_like(xyz, .04)
+
+    def sample():
+        return light.shade(owner, xyz, rays, raw, torch.full_like(xyz, .04), torch.full((32, 32, 1), .8))
+
+    near = sample()
+    torch.testing.assert_close(near[:, [0, 3]], raw[:, [0, 3]])
+    assert (near[:, 1:3, 2] > near[:, 1:3, 0]).all()
+    light.update(torch.ones(2, 3))
+    far = sample()
+    assert (near[:, 1:3, 2] > far[:, 1:3, 2]).all()
+    with pytest.raises(ValueError, match="FP32"):
+        light.update(torch.zeros(3, 3, dtype=torch.float16))

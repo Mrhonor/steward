@@ -104,6 +104,74 @@ class HandOcclusion:
         return ((palm / (palm + 1)) * (finger / (finger + 1)))[..., None]
 
 
+class GarmentReflection:
+    """Build a field in world space once per deformation and probe along reflected rays."""
+
+    def __init__(self, meshes, device):
+        mesh = meshes["target"]
+        self.is_pad = torch.tensor([k in {'L_link7', 'L_link8', 'R_link7', 'R_link8'} for k in meshes],
+                                   device=device, dtype=torch.float32)
+        # Rough interreflection uses the average albedo of the two-sided material.
+        color = np.mean((mesh.texture.astype(np.float32) / 255.) ** 2.2, axis=(0, 1), dtype=np.float64)
+        self.bounce = torch.as_tensor(color**2, dtype=torch.float32, device=device)
+        self.probes = torch.tensor([.014, .034, .066, .12, .21, .34], device=device, dtype=torch.float32)
+        self.scale2 = (.008 + .18 * self.probes).square()
+        self.envelope = .18**2 / (.18**2 + self.probes.square())
+        self.size = (96, 96, 48)
+        nx, ny, nz = self.size
+        self.upper = torch.tensor([nx-1, ny-1, nz-1], dtype=torch.float32, device=device)
+        self.strides = torch.tensor([ny*nz, nz, 1], dtype=torch.float32, device=device)
+        self.update(torch.as_tensor(mesh.vertices, dtype=torch.float32, device=device))
+
+    @staticmethod
+    def _dilate(mask):
+        # One Chebyshev cell in 3D, using two separable device pooling passes.
+        yz = F.max_pool2d(mask, 3, 1, 1)
+        xz = F.max_pool2d(yz.transpose(1, 2).contiguous(), (3, 1), 1, (1, 0))
+        return xz.transpose(1, 2)
+
+    @torch.no_grad()
+    def update(self, vertices):
+        """Use the device-side world positions already uploaded for T2 rasterization."""
+        if vertices.device != self.probes.device or vertices.dtype != torch.float32:
+            raise ValueError("Expected FP32 garment vertices on the rendering device")
+        lo, hi = vertices.amin(0), vertices.amax(0)
+        self.pitch = ((hi - lo + .060) / self.upper).amax().clamp_min(.008)
+        self.origin = lo - .030
+        pos = ((vertices - self.origin) / self.pitch).round()
+        index = (torch.minimum(pos.clamp_min(0.), self.upper) * self.strides).sum(-1).long()
+        filled = vertices.new_zeros((1, *self.size))
+        filled.view(-1).scatter_(0, index, 1.)
+        first = self._dilate(filled)
+        second = self._dilate(first)
+        # Squared distances are 0, 1 or 4 grid units. Unreached cells never reflect.
+        steps2 = (1 - filled) + 3 * (1 - first)
+        self.distance2 = (steps2 * self.pitch.square() + (1 - second)).reshape(-1)
+
+    def shade(self, owner, xyz, reflection, linear, f0, metal):
+        # A broad metal lobe needs only a half-resolution visibility estimate.
+        start = xyz[::2, ::2, None, :]
+        points = start + reflection[::2, ::2, None, :] * self.probes[:, None]
+        pos = ((points - self.origin) / self.pitch).round()
+        clamped = torch.minimum(pos.clamp_min(0.), self.upper)
+        index = (clamped * self.strides).sum(-1).int()
+        d2 = self.distance2.index_select(0, index.flatten()).reshape(index.shape)
+        outside = ((pos - clamped) * self.pitch).square().sum(-1)
+        hit = (torch.exp(-(d2 + outside) / self.scale2) * self.envelope).amax(-1)
+        # Only finger samples contribute to the filtered reflection.
+        pads = self.is_pad.index_select(0, owner.flatten()).reshape(owner.shape)
+        mask = pads[::2, ::2]
+        sample = torch.stack((hit * mask, mask), dim=0)[None]
+        for _ in range(2):
+            sample = F.avg_pool2d(sample, 15, stride=1, padding=7)
+        hit = sample[:, :1] / sample[:, 1:].clamp_min(.01)
+        hit = F.interpolate(hit, size=xyz.shape[:2], mode="bilinear", align_corners=False)
+        weight = hit[0, 0, ..., None]
+        # Opposed pads each shield roughly half of the environment.
+        inner = linear * (.5 * (1 - weight)) + self.bounce * f0 * metal * weight
+        return torch.where(pads[..., None] > 0, inner, linear)
+
+
 class StudioShader:
     """Device texture atlas and material constants from the same USD/MDL inputs as StudioView."""
 
@@ -155,6 +223,7 @@ class StudioShader:
             self.fabric = upload(roughness.reshape(-1, 1)) / 255
             self.fabric_height, self.fabric_width = roughness.shape
             self.hand = HandOcclusion(meshes, device)
+            self.fabric_light = GarmentReflection(meshes, device)
         else:
             blocks = [meshes[f"block_{i}"] for i in range(3)]
             self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
@@ -354,6 +423,8 @@ class StudioShader:
         spec = torch.where(metal > .7, self._metal(poses, xyz, reflection, spec), spec)
         diffuse = torch.where(metal > .7, diffuse * .18, diffuse)
         linear = base * (1 - metal) * diffuse + spec
+        if self.fabric is not None:
+            linear = self.fabric_light.shade(owner, xyz, reflection, linear, f0, metal)
         bright = (linear - .46).clamp_min(0.)
         linear = linear + bright / (1 + bright / .54) - bright
         if self.fabric is not None:

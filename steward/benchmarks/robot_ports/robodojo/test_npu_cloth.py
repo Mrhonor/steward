@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from npu_cloth import CAPACITY, NpuCloth, coefficients, topology
+from npu_cloth import CAPACITY, SPRINGS, NpuCloth, coefficients, topology
 
 
 def test_welded_edge_has_two_triangles_and_one_cross_spring():
@@ -17,6 +17,9 @@ def test_welded_edge_has_two_triangles_and_one_cross_spring():
     assert ids[2] == ids[4] and len(x) == 4
     assert model[:, -1].sum() == pytest.approx(1.)
     assert model[ids[2], -1] == pytest.approx(1./3)
+    incidents = model[:, 2+2*SPRINGS:-1]
+    assert incidents[:, 0].sum() == 6
+    assert set(incidents[ids[0], 1:3]) == {ids[1], ids[2]}
     assert model[:, 0].sum() == 10
     assert model[:, 1].sum() == 12
     a, b = model[ids[[0, 3]]]
@@ -42,6 +45,11 @@ def test_valence_cannot_overflow_device_rows():
         topology(points, np.array([[0, i, i+1] for i in range(1, 31)]))
 
 
+def test_repeated_triangles_cannot_overflow_incident_face_slots():
+    with pytest.raises(ValueError, match="incident cloth triangles"):
+        topology(np.eye(3), np.tile([0, 1, 2], (SPRINGS+1, 1)))
+
+
 def inputs():
     cloth = dict(self_collision=True, particle_mass=.01, stretch_stiffness=1.e8,
                  bend_stiffness=5000., spring_damping=10.)
@@ -62,6 +70,14 @@ def test_layout_sets_contact_gap_gravity_and_compliance():
         coefficients(layout)
 
 
+@pytest.mark.parametrize("rest", [.0024, .0025, .017, .020])
+def test_clamped_contact_width_must_fit_the_closing_threshold(rest):
+    layout = inputs()
+    layout["Garment"]["Top_Long"][0]["physics"]["particle_system"]["rest_offset"] = rest
+    with pytest.raises(ValueError, match="rest offset"):
+        coefficients(layout, [.0005, .0015, .15, 0., .007, .009, .0015])
+
+
 def test_flange_pad_boxes_keep_individual_inner_offsets_and_reject_rotated_slides():
     from npu_dynamics import pad_geometry
 
@@ -75,6 +91,7 @@ def test_flange_pad_boxes_keep_individual_inner_offsets_and_reject_rotated_slide
     np.testing.assert_allclose(pads, [.0005, .0015, .15, 0., .007, .009, .0015])
     coeff = coefficients(inputs(), pads)
     assert coeff[13] == pytest.approx(.004) and coeff[14] > 0
+    assert coeff[22] == pytest.approx(5000.)
     np.testing.assert_allclose(coeff[15:22], pads)
     with pytest.raises(ValueError, match="X5 pad values"):
         coefficients(inputs(), pads[:-1])
@@ -93,7 +110,7 @@ def test_x5_rejects_a_half_precision_trace_before_launch():
     world.model = torch.zeros(1408, dtype=torch.float32)
     world.state = torch.zeros(416, dtype=torch.float32)
     world.trace = torch.zeros((4, 2, 16), dtype=torch.float16)
-    world.cloth = SimpleNamespace(feedback=torch.zeros(40, 16), params=torch.zeros(22))
+    world.cloth = SimpleNamespace(feedback=torch.zeros(40, 16), params=torch.zeros(23))
     with pytest.raises(RuntimeError, match="float32 dynamics buffers"):
         world.step(np.zeros(16))
 
@@ -106,7 +123,7 @@ def test_partial_interval_cannot_publish_a_cloth_state():
     cloth.feedback = torch.zeros((40, 16))
     cloth.feedback[:, 2] = 20
     cloth.feedback[-1, 2] = 19
-    cloth.data = torch.zeros(24*32)
+    cloth.data = torch.zeros(30*32)
     with pytest.raises(RuntimeError, match="Incomplete"):
         cloth.readback()
     assert cloth.data is None and cloth.feedback is None and cloth.steps == 0
@@ -233,12 +250,21 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
         cloth = NpuCloth(patch, layout, world.device, pads=world.pads)
         world.cloth = cloth
         target = np.zeros(16)
+        target[[6, 7, 14, 15]] = .002
+        for _ in range(15):
+            world.step(target)
+        assert cloth.counts == [3, 0]
+        q = world.positions()
+        offset = sum(world.pads[:2])
+        assert sum(q[14:])+offset < sum(q[6:8])+offset < .008
         target[[6, 7, 14, 15]] = -.01
         for _ in range(15):
             world.step(target)
         assert cloth.counts == [3, 0]
         q = world.positions()
-        assert sum(q[6:8])+sum(world.pads[:2]) == pytest.approx(.008, abs=1.e-5)
+        # The two wall rest offsets overlap by at most one particle diameter.
+        gap = sum(q[6:8])+sum(world.pads[:2])
+        assert gap == pytest.approx(2*.004-.005, abs=1.e-5)
         assert sum(q[14:]) < 1.e-5
         target[6:8] = .044
         for _ in range(8):

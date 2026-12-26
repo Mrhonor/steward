@@ -57,7 +57,7 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
 
 This checks the default evaluation layout (seed 0, layout 0, shirt 00009). Use `serve` to control both arms. Each 40 ms action runs ten X5 steps. Every 4 ms the hands and garment exchange measured pad poses and contact data on one NPU stream. Each of the two 2 ms cloth steps runs sixteen position iterations. AscendC integrates gravity, stretch, bending, table friction, particle and point-edge self-contact. The host prepares topology, updates the USD stage and evaluates the fold. T2 refreshes mesh normals and culling bounds. The shader estimates occlusion on the shirt from the palms and fingertips.
 
-Particles attach compliantly relative to both inner pad faces during closure and release on opening. The solver estimates trapped thickness from the resting area of the captured cloth, resists further closure and approximates normal support from fabric on the table. It omits full garment weight feedback, slip under excess load and continuous collision detection. Rebuild both shared libraries together after upgrading.
+Particles attach relative to both inner pad faces as the fingers close and release on opening. AscendC estimates layer count from attached rest area and uses bending stiffness as a normal spring approximation. The finger drives compress the layers down to twice the wall rest offset minus one particle diameter, 3 mm here. Each microstep refreshes self-contact halfway through, then tests nearby compressed triangles against pad boxes on 13 separating axes. Each vertex gets only its deepest correction. World velocity advances unloaded positions, adding damping along the compression axis. The pads receive compression and table support feedback. The model omits impulses from the triangle corrections, full garment weight, overload slip and continuous collision detection. A voxel grid estimates light reflected from cloth onto the four fingers. Rebuild both shared libraries together after upgrading.
 
 For the separate [public X5 replay](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5), install `h5py` and use a fresh output path. The script verifies the HDF5 digest and checks that 305 recorded actions equal the following 14-component state. It fits shirt 00004's initial pose and material using this demonstration, starting with a copy of seed 0, layout 1. The original templates stay unchanged. Camera intrinsics come from the recording and wrist poses come from the simulated X5.
 
@@ -71,19 +71,21 @@ python "$port/check_fold_contact.py" --assets "$ROBODOJO_ASSETS" \
 
 The replay stops at the first terminal state. Omit `--all-frames` to save only selected views. Inspect `layout.json`, `eval.json`, `trajectory.npz`, the original JPEGs in `reference/`, RGB and millimetre depth PNGs in `candidate/` and per-camera RGB errors in `report.json`. The recording lacks native drive commands, depth, contacts and cloth vertex trajectories. This fitted example cannot measure policy success or establish GPU equivalence.
 
-On a 910B3 the development check passed at step 298. Both hands opened and returned home after the sleeve and hem checks passed. The sparse and full capture runs produced identical joint states and garment coordinates at all 299 states. The 9,455 particles took 6,360 microsteps including 0.8 s of settling. Three RGB-D readbacks together took a median 379 ms and p90 402 ms after four warm-up sets, excluding dynamics, stage updates and file writes.
+On a 910B3 the development check passed at step 298. Both hands opened and returned home after the sleeve and hem checks passed. The sparse and full capture runs produced identical joint states and garment coordinates at all 299 states. The 9,455 particles took 6,360 microsteps including 0.8 s of settling. Three RGB-D readbacks together took a median 390 ms and p90 411 ms after four warm-up sets, excluding dynamics, stage updates and file writes.
 
-| Same layout and actions, steps 0–298 | [One-way coupling](isaac-fold.csv) | [Pad feedback and occlusion](isaac-fold-contact.csv) |
-|---|---:|---:|
-| RGB MAE out of 255, head / left wrist / right wrist | 12.87 / 19.95 / 21.51 | 12.84 / 21.08 / 21.23 |
-| Pooled RGB MAE / PSNR, 897 pairs | 18.11 / 17.71 dB | 18.38 / 17.31 dB |
-| Head garment IoU against a fixed color mask, mean / final | 88.94% / 76.76% | 90.24% / 79.96% |
-| Frames inside the pads / mean area inside per frame | 154 / 131.95 mm² | 0 / 0 mm² |
-| Frames with strict self-crossings / summed triangle pairs | 65 / 259 | 141 / 482 |
+| Same layout and actions, steps 0–298 | [One-way coupling](isaac-fold.csv) | [Pad feedback and occlusion](isaac-fold-contact.csv) | [Compression and reflection](isaac-fold-pressure.csv) |
+|---|---:|---:|---:|
+| RGB MAE out of 255, head / left wrist / right wrist | 12.87 / 19.95 / 21.51 | 12.84 / 21.08 / 21.23 | 12.88 / 18.16 / 19.02 |
+| Pooled RGB MAE / PSNR, 897 pairs | 18.11 / 17.71 dB | 18.38 / 17.31 dB | 16.69 / 18.31 dB |
+| Head garment IoU against a fixed color mask, mean / final | 88.94% / 76.76% | 90.24% / 79.96% | 88.84% / 70.28% |
+| Frames inside the pads / mean area inside per frame | 154 / 131.95 mm² | 0 / 0 mm² | 0 / 0 mm² |
+| Frames with strict self-crossings / summed triangle pairs | 65 / 259 | 141 / 482 | 157 / 432 |
 
-`check_fold_contact.py` reads `Robots/x5/meshes/link{7,8}.STL` and clips cloth triangles to the four distal pad boxes at each sample. It excludes finger housings, cloth thickness and motion between samples. Strict self-crossings count nonadjacent welded triangle pairs with an edge through the other triangle's interior, excluding coplanar and boundary contacts. Both runs ended with zero crossings. The offline head projection uses a color estimate from the recorded JPEG for `head_color_iou`. The `head_visible_iou` estimate also removes projected arms. Neither mask has human labels.
+`check_fold_contact.py` reads `Robots/x5/meshes/link{7,8}.STL` and clips cloth triangles to the four distal pad boxes at each sample. It excludes finger housings, cloth thickness and motion between samples. Strict self-crossings count nonadjacent welded triangle pairs with an edge through the other triangle's interior, excluding coplanar and boundary contacts. All three runs ended with zero crossings. The offline head projection uses a color estimate from the recorded JPEG for `head_color_iou`. The `head_visible_iou` estimate also removes projected arms. Neither mask has human labels.
 
-Adding occlusion alone to the previous trajectory reduced MAE for 860 of 897 pairs and gave a pooled MAE of 16.72. With pad feedback, 700 pairs improved but the simulated fingers stayed farther apart during sleeve lifts. Left wrist MAE at step 70 rose from 21.8 to 44.9. Both pooled error and self-crossings increased.
+Replaying the previous joints and garment with only the filtered finger reflection changed reduced pooled MAE from 18.38 to 18.16. Errors fell on 650 of 897 images. All 39 sampled depth images matched pixel for pixel between the two offline renders. Compression brought left wrist MAE at step 70 from 44.9 to 22.1. The fingers closed closer to the recording, but more frames showed self-crossings and final silhouette overlap decreased.
+
+On rows 335–345 of each 640×480 wrist image (zero-based), keep runs of at least eight pixels with red below 40. Take the median span between the outermost endpoints across these rows. At left step 47 and right steps 153 and 239 the recording spans 173, 173 and 174 pixels. The previous simulation spans 317, 354 and 274 pixels and the current one spans 193, 191 and 190 pixels. This silhouette measure depends on lighting and occlusion and cannot recover physical finger separation.
 
 | Right wrist at step 153 | Head at step 298 |
 |---|---|
