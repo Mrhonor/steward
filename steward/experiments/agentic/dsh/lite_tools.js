@@ -97,7 +97,7 @@ function liteResearchPython(tool, ego, attachments) {
 // The Plus factory and every native method remain available to other profiles.
 function universalLiteTools(ego, profile, attachments) {
     const output = { schema: JSON_OUTPUT, render: (_a, value) => text(value) };
-    const gate = "Before moving, complete ego_run_python(sam=true) and install the three callbacks. ";
+    const gate = "Before moving, complete ego_run_python(sam=true). Custom estimator plugin is optional. ";
     const verify = "Check postcondition.actual and fresh RGB-D after each action. A successful job only confirms controller execution. ";
     const legacy = process.env.STEWARD_LITE_LEGACY_SKILLS === "1";
     const allowed = new Set([
@@ -133,20 +133,37 @@ function universalLiteTools(ego, profile, attachments) {
     const arm = { type: "string", enum: ["L", "R"], description: "Required on dual-arm RoboTwin. Omit on a single arm." };
     const ticks = { type: "number", description: process.env.RSI_NATIVE_CORE === "1"
         ? "LIBERO and RoboCasa only, integer control ticks 1–100. Omit for the planner default shown in the predicted plan. Omit on RoboTwin."
-        : "LIBERO and RoboCasa only, integer control ticks 1–100, default 8. Omit on RoboTwin." };
+        : "LIBERO and RoboCasa only, integer control ticks 1–400. Omit to auto-scale from motion distance (recommended). Omit on RoboTwin." };
     const dx = { type: "number", required: true, description: "Displacement along odometry +X in metres, zero allowed." };
     const dy = { type: "number", required: true, description: "Displacement along odometry +Y in metres, zero allowed." };
-    const dyaw = { type: "number", description: "Relative rotation about +Z in radians, magnitude at most 0.52." };
+    const dyaw = { type: "number", description: "Relative rotation about +Z in radians (<= 0.52 for TCP; <= 3.15 for base_delta)." };
+    async function waitForJob(job, signal, maxWaitS = 180) {
+        let cur = job;
+        const id = cur?.id ?? cur?.job;
+        if (!id || cur?.state !== "running") return cur;
+        const deadline = Date.now() + maxWaitS * 1000;
+        while (cur?.state === "running" && Date.now() < deadline) {
+            if (signal?.aborted) {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                throw err;
+            }
+            const remS = Math.max(5, Math.min(60, Math.ceil((deadline - Date.now()) / 1000)));
+            cur = await ego.call("POST", "/skill/wait", { job: id, timeoutS: remS }, signal, (remS + 30) * 1000);
+        }
+        return cur;
+    }
     function atomic(name, route, description, parameters) {
         return defineTool({
             name, output, parameters,
             description: gate + "Executes one motion immediately after internal planning and plugin checks. " +
-                description + " No automatic approach, retreat or compensation. Returns the job. " + verify,
+                description + " No automatic approach, retreat or compensation. Waits for completion and returns the job. " + verify,
             async execute(args, exec) {
                 const unexpected = Object.keys(args).filter(k => !Object.hasOwn(parameters, k));
                 if (unexpected.length) throw new Error("Unexpected action fields: " + unexpected.join(", "));
-                const job = await ego.call("POST", route, { ...args, owner: ego.config?.owner }, exec.signal);
-                return json({ ...job, job: job.id });
+                let job = await ego.call("POST", route, { ...args, owner: ego.config?.owner }, exec.signal, 240_000);
+                job = await waitForJob(job, exec.signal, 180);
+                return json({ ...job, job: job.id ?? job.job });
             },
         });
     }
@@ -206,9 +223,47 @@ function universalLiteTools(ego, profile, attachments) {
             });
         }
         if (tool.name === "skill_run") return {
-            ...tool, description: gate + "Execute a single-use receipt. move_arms sends exactly the planned commands. " +
+            ...tool,
+            description: gate + "Execute a single-use receipt and wait for completion. move_arms sends exactly the planned commands. " +
                 "Gripper goals can stay latched. " + (legacy ? "Native manipulation stops if it needs an implicit base drive. " : "") +
-                "If running, poll skill_status with the job ID. " + verify,
+                "If still running after wait, call skill_status (do NOT call body_stop just because state is running). " + verify,
+            async execute(args, exec) {
+                const res = await tool.execute(args, exec);
+                let parsed = null;
+                if (res && typeof res === "object" && typeof res.state === "string") {
+                    parsed = res;
+                } else {
+                    const text = res?.content?.[0]?.text;
+                    if (typeof text === "string") {
+                        try { parsed = JSON.parse(text); } catch {}
+                    }
+                }
+                if (parsed?.state === "running" && (parsed?.id || parsed?.job)) {
+                    const done = await waitForJob(parsed, exec.signal, 180);
+                    return json({ ...done, job: done.id ?? done.job });
+                }
+                return res;
+            },
+        };
+        if (tool.name === "skill_status") return defineTool({
+            name: tool.name, output,
+            parameters: {
+                job: { type: "string", description: "Job ID to wait on / inspect. Omit to inspect current skill." },
+                timeoutS: { type: "number", description: "Optional max seconds to wait for completion (default 120)." },
+            },
+            description: "Wait for a running job to finish (or return immediately if already terminal). Do NOT call body_stop merely because state is running.",
+            async execute(args, exec) {
+                if (args?.job) {
+                    const maxS = Math.max(5, Math.min(180, Number(args.timeoutS ?? 120)));
+                    const done = await waitForJob({ id: args.job, state: "running" }, exec.signal, maxS);
+                    return json({ ...done, job: done.id ?? done.job });
+                }
+                return tool.execute(args, exec);
+            },
+        });
+        if (tool.name === "body_stop") return {
+            ...tool,
+            description: "Emergency stop ONLY for genuine collision, wrong target, or safety hazard. Never call body_stop just because a healthy motion is still running.",
         };
         if (tool.name === "ego_plugin_install") return {
             ...tool, description: "Install one Python bundle containing on_estimate, on_plan and on_motion. Inspect first. " +
@@ -219,13 +274,13 @@ function universalLiteTools(ego, profile, attachments) {
     });
     tools.push(
         atomic("ego_move_tcp_delta", "/ego/move-tcp-delta",
-            "Fine-tune the measured gripper centre along odometry axes by at most 0.12 m total, preserving orientation unless dyaw is specified. On RoboCasa translate only vertically and along the current base forward direction.",
+            "Fine-tune the measured gripper centre along odometry axes by at most 0.12 m total, preserving orientation unless dyaw is specified. Full 3D translation is supported within RoboCasa arm reach.",
             { dx, dy, dz: { type: "number", required: true, description: "Vertical displacement in metres, positive up." }, dyaw, arm, ticks }),
         atomic("ego_gripper", "/ego/gripper",
             "Open or close one gripper at its current position. Opening can release a load. Verify contact and object identity from sensors.",
             { action: { type: "string", required: true, enum: ["open", "close"], description: "Single gripper command." }, arm, ticks }),
         atomic("ego_base_delta", "/ego/base-delta",
-            "RoboCasa only. Translate the mobile base by at most 0.20 m total in odometry axes and apply a relative yaw. Check the entire swept volume of the arm and any carried object.",
+            "RoboCasa only. Translate the mobile base by at most 1.50 m total in odometry axes and apply a relative yaw up to 3.15 rad (supports a 180 deg turn in one call). Omit ticks to auto-scale. Check the entire swept volume of the arm and any carried object.",
             { dx, dy, dyaw: { ...dyaw, required: true }, ticks }),
     );
     return tools;

@@ -1397,8 +1397,8 @@ class DirectRobotLink:
     def sensors(self, *, timeout: float = DEFAULT_HTTP_TIMEOUT_S) -> dict:
         return call("GET", f"{self.url}/sensors", timeout=timeout)
 
-    def proprioception(self) -> dict:
-        return call("GET", f"{self.url}/sensors/proprioception")
+    def proprioception(self, *, timeout: float = 30.0) -> dict:
+        return call("GET", f"{self.url}/sensors/proprioception", timeout=timeout)
 
     def rgbd(self, camera: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT_S) -> bytes:
         return call("GET", f"{self.url}/sensors/rgbd" + ("" if camera is None else f"?camera={camera}"), timeout=timeout)
