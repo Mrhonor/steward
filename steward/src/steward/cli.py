@@ -1329,6 +1329,23 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "apply_localization", False) and args.localization_config is None:
         args.localization_config = str(LOCALIZATION_CONFIG)
     override = args.cmd == "up" and args.bench_root
+    render_env = {}
+    if args.cmd == "up" and (args.renderer or not os.getenv("STEWARD_RENDER_BACKEND")):
+        from steward.render_policy import WORLD, configure
+
+        requested = args.renderer or os.getenv("STEWARD_BENCH_RENDERER", "auto")
+        env = dict(os.environ)
+        try:
+            configure(WORLD, requested, env, Path(__file__).resolve().parents[3])
+        except ValueError as exc:
+            parser.error(str(exc))
+        for key in env.keys() | os.environ.keys():
+            if env.get(key) != os.getenv(key):
+                render_env[key] = os.getenv(key)
+                if key in env:
+                    os.environ[key] = env[key]
+                else:
+                    os.environ.pop(key, None)
     previous = os.getenv("STEWARD_BENCH_ROOT")
     if override:
         os.environ["STEWARD_BENCH_ROOT"] = str(args.bench_root.resolve())
@@ -1342,6 +1359,11 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"steward: a port is already in use ({exc}); stop the other run or pass "
                          f"different --wca-port / --robot-port / --api-port values") from None
     finally:
+        for key, old in render_env.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
         if override:
             if previous is None:
                 os.environ.pop("STEWARD_BENCH_ROOT", None)

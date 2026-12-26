@@ -153,14 +153,14 @@ def plan_benchmark(cfg: Config, round_dir: Path) -> list[BenchmarkEpisodePlan]:
                 "device": device,
                 "port": port,
                 "out": str(ep_dir),
-                "renderer": job.renderer,
+                "renderer": env["STEWARD_BENCH_RENDERER"],
                 "python": m.python,
                 "repo_root": str(cfg.repo_root),
             }
             cmd = job.command.format(**fmt)
             plans.append(BenchmarkEpisodePlan(
                 index=index, slot=slot, device=device, benchmark=job.benchmark, task=job.task,
-                seed=seed, renderer=job.renderer, dir=ep_dir, port=port, env_set=env, command=cmd,
+                seed=seed, renderer=env["STEWARD_BENCH_RENDERER"], dir=ep_dir, port=port, env_set=env, command=cmd,
             ))
             index += 1
     return plans

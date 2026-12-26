@@ -24,6 +24,7 @@ The port adds no motion, camera, gain, retry or clamp. ADAPTER_AUDIT.md (staging
 Rendering (``STEWARD_BENCH_RENDERER``):
   native (default)  the env's own MuJoCo renderer (``MUJOCO_GL=egl`` on GPU hosts, ``MUJOCO_GL=osmesa`` on CPU-only
                     and NPU hosts).
+  t4                T2 visibility with experimental Ascend C deferred PBR.
   npu_tex           the official cameras rendered by ``steward_npu.renderer_tex`` on an Ascend NPU (optional,
                     already part of this repository); robosuite's offscreen renderer is not created (see
                     RENDERER_INTERFACE.md). Not comparable with official RoboCasa numbers.
@@ -38,7 +39,7 @@ Environment (defaults in brackets):
   STEWARD_PROFILE_DIR [auto]              directory holding <id>.yaml; auto = the first
                                           ``steward/embodiments/generated`` or ``embodiments/generated``
                                           found walking up from this file
-  STEWARD_BENCH_RENDERER [native]         native | npu_tex | tex_lit | torch_render | module:factory
+  STEWARD_BENCH_RENDERER [auto]           auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | torch_render | module:factory
   STEWARD_EVAL_FD [unset]                 file descriptor of the evaluator pipe; unset = <out>/eval.json
   --replay DIR                            rebuild a recorded episode from DIR/{ep_meta.json,model.xml,state0.npy}, as
                                           RoboCasa's playback_dataset.reset_to does
@@ -56,7 +57,6 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-import mujoco
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,6 +64,12 @@ _ROBOT_PORTS = os.path.join(os.path.dirname(HERE), "robot_ports")
 if os.path.isdir(_ROBOT_PORTS) and _ROBOT_PORTS not in sys.path:
     sys.path.insert(0, _ROBOT_PORTS)
 import renderer_factory as rf  # noqa: E402
+
+if __name__ == "__main__":
+    rf.configure_port("robocasa")
+
+import mujoco  # noqa: E402
+
 SPLITS = ("pretrain", "target")  # RoboCasa's evaluation splits (docs/benchmarking/benchmarking_overview.md)
 
 
@@ -773,8 +779,7 @@ class RoboCasaPort:
         if cam not in self.cameras:
             raise KeyError(f"no camera {cam!r}; official cameras: {list(self.cameras)}")
         if self.renderer is not None:
-            w, h = self.cameras[cam]
-            rgb, metres = self.renderer.render(cam, w, h)
+            rgb, metres = rf.render_step_camera(self, cam)
             return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
         from robosuite import macros
         from robosuite.utils.camera_utils import get_real_depth_map
@@ -1158,7 +1163,8 @@ class RoboCasaPort:
             "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
             "success": self.success_step is not None, "success_step": self.success_step,
             "n_frames": self.n_frames, "telemetry_frames": self.telemetry_frames, "body": self.body,
-            "renderer": renderer_choice(),
+            "renderer": rf.effective_renderer(self),
+            "renderer_runtime": getattr(self.renderer, "info", None),
             "official_comparable": renderer_choice() == "native" and STEP_COUNT == "all"})
 
     def _frame(self) -> None:

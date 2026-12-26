@@ -22,6 +22,7 @@ from urllib.request import urlopen
 
 from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, retired_world, split_manifest
 from steward.net import HttpError
+from steward.render_policy import VERSIONS, configure
 from steward.trajectory import default_root
 
 SPLITS = ("train", "validation", "test")
@@ -38,6 +39,7 @@ def _interrupt(signum, frame):
 def add_options(parser: argparse.ArgumentParser) -> None:
     """Add external episode options to the existing scenario launcher."""
     group = parser.add_argument_group("external scenarios (--scenario bench:NAME)")
+    parser.add_argument("--renderer", choices=VERSIONS, help="auto prefers T4 on an assigned NPU, explicit versions are strict")
     parser.add_argument("--bench-root", type=Path, help="trusted asset and adapter root (STEWARD_BENCH_ROOT)")
     group.add_argument("--bench-mode", choices=("smoke", "serve", "ego", "agent"),
                        help="test connectivity (default), serve the robot port, start Ego, or run one task")
@@ -574,6 +576,7 @@ def _episode(args, root, spec, out, result):
             raise BenchmarkError(f"install a Steward runtime with the {body} body profile or use serve mode")
     port = _free_port()
     native = spec.get("native")
+    requested = result["renderer"]
     if body == "robodojo-arx-x5":
         native = "robodojo"
         backend = params.get("backend", "cpu")
@@ -582,8 +585,34 @@ def _episode(args, root, spec, out, result):
                      "isaac-npu": "ascend-t2-isaac-npu"}
         if backend not in renderers:
             raise BenchmarkError(f"Unknown RoboDojo backend {backend}")
+        # RoboDojo binds rendering to its simulation backend, including in native smoke tests.
+        version = {"isaac-npu": "t2", "isaac": "native"}.get(backend, "cpu")
+        if requested not in ("auto", "native", version, renderers[backend]):
+            raise BenchmarkError(f"RoboDojo backend {backend} cannot provide renderer {requested}")
         result["renderer"] = renderers[backend]
     command, env = _command(root, spec, params, body, port, out, result["renderer"], smoke=mode == "smoke" and not native)
+    group = result["scenario"].removeprefix("bench:")
+    if mode == "smoke" and body != "robodojo-arx-x5" and requested not in ("auto", "native"):
+        raise BenchmarkError("Catalog smoke scripts do not guarantee a renderer. Select serve, ego or agent")
+    for key in ("STEWARD_T3_SOURCE", "STEWARD_NPU_PYTHON", "STEWARD_NPU_TEX_PYTHON", "STEWARD_MUJOCO_COVERAGE",
+                "STEWARD_MUJOCO_SHADING", "STEWARD_RENDER_SIDECAR", "STEWARD_ASCENDSIM_DIR", "ASCEND_HOME_PATH",
+                "ASCEND_OPP_PATH", "ASCEND_CUSTOM_OPP_PATH", "STEWARD_NPU_TEX_CACHE", "STEWARD_NPU_TEX_VENDOR",
+                "ASCEND_TOOLKIT_HOME", "STEWARD_T4_RGB_SSAA", "STEWARD_NPU_TEX_CULL"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    repo = Path(__file__).resolve().parents[3]
+    if body == "robodojo-arx-x5":
+        name = result["renderer"]
+        env["STEWARD_RENDER_REQUESTED"] = requested
+    else:
+        name = configure(group, "native" if mode == "smoke" else requested, env, repo)
+    if name != "native" and not native:
+        for i, arg in enumerate(command):
+            if arg.startswith("adapters/benchmarks/") and arg.endswith(".py"):
+                local = repo / "steward" / arg.removeprefix("adapters/")
+                if local.is_file():
+                    command[i] = str(local)
+    result.update(renderer_requested=requested, renderer=name)
     timeout = args.bench_timeout if args.bench_timeout is not None else 900
     if timeout <= 0:
         raise BenchmarkError("--bench-timeout must be positive")
@@ -622,6 +651,8 @@ def _episode(args, root, spec, out, result):
             score = _score(out)
             if score.get("final") is not True:
                 raise BenchmarkError("missing final evaluator verdict")
+            if score.get("renderer"):
+                result["renderer"] = score["renderer"]
             outcome.update(status="passed" if score["success"] else "incomplete", eval=score)
         if capture is not None:
             save_failure = outcome["status"] == "incomplete" and args.save_failed_trajectory
@@ -715,7 +746,8 @@ def run_scenario(args) -> int:
                 if missing := _missing(run_root, scenes[name]):
                     raise BenchmarkError(f"download incomplete for {name}: {', '.join(missing)}")
             out = Path(tempfile.mkdtemp(prefix=name + "-", dir=runs))
-            status = _run_one(args, run_root, scenes[name], out, row | {"mode": mode, "renderer": "native"})
+            renderer = getattr(args, "renderer", None) or os.getenv("STEWARD_BENCH_RENDERER", "auto")
+            status = _run_one(args, run_root, scenes[name], out, row | {"mode": mode, "renderer": renderer})
             if status == 130:
                 return status
             failed += status != 0

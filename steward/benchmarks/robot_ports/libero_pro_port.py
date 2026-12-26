@@ -140,7 +140,8 @@ class LiberoProPort(lb.LiberoPort):
                "horizon_steps": self.max_steps, "control_freq": self.env.env.control_freq, "steps": self.steps,
                "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
                "success": self.success_step is not None, "success_step": self.success_step, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "renderer": lb.renderer_choice(),
+               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "renderer": rf.effective_renderer(self),
+               "renderer_runtime": getattr(self.renderer, "info", None),
                "official_comparable": lb.renderer_choice() == "native", "goal": self._goal_detail()}
         tmp = os.path.join(self.out, "eval.json.tmp")
         with open(tmp, "w") as f:
@@ -165,4 +166,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    from renderer_factory import configure_port
+
+    configure_port("libero_pro")
     main()

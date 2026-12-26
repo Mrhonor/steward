@@ -29,7 +29,7 @@ Environment variables (defaults in brackets):
   RT_CPU_SHADOWS         with RT_CPU_SHADER: 0 disables light shadow maps for faster CPU raster [1]
   RT_WARMUP_CAPTURE      1 = warm up one initial camera capture before serving HTTP [1]
   RT_SEED_INSTRUCTION    1 = seed Python random with task:key for reproducible instruction selection [1]
-  STEWARD_BENCH_RENDERER native | npu_tex | tex_lit | torch_render | module:factory [native]
+  STEWARD_BENCH_RENDERER auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | t3_pre93 | torch_render | module:factory [auto]
   RT_POST_NET_CKPT       optional RoboTwin post-net checkpoint for tex_lit (with ASCENDSIM_ROOT) [unset]
 
 Usage:
@@ -39,7 +39,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import math
@@ -47,7 +49,9 @@ import os
 import random
 import re
 import signal
+import subprocess
 import sys
+import tempfile
 import time
 import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -325,6 +329,10 @@ def renderer_name() -> str:
 def _parse_renderer_spec(raw: str | None = None) -> tuple[str, str]:
     """Return ``(canonical_mode, raw_spec)``. Lazily uses ``renderer_factory`` if present."""
     spec = (raw if raw is not None else renderer_name()).strip() or "native"
+    if spec.lower() == "t3":
+        return "t3_pre93", "t3_pre93"
+    if spec in ("t3_pre93", "t4"):
+        return spec, spec
     try:
         rp_dir = os.path.dirname(os.path.abspath(__file__))
         if rp_dir not in sys.path:
@@ -347,7 +355,7 @@ def _parse_renderer_spec(raw: str | None = None) -> tuple[str, str]:
     if ":" in spec:
         return "plugin", spec
     raise SystemExit(
-        f"STEWARD_BENCH_RENDERER={spec!r}: expected native, npu_tex, tex_lit, torch_render, or module:factory"
+        f"STEWARD_BENCH_RENDERER={spec!r}: expected native, npu_tex, tex_lit, t3_pre93, t4, torch_render, or module:factory"
     )
 
 
@@ -401,8 +409,41 @@ class OfficialCameras:
         pass
 
 
+# The pre-#93 Python shader and transport share the current T2 geometry operators.
+_T3_BLOB = "7fda47e98f670c5a66c9ac16325af780fb6c9462"
+_T3_SHA256 = "de5c154de0dabdc7204f9cf6416f67b8940b83067ef250562509a63a971d94e2"
+
+
+def _historical_renderer(scene, camera, *, mode, **kwargs):
+    """Start the pinned T3 worker from Git or a verified standalone source file."""
+    if mode != "t3_pre93":
+        raise ValueError(f"Unsupported historical renderer {mode}")
+    source = os.environ.get("STEWARD_T3_SOURCE")
+    if source:
+        code = Path(source).read_bytes().replace(b"\r\n", b"\n")
+    else:
+        try:
+            code = subprocess.check_output(["git", "cat-file", "blob", _T3_BLOB], cwd=Path(__file__).parent)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError(f"Set STEWARD_T3_SOURCE to sapien3_renderer.py from Git blob {_T3_BLOB}") from exc
+    if hashlib.sha256(code).hexdigest() != _T3_SHA256:
+        raise ValueError(f"Unexpected T3 source. Use sapien3_renderer.py from Git blob {_T3_BLOB}")
+    # The constructor waits for the standalone worker to load this file before returning.
+    with tempfile.TemporaryDirectory(prefix="rt-t3-") as tmp:
+        path = Path(tmp) / "sapien3_renderer.py"
+        path.write_bytes(code)
+        spec = importlib.util.spec_from_file_location("sapien3_pre93", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load the historical shader from {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        renderer = module.Sapien3Renderer(scene, camera, mode="tex_lit", **kwargs)
+    renderer.runtime.update(t3_blob=_T3_BLOB, shadows_active=False, using_ascendc=False)
+    return renderer
+
+
 class Sapien3Cameras:
-    """Ascend NPU T2 (``npu_tex``) or T3 (``tex_lit``) renderer over live SAPIEN 3 export."""
+    """Live SAPIEN 3 export for T2, historical T3, strict T4 and legacy tex_lit."""
 
     def __init__(self, env, ids: list[str], task: str, name: str, workdir: str, *, mode: str = "npu_tex"):
         rp_dir = os.path.dirname(os.path.abspath(__file__))
@@ -416,7 +457,8 @@ class Sapien3Cameras:
         first = self.ids[0]
         s0 = self.specs[first]
         near0 = float(getattr(self.comps[first], "near", 0.01))
-        self._r = Sapien3Renderer(
+        factory = _historical_renderer if mode == "t3_pre93" else Sapien3Renderer
+        self._r = factory(
             env.scene,
             {"name": first, "W": s0["width"], "H": s0["height"], "K_mat": s0["K"],
              "Twc": self.pose_cv(first), "near": near0},
@@ -541,8 +583,8 @@ def make_cameras(env, ids: list[str], task: str, name: str, workdir: str):
     mode, spec = _parse_renderer_spec()
     if mode == "native":
         return OfficialCameras(env, ids)
-    if mode == "npu_tex":
-        return Sapien3Cameras(env, ids, task, name, workdir, mode="npu_tex")
+    if mode in ("npu_tex", "t3_pre93", "t4"):
+        return Sapien3Cameras(env, ids, task, name, workdir, mode=mode)
     if mode == "torch_render":
         try:
             import torch_render  # noqa: F401
@@ -560,7 +602,7 @@ def make_cameras(env, ids: list[str], task: str, name: str, workdir: str):
         mod, fn = spec.split(":", 1)
         return getattr(importlib.import_module(mod), fn)(env, ids)
     raise SystemExit(
-        f"STEWARD_BENCH_RENDERER={spec!r}: expected native, npu_tex, tex_lit, torch_render, or module:factory"
+        f"STEWARD_BENCH_RENDERER={spec!r}: expected native, npu_tex, tex_lit, t3_pre93, t4, torch_render, or module:factory"
     )
 
 
@@ -697,7 +739,11 @@ class RoboTwinPort(CalibratedCameras):
                 self.fingers[n] = (ent, active.index(n))
 
         self.renderer_mode, self.renderer_spec = _parse_renderer_spec()
-        self.cams = make_cameras(env, list(self.camera_ids), task, f"k{key}_s{self.seed}", self.out)
+        self.cams = None
+        try:
+            self.cams = make_cameras(env, list(self.camera_ids), task, f"k{key}_s{self.seed}", self.out)
+        except (ImportError, RuntimeError, OSError, MemoryError, EOFError) as exc:
+            self._recover_camera(exc)
         self.renderer_info = self.cams.info
         with open(os.path.join(self.out, "renderer.json"), "w", encoding="utf-8") as f:
             json.dump(self.renderer_info, f, indent=1, default=str)
@@ -728,10 +774,34 @@ class RoboTwinPort(CalibratedCameras):
         q = np.asarray(ent.get_qpos(), float)
         return float(sum(q[self.fingers[f][1]] for f in self.profile["gripper"]["arms"][side]["fingers"]))
 
+    def _recover_camera(self, exc):
+        import warnings
+
+        if self.renderer_mode != "t4" or os.getenv("STEWARD_RENDER_FALLBACK") != "cpu":
+            raise exc
+        previous = self.cams.captures if self.cams else 0
+        if self.cams:
+            self.cams.close()
+        warnings.warn(f"T4 failed ({exc}), switching to CPU SAPIEN", RuntimeWarning)
+        if os.getenv("STEWARD_RENDER_FAILURE_FILE"):
+            from renderer_factory import record_cpu_recovery
+
+            record_cpu_recovery(exc)
+        self.cams = OfficialCameras(self.env, list(self.camera_ids))
+        self.renderer_mode = "cpu"
+        self.renderer_info = self.cams.info
+        self.renderer_info.update(requested="t4", fallback=type(exc).__name__, t4_captures=previous)
+        with open(os.path.join(self.out, "renderer.json"), "w", encoding="utf-8") as f:
+            json.dump(self.renderer_info, f, indent=1, default=str)
+
     def capture(self) -> dict:
         key = (self.steps, self.n_commands)
         if key != self._cap_key:
-            self._cap = self.cams.capture()
+            try:
+                self._cap = self.cams.capture()
+            except (ImportError, RuntimeError, OSError, MemoryError, EOFError) as exc:
+                self._recover_camera(exc)
+                self._cap = self.cams.capture()
             self._cap_key = key
             if self.save_frames:
                 from PIL import Image
@@ -1098,4 +1168,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    from renderer_factory import configure_port
+
+    configure_port("robotwin")
     main()

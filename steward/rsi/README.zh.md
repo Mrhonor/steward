@@ -197,7 +197,7 @@ curl -s localhost:7400/wca/scene > "$EP/world_state.json"
 在不改动 `steward/dsh/` 且 100% 保持原有 `toy-assembly` 搭飞机/小车行为兼容的前提下，`steward_rsi` 现已支持：
 
 - **模型无关 OpenAI 兼容控制器（`[controller]`、`proxy`）**：设置 `[controller].provider = "openai_compat"` 及 `base_url` / `model`（可接本地昇腾 NPU/GPU 上 `sglang`/`vllm` 部署的 4B / 180B 模型或任意 OpenAI 兼容 API）。Harness 的 `llm-pi-ai` provider（`api: openai-completions`）本身就能直连 OpenAI Chat Completions，不需要协议转换。`steward_rsi` 为每局在 `base_url` 前启动一个记录代理（`openai_bridge.py`），并让 Harness 指向它：`toy-assembly` 轮次把 home 级 `cordis.patch.yml` 写进该局的 Harness 副本（需要 `[run].isolate_harness = true`）；benchmark 任务通过 `STEWARD_RSI_MODEL_PATCH` 指向的文件拿到同样的配置，另有 `STEWARD_RSI_BRIDGE_URL`。上游密钥只留在代理里，Harness 拿到的是占位值。`record_traces = true` 时代理写 `trace.jsonl`，每次调用一行增量记录（只存比上次多出的消息，保留思考链与工具调用）。也可独立运行：`python -m steward_rsi proxy --upstream http://127.0.0.1:8396/v1 --model local-4b --print-patch`。
-- **通用多 Benchmark 跑批与打分（`[task].backend = "benchmark"`）**：通过 `[[benchmark.jobs]]` 在多卡 GPU/NPU 上并发调度任意 benchmark（自动注入 `NPU_DEVICE` / `STEWARD_BENCH_RENDERER=native|npu_tex|tex_lit` / 隔离端口与目录），统一汇总 `eval.json` 生成 `score.json` 与 `funnel.md`，无缝衔接现有 `review` 出改进建议。
+- **通用多 Benchmark 跑批与打分（`[task].backend = "benchmark"`）**：通过 `[[benchmark.jobs]]` 在多卡 GPU/NPU 上并发调度任意 benchmark（自动注入 `NPU_DEVICE` / `STEWARD_BENCH_RENDERER=auto|native|cpu|t2|t3|t4` / 隔离端口与目录），统一汇总 `eval.json` 生成 `score.json` 与 `funnel.md`，无缝衔接现有 `review` 出改进建议。
 - **Verifier 防作弊检查 + 同种子配对 A/B 验收门禁（`gate`）**：
   ```sh
   python -m steward_rsi gate --diff-base origin/main --diff-head HEAD \
@@ -249,11 +249,25 @@ V0 选取下表中的五个集合，共 930 项任务，计划运行 1,789 局�
 
 ```sh
 export PYTHONPATH="$PWD/steward/src:$PWD/steward/rsi/src${PYTHONPATH:+:$PYTHONPATH}"
-python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --out runs/v0 --dry-run
-python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --out runs/v0
+python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --renderer native --out runs/v0 --dry-run
+python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --renderer native --out runs/v0
 ```
 
 评测命令先校验任务划分和经验库的哈希值，再根据每局环境给出的指令检索经验。18 局全部取得有效判分后，命令写出 `summary.json`。评测使用原生渲染、Universal Ego 和 DeepSeek Flash。控制模型推理强度为 medium，视觉模型为 low，控制模型上下文为 1,048,576 个 Token，单次输出上限为 32,768 个 Token。每次启动等待上限为 240 秒，智能体每局有 1,800 秒。基础设施错误会中止评测。如需关闭记忆做对照，在评测命令前加 `STEWARD_WORLD_ICL=0` 并更换输出目录。
+
+对比渲染管线时，在评测命令末尾加 `--renderer native`、`--renderer t2`、`--renderer t3` 或 `--renderer t4`，每次使用新的输出目录。这四个选项使用当前检出的适配器，解释器和资源仍取自评测目录。默认 `auto` 在分配昇腾卡时优先 T4，回退 CPU 时告警。`--renderer cpu` 强制软件渲染。自进化可在 `[task]` 或单个作业中设置 `renderer = "t3"`。详见[版本沿革与实测](../npu/validation/T4-GL8.md)。加 `--benchmark robotwin`、`--benchmark libero` 或 `--benchmark robocasa` 可单独跑一组 6 局。训练入口支持 `--renderer`，不接受 `--benchmark`。预演会打印适配器模式，不启动渲染进程。实际运行 T2 至 T4 时，用 `NPU_DEVICE` 指定一张物理卡，并按 [NPU 指南](../npu/README.zh.md) 配置工作进程、CANN 和算子目录。
+
+T2 使用无光照的贴图渲染。RoboTwin 对比统一关闭阴影，Native 用原生光栅化，T3 用融合前的 PyTorch 着色与进程通信实现，T4 用融合的 Ascend C PBR。若使用浅克隆，可在完整克隆中用 `git cat-file blob 7fda47e98f670c5a66c9ac16325af780fb6c9462 > t3.py` 导出源文件，然后将 `STEWARD_T3_SOURCE` 指向该文件，适配器会校验文件摘要。对比入口之外的 `tex_lit` 仍允许自动选择着色实现。LIBERO 和 RoboCasa 的 T3 使用 NPU 上的 MuJoCo PyTorch 子进程（`LB_SIDE_PY`），实验性的 T4 对 T2 可见性结果执行融合着色。上述在线对比不加载 USD。
+
+在 Linux 上，`--renderer t4` 会在首个 MuJoCo 任务前启动工作进程。串行运行的 LIBERO 和 RoboCasa 任务在卡号、解释器、库路径和 NPU 配置一致时复用该进程。每个任务独占通信通道和输出缓冲区。控制器退出时关闭工作进程。分开执行的评测命令只共享磁盘缓存。RoboTwin 仍使用自己的渲染器。
+
+MuJoCo T4 默认采用逐顶点 Blinn–Phong 光照和 Gouraud 插值。导出器按 MuJoCo 的规则处理网格法线，细分箱体表面和平面，再由 T2 光栅化。固定世界光和相机头灯分别贡献环境光、漫反射和镜面高光。聚光灯保留方向、截止角、指数和距离衰减。着色器先将顶点颜色限制到 [0, 1]，再插值并乘贴图。设置 `STEWARD_MUJOCO_SHADING=ggx` 可复现此前的单次渲染实验。
+
+可见的透明层和首个反射平面或箱体各增加一次颜色渲染。工作进程记录 `shading`、`feature_flags` 和 `color_passes`。深度和几何 ID 始终来自前景，基准端口仅返回 RGB 和深度。Gouraud 路径近似处理一层透明和一个平面反射，立方体贴图按三角形中心选面，暂不支持多重采样。阴影渲染及其开销见 [NPU 指南](../npu/README.zh.md)。
+
+MuJoCo 2.x 环境请通过 `LB_SIDE_PY` 将 XML 传给 MuJoCo 3.x 解释器。直接导出场景包需要 MuJoCo 3.x。用 `STEWARD_NPU_TEX_PYTHON` 指定昇腾工作进程的解释器。请同步重新构建 `SapienBatchPbrShade`（标志位 32 对应扩展灯光参数，64 对应贴图调制，128 对应 Gouraud）。工作进程无法确认按指定模式执行融合算子时，T4 会报错。
+
+只测渲染时，四种模式各运行一次 `steward/npu/benchmarks/robotwin_bench.py`，保持任务、种子和相机一致，设置 `--warmup 5 --steps 30 --action-steps 0 --save-snapshot reports/MODE --out reports/MODE/result.json`，另指定 `--robotwin-root`、`--renderer` 和单个 `--tasks` 值。将 `MODE` 换成对应的小写模式名。执行 `python steward/npu/benchmarks/compare_renderers.py reports` 校验配对的物理状态，汇总首尾帧各视角的 RGB 和深度误差。观测耗时包括渲染更新和相机读回。任务成功率需另跑验证集。
 
 单臂将物体放到支撑面后，即使仿真时间没有推进，Universal Ego 也会根据动作结束后这次相机观测确认物体的位置。`verified=true` 表示放置已确认。若 `requires_reobserve=true`，请重新观察场景再判断是否放好。`position_source` 标明 `placed_pos` 是观测值还是估计值。
 

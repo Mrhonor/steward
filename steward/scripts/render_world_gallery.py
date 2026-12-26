@@ -26,8 +26,8 @@ from steward.world.rendering import world_backend, world_renderer
 def _mesh_backend() -> str:
     """Reject manual experiments before creating an output directory or loading assets."""
     backend = world_backend()
-    if backend not in {"npu_tex", "mujoco"}:
-        raise ValueError(f"Unsupported gallery backend {backend!r}. Select npu_tex or mujoco with "
+    if backend not in {"t4", "npu_tex", "mujoco"}:
+        raise ValueError(f"Unsupported gallery backend {backend!r}. Select t4, npu_tex or mujoco with "
                          "STEWARD_RENDER_BACKEND. Experimental backends require a manual World run.")
     return backend
 
@@ -69,7 +69,7 @@ def render_frame(name: str, root: Path, out: Path, width: int, height: int) -> d
                       width=width, height=height, visible_geoms=int(visible.size),
                       visible_meshes=int(np.count_nonzero(model.geom_type[visible] == mujoco.mjtGeom.mjGEOM_MESH)),
                       textures=model.ntex, elapsed_s=time.monotonic() - start)
-        if backend == "npu_tex":
+        if backend in ("npu_tex", "t4"):
             record.update(device=os.environ["NPU_DEVICE"], timing=renderer.last_timing)
         Image.fromarray(rgb).save(out / f"{name}.jpg", quality=95, subsampling=0)
         (out / f"{name}.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -117,7 +117,7 @@ def main() -> None:
             traceback.print_exc()
             failed.append(name)
         finally:
-            if backend == "npu_tex":
+            if backend in ("npu_tex", "t4"):
                 from steward_npu.renderer_tex.tex_renderer import clear_scene_cache
                 clear_scene_cache()
     if failed:

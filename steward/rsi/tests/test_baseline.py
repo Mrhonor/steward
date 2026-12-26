@@ -108,6 +108,50 @@ class BaselineTest(unittest.TestCase):
                     folder = GENERATED_DIR if room == "-study" else profiles
                     self.assertEqual(Path(env["STEWARD_PROFILE_PATH"]), folder / f"{body}.yaml")
 
+            spec["port"].insert(1, "adapters/benchmarks/robot_ports/planar_bridge.py")
+            with patch.dict(os.environ, STEWARD_BENCH_RENDERER="t3", NPU_DEVICE="0"):
+                cfg, = baseline.plan(args)
+                self.assertEqual(cfg.port_env["STEWARD_BENCH_RENDERER"], "tex_lit")
+                self.assertEqual(cfg.port_env["STEWARD_TEX_LIT_DEVICE"], "npu:0")
+                args.renderer = "t4"
+                cfg, = baseline.plan(args)
+                self.assertEqual(cfg.port_env["STEWARD_BENCH_RENDERER"], "t4")
+                self.assertNotIn("STEWARD_RENDER_FALLBACK", cfg.port_env)
+
+    def test_comparisons_use_checkout_ports_and_pin_the_requested_device(self):
+        repo = Path(__file__).resolve().parents[3]
+        with patch.dict(os.environ, {"NPU_DEVICE": "3", "ASCEND_RT_VISIBLE_DEVICES": "4"}):
+            for group, port in baseline._PORTS.items():
+                for mode in ("native", "t2", "t3", "t4"):
+                    with self.subTest(group=group, mode=mode):
+                        command = ["python", "-u", f"adapters/benchmarks/{port}"]
+                        env = {"PYTHONPATH": "installed"}
+                        baseline._comparison_port(repo, group, mode, command, env)
+                        self.assertEqual(Path(command[2]), repo / "steward/benchmarks" / port)
+                        if mode != "native":
+                            self.assertEqual(env["ASCEND_RT_VISIBLE_DEVICES"], "3")
+                            self.assertEqual(env["PYTHONPATH"].split(os.pathsep)[-1], "installed")
+        with self.assertRaises(ValueError):
+            baseline._comparison_port(repo, "robotwin", "t4", ["unknown.py"], {})
+        self.assertEqual(baseline._renderer("robotwin", "t3"), "t3_pre93")
+        self.assertEqual(baseline._renderer("libero", "t3"), "tex_lit")
+
+    def test_renderer_evidence_is_required_before_scoring(self):
+        rt = {"using_ascendc": True, "ascendc_captures": 3}
+        report = {"renderer": {"renderer": "t4", "runtime": rt}}
+        baseline._check_renderer("robotwin", "t4", report)
+        for key, value in (("using_ascendc", False), ("other_captures", 1), ("ascendc_captures", 0)):
+            with self.assertRaises(ValueError), patch.dict(rt, {key: value}):
+                baseline._check_renderer("robotwin", "t4", report)
+        for group in ("robocasa", "libero"):
+            mj = {"renderer": "tex_lit", "renderer_runtime": {"mode": "tex_lit", "captures": 1, "device": "npu:0"}}
+            baseline._check_renderer(group, "t3", mj)
+            for key, value in (("device", "cpu"), ("captures", 0), ("mode", "native")):
+                with self.assertRaises(ValueError), patch.dict(mj["renderer_runtime"], {key: value}):
+                    baseline._check_renderer(group, "t3", mj)
+            with self.assertRaises(ValueError):
+                baseline._check_renderer(group, "t4", mj)
+
     def test_infrastructure_failure_does_not_publish_a_score(self):
         output = self.root / "run"
         self.cfg.out_dir = output / "robotwin-00"

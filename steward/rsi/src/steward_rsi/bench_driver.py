@@ -10,6 +10,7 @@ import dataclasses
 import json
 import math
 import os
+import runpy
 import shlex
 import shutil
 import signal
@@ -215,6 +216,7 @@ class DriverConfig:
     model_patch: Path | None = None
     baseline_params: dict[str, str] | None = None
     robotwin_seed: int | None = None
+    t4_fd: int | None = None
 
     def __post_init__(self) -> None:
         if not all(math.isfinite(t) and t > 0 for t in (self.wall_s, self.startup_timeout_s)):
@@ -737,6 +739,7 @@ def _run_steward_up_episode(cfg: DriverConfig) -> int:
         up_argv = build_steward_up_command(cfg, dsh_home=dsh_home, report_path=report_path)
         env = _base_child_env(cfg.port_env)
         env["STEWARD_EGO_ENGINE"] = cfg.ego_engine
+        env["STEWARD_RENDER_FAILURE_FILE"] = str(cfg.out_dir.resolve() / "renderer-failure.txt")
         env.setdefault("PYTHONIOENCODING", "utf-8")
         src_dir = str(cfg.repo_root / "steward" / "src")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
@@ -794,11 +797,19 @@ def _run_steward_up_episode(cfg: DriverConfig) -> int:
         end_reason = END_AGENT_DONE
     infra = end_reason in INFRA_END_REASONS
 
+    requested = cfg.port_env.get("STEWARD_BENCH_RENDERER", os.getenv("STEWARD_BENCH_RENDERER", "auto"))
+    effective = cfg.port_env.get("STEWARD_RENDER_BACKEND") or os.getenv("STEWARD_RENDER_BACKEND") or requested
+    if effective == "auto":
+        effective = "t4" if cfg.port_env.get("NPU_DEVICE", os.getenv("NPU_DEVICE", "")).isdecimal() else "native"
+    if effective == "mujoco":
+        effective = "native"
+    failure = cfg.out_dir / "renderer-failure.txt"
     eval_obj: dict[str, Any] = {
         "benchmark": cfg.bench,
         "task": cfg.task,
         "seed": cfg.seed,
-        "renderer": os.environ.get("STEWARD_BENCH_RENDERER", "native"),
+        "renderer_requested": requested,
+        "renderer": "mixed" if failure.exists() else effective,
         "status": status,
         "goal_satisfied": goal.get("satisfied"),
         "goal_total": goal.get("total"),
@@ -812,7 +823,7 @@ def _run_steward_up_episode(cfg: DriverConfig) -> int:
     else:
         success = status == "passed" and not worker_rc and stop_reason is None
         eval_obj["success"] = success
-        eval_obj["official_comparable"] = True
+        eval_obj["official_comparable"] = eval_obj["renderer"] in ("native", "cpu")
         if not success:
             eval_obj["failure_reason"] = status
     _write_json_atomic(eval_path, eval_obj)
@@ -942,13 +953,26 @@ def _run_port_episode(cfg: DriverConfig) -> int:
 
     try:
         p_env = _base_child_env(port_extra_env)
+        if "STEWARD_RENDER_REQUESTED" not in port_extra_env and not cfg.port_cmd_template:
+            requested = p_env.get("STEWARD_BENCH_RENDERER", "auto")
+            if requested in ("auto", "cpu", "t2", "t3", "t4"):
+                # The standalone RSI wheel runs adapters from the selected checkout.
+                policy = cfg.repo_root / "steward/src/steward/render_policy.py"
+                if policy.is_file():
+                    configure = runpy.run_path(str(policy))["configure"]
+                else:
+                    from steward.render_policy import configure
+                configure(cfg.bench, requested, p_env, cfg.repo_root)
         if cfg.baseline_params is not None:
             for key in ("DEEPSEEK_API_KEY", "STEWARD_VLM_API_KEY", "OPENAI_API_KEY", CONTROLLER_KEY_ENV):
                 p_env.pop(key, None)
+        if cfg.t4_fd is not None:
+            p_env["STEWARD_T4_FD"] = str(cfg.t4_fd)
         port_group = _ManagedGroup()
         with (logs_dir / "port.log").open("w", encoding="utf-8") as plog:
             port_proc = port_group.spawn(
                 port_argv, cwd=port_cwd, env=p_env,
+                pass_fds=() if cfg.t4_fd is None else (cfg.t4_fd,),
                 stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT,
             )
         identity = _wait_http(f"{robot_url}/identity", port_proc, cfg.startup_timeout_s, "robot port",
@@ -1119,6 +1143,11 @@ def _run_port_episode(cfg: DriverConfig) -> int:
     _write_json_atomic(cfg.out_dir / "driver.json", driver_record)
     marked = dict(ev) if ev else {"benchmark": cfg.bench, "task": cfg.task, "seed": cfg.seed}
     marked["endReason"] = end_reason
+    if "STEWARD_RENDER_REQUESTED" in cfg.port_env:
+        marked["renderer_requested"] = cfg.port_env["STEWARD_RENDER_REQUESTED"]
+    if "STEWARD_RENDER_FAILURE" in cfg.port_env:
+        marked.update(renderer="cpu", official_comparable=False,
+                      renderer_runtime={"fallback": cfg.port_env["STEWARD_RENDER_FAILURE"], "t4_captures": 0})
     if infra:
         marked["infra_error"] = True
         marked.setdefault("error", error or end_reason)

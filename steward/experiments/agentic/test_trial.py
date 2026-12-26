@@ -14,6 +14,61 @@ import trial
 
 
 class TestTrial(unittest.TestCase):
+    def test_audit_rejects_geometry_only_t4_and_cpu_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial.save(root / "selector.json", {"renderer": "t4"})
+            frame = dict(card=0, group="libero", device="npu:0", batch=1, backend="t4")
+            audit = root / "npu_frames.jsonl"
+            for backend in ("npu_tex", "t4"):
+                audit.write_text(json.dumps(dict(frame, backend=backend)))
+                with self.assertRaisesRegex(ValueError, "Wrong renderer"):
+                    trial.npu_records(root, 0, "libero")
+            audit.write_text(json.dumps(dict(frame, operator="SapienBatchPbrShade")))
+            self.assertEqual(len(trial.npu_records(root, 0, "libero")), 1)
+            (root / "renderer-failure.txt").write_text("MemoryError")
+            with self.assertRaisesRegex(ValueError, "CPU fallback"):
+                trial.npu_records(root, 0, "libero")
+
+    def test_port96_selects_the_current_adapter_and_honors_pins(self):
+        import port96
+
+        spec = dict(port=["{python}", "adapters/benchmarks/robot_ports/planar_bridge.py", "libero_port"])
+        def validation(*args):
+            return spec, dict(params={}, body="libero-mounted-panda")
+
+        with patch.object(port96, "_validation", validation), patch.object(sys, "platform", "linux"), \
+                patch.dict(os.environ, {}, clear=True):
+            row, argv, env = port96.select("libero", 1, 2)
+            self.assertEqual(row["renderer"], "t4")
+            self.assertEqual(env["STEWARD_RENDER_FALLBACK"], "cpu")
+            self.assertEqual(argv[1], str(port96.SRC / "benchmarks/robot_ports/planar_bridge.py"))
+            for version, expected in (("t2", "npu_tex"), ("t3", "tex_lit"), ("t4", "t4"), ("cpu", "native")):
+                row, _, env = port96.select("libero", 1, 2, version)
+                self.assertEqual(row["renderer"], expected)
+                self.assertNotIn("STEWARD_RENDER_FALLBACK", env)
+
+    def test_rsi_train_renderer_selection_preserves_the_approved_case(self):
+        import port96
+
+        spec = dict(port=["{python}", "adapters/benchmarks/robot_ports/planar_bridge.py", "libero_port"])
+        case = dict(benchmark="libero", index=1, body="libero-mounted-panda", fixed={}, params={})
+        key = ("libero", 1)
+        catalog = {key: case}
+        def panel():
+            return {"libero": spec}, catalog, {key: port96._match(case, catalog)}
+
+        with patch.object(port96, "catalog_train", panel), patch.object(sys, "platform", "linux"), \
+                patch.dict(os.environ, {"RSI_REV": "base"}, clear=True):
+            for version, expected in ((None, "t4"), ("t2", "npu_tex"), ("t3", "tex_lit")):
+                row, _, env = port96.select(*key, card=2, renderer=version)
+                self.assertEqual(row["selection"], "panel")
+                self.assertEqual(row["caseSha256"], trial.fingerprint(case))
+                self.assertEqual(row["renderer"], expected)
+                self.assertEqual(env["STEWARD_BENCH_RENDERER"], expected)
+            with self.assertRaisesRegex(ValueError, "outside the 48-case train panel"):
+                port96.select("libero", 2, card=2, renderer="t4")
+
     def test_motion_source_and_independent_import(self):
         import port_motion
         from steward.ego import lite_port_motion, plus_bench_hooks
@@ -123,7 +178,7 @@ class TestTrial(unittest.TestCase):
         def start(d, group, i, device, port):
             self.assertEqual(port, 18002 if managed else 18000)
             (d / "port").mkdir()
-            trial.save(d / "selector.json", dict(body="test", task="fake", split="validation"))
+            trial.save(d / "selector.json", dict(body="test", task="fake", split="validation", renderer="npu_tex"))
             trial.save(d / "port/eval.json", dict(steps=0, success=False))
             return Mock()
 
