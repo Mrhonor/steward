@@ -19,6 +19,7 @@ from replay_demo import rgb_errors
 
 
 DEMO_SHA256 = "7169c78365248b83d091b0e38127e454362cd1059f562f9b5f904e05ff3f8775"
+DEPTH_SHA256 = "ec97441a94b15fbc4f8cb0bf26bb4ddb459c2c279ce806a70c91ab72c1fbb675"
 POSE_SHA256 = "8057c7d7b2f89a0d392954aa1899a533db88136f3af6a68dc0bdef0f3057c031"
 CAMERA_SHA256 = "f068273d9315943fbc52c9dc36c82d88111c35beb4565cb011b7f11f79a27058"
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
@@ -79,7 +80,7 @@ class GeometryOnly:
         pass
 
 
-def compare(out, recording, poses, cameras, frames, cpu, npu):
+def compare(out, recording, poses, cameras, frames, cpu, npu, *, demo_sha256=DEMO_SHA256):
     """Use the recorded intrinsics with synchronized simulated camera mounts."""
     from PIL import Image
 
@@ -114,7 +115,7 @@ def compare(out, recording, poses, cameras, frames, cpu, npu):
             over += int((delta > 1).sum())
             count += delta.size
     report = {name: rgb_errors(out/name, frames, CAMERAS) for name in views}
-    report.update(demo_sha256=DEMO_SHA256, transforms_sha256=POSE_SHA256, cameras_sha256=CAMERA_SHA256,
+    report.update(demo_sha256=demo_sha256, transforms_sha256=POSE_SHA256, cameras_sha256=CAMERA_SHA256,
                   npu_view=npu.evidence(),
                   depth_cpu_npu=dict(mae_mm=depth_sum/count, over_1mm_fraction=over/count))
     (out/"report.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
@@ -129,8 +130,9 @@ def main():
     parser.add_argument("--verify-replay", action="store_true")
     args = parser.parse_args()
     with args.demo.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != DEMO_SHA256:
-            parser.error("Expected the 7289160 stack_blocks X5 episode_0000001.hdf5")
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if digest not in (DEMO_SHA256, DEPTH_SHA256):
+        parser.error("Expected X5 stack_blocks 0000001 from 7289160 (RGB) or 7b3c273 (RGB-D)")
     poses, cameras = read_poses(args.poses)
 
     import h5py
@@ -155,7 +157,7 @@ def main():
     try:
         cpu = StudioView(meshes, args.assets, layout)
         with h5py.File(args.demo, "r") as f:
-            report = compare(args.out, f, poses, cameras, args.frames, cpu, npu)
+            report = compare(args.out, f, poses, cameras, args.frames, cpu, npu, demo_sha256=digest)
         print(json.dumps({name: report[name]["overall"] for name in ("cpu", "npu")}))
     finally:
         npu.close()

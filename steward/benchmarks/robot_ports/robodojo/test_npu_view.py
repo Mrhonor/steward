@@ -8,6 +8,15 @@ import numpy as np
 import pytest
 
 
+def test_recorded_depth_truncates_positive_distances_before_uint16_storage():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("pxr")
+    from npu_view import optical_mm
+
+    metres = torch.tensor([0., -.05, .0009, .1239, .9995, 65.5349, 65.535, 78.])
+    assert optical_mm(metres).tolist() == [0, 0, 0, 123, 999, 65534, 65535, 65535]
+
+
 def test_mirror_camera_preserves_handedness_and_reflects_optical_rays():
     pytest.importorskip("torch")
     pytest.importorskip("pxr")

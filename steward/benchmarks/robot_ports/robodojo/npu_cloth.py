@@ -41,7 +41,7 @@ def topology(vertices, faces):
             else:
                 edges[key] = opposite
     neighbours = [[] for _ in x]
-    model = np.zeros((len(x), 4 + 4 * SPRINGS), dtype=np.float32)
+    model = np.zeros((len(x), 4 + 8 * SPRINGS), dtype=np.float32)
     # Each vertex owns a third of every incident triangle in the unloaded shirt.
     a, b, c = points[faces].transpose(1, 0, 2)
     share = np.linalg.norm(np.cross(b-a, c-a), axis=1)/6
@@ -63,6 +63,24 @@ def topology(vertices, faces):
             raise ValueError("Too many incident cloth triangles")
         model[i, start] = len(incident[i])//2
         model[i, start+1:start+1+len(incident[i])] = incident[i]
+    # Each incident face stores the three vertices opposite its oriented
+    # edges and the lower bound on its signed double area. A missing neighbour
+    # contributes zero because its opposite vertex coincides with the first.
+    a, b, c = mapping[faces].T
+    sides = np.concatenate([np.stack((a, b, c), 1), np.stack((b, c, a), 1), np.stack((c, a, b), 1)])
+    reverse = {(j, i): k for i, j, k in sides}
+    opp = np.array([reverse.get((i, j), i) for i, j, _ in sides]).reshape(3, -1)
+    ring = sum(np.cross(x[i]-x[j], x[k]-x[j])
+               for i, j, k in ((a,b,opp[0]), (b,c,opp[1]), (c,a,opp[2])))
+    ring /= np.maximum(np.linalg.norm(ring, axis=1, keepdims=True), 1.e-12)
+    # Half the rest double area, capped at the initial projection for existing folds.
+    bound = np.minimum(3*share, (np.cross(x[b]-x[a], x[c]-x[a])*ring).sum(1))
+    cursor = np.zeros(len(x), dtype=np.int32)
+    for (i,j,k), (u,v,w), limit in zip(mapping[faces], opp.T, bound, strict=True):
+        for vertex, first, second, third in ((i,u,v,w), (j,v,w,u), (k,w,u,v)):
+            start = 3+4*SPRINGS+4*cursor[vertex]
+            model[vertex,start:start+4] = first, second, third, limit
+            cursor[vertex] += 1
     return x, mapping, model
 
 
@@ -119,7 +137,7 @@ class NpuCloth:
             raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
         self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
         try:
-            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v3
+            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v4
         except AttributeError as exc:
             raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3
@@ -128,7 +146,7 @@ class NpuCloth:
         x, self.mapping, model = topology(mesh.vertices, mesh.faces)
         self.n = len(x)
         self.stride = (self.n + 31) // 32 * 32
-        state = np.zeros(self.stride * 30, np.float32)
+        state = np.zeros(self.stride * 27, np.float32)
         state[:3*self.n] = x.ravel()
         self.data = torch.from_numpy(state).to(device)
         self.scratch = torch.empty((self.stride, SCRATCH), dtype=torch.float32, device=device)

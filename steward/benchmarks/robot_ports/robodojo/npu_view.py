@@ -11,6 +11,11 @@ from physx_view import table_mesh
 from npu_surface import StudioShader
 
 
+def optical_mm(depth):
+    """Truncate positive optical-axis metres to integer millimetres, saturating at 65535."""
+    return torch.where(depth > 0, (depth * 1000).clamp_max(65535), 0.).to(torch.int32)
+
+
 def mirror_camera(camera, table, height):
     """Reflect a camera across the top and reverse its x axis to retain handedness."""
     n = table[:3, 2]
@@ -133,7 +138,8 @@ class NpuView:
         mirrored = self.shader.mirror(bounce.flip(1))
         depth, ids, batch = self._project(camera, poses, lens, h, w)
         rgb = self.shader.shade(depth, ids, batch, mirrored)
-        mm = torch.where((depth > 0) & (depth < 65.535), (depth * 1000).round(), 0.).to(torch.int32)
+        # Match the recorded distance_to_image_plane conversion. Invalid rays stay at zero.
+        mm = optical_mm(depth)
         if rgb.device != self.device or mm.device != self.device:
             raise RuntimeError("Expected RGB-D output on the selected NPU")
         result = rgb.cpu().numpy(), mm.cpu().numpy().astype(np.uint16)

@@ -20,6 +20,10 @@ def test_welded_edge_has_two_triangles_and_one_cross_spring():
     incidents = model[:, 2+2*SPRINGS:-1]
     assert incidents[:, 0].sum() == 6
     assert set(incidents[ids[0], 1:3]) == {ids[1], ids[2]}
+    # Only the diagonal has a second face. Its opposite corner is id 3.
+    ring = model[:, 3+4*SPRINGS:-1].reshape(len(x), SPRINGS, 4)
+    np.testing.assert_allclose(ring[ids[0], 0], [ids[0], ids[3], ids[2], .5])
+    np.testing.assert_allclose(ring[ids[1], :2, 3], [.5, .5])
     assert model[:, 0].sum() == 10
     assert model[:, 1].sum() == 12
     a, b = model[ids[[0, 3]]]
@@ -123,7 +127,7 @@ def test_partial_interval_cannot_publish_a_cloth_state():
     cloth.feedback = torch.zeros((40, 16))
     cloth.feedback[:, 2] = 20
     cloth.feedback[-1, 2] = 19
-    cloth.data = torch.zeros(30*32)
+    cloth.data = torch.zeros(27*32)
     with pytest.raises(RuntimeError, match="Incomplete"):
         cloth.readback()
     assert cloth.data is None and cloth.feedback is None and cloth.steps == 0
@@ -266,6 +270,13 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
         gap = sum(q[6:8])+sum(world.pads[:2])
         assert gap == pytest.approx(2*.004-.005, abs=1.e-5)
         assert sum(q[14:]) < 1.e-5
+        # The drive opens beyond one unloaded layer while remaining below
+        # the original capture width. A squeezed patch must detach here.
+        target[6:8] = .011
+        for _ in range(8):
+            world.step(target)
+        assert .008 < sum(world.positions()[6:8])+offset < .034
+        assert cloth.counts == [0, 0]
         target[6:8] = .044
         for _ in range(8):
             world.step(target)

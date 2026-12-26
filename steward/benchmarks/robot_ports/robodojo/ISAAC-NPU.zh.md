@@ -57,35 +57,51 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
 
 这条命令检查默认评测布局（种子 0、布局 0、上衣 00009）。改为 `serve` 可控制双臂。每个 40 毫秒动作推进十步 X5 动力学。每步在同一条 NPU 流上交换两指实测位姿和衣物接触信息，布料推进两步，每步 2 毫秒、迭代 16 次。AscendC 计算重力、拉伸、弯曲、桌面摩擦、粒子间和点边自接触。主机准备拓扑、同步 USD 并判定折叠状态。T2 更新网格法线和剔除范围，着色器根据掌部和指尖位置估算衣物遮光。
 
-夹指闭合时，粒子相对两指内壁柔性附着，张开后释放。AscendC 根据附着布面的静止面积估算层数，用弯曲刚度近似法向弹簧刚度。两指在驱动力下压缩夹层，最小厚度取两倍壁面静止偏移减一个粒子直径，本布局为 3 毫米。每个微步中途刷新自接触，结束时按压缩后的位置检查邻近三角面和指垫的分离轴，并对每个顶点应用最深的一次修正。下一步用世界坐标速度推进未压缩位置，压缩方向会额外耗散。指垫接收夹层和桌面支撑反馈，未回传三角面修正冲量或完整衣重，也未模拟过载滑脱和连续碰撞。着色器沿四个指尖的反射方向采样衣物体素，估算布料反光。升级后需同时重编两个动态库。
+夹指闭合时，粒子相对两指内壁柔性附着。AscendC 根据附着布面的静止面积估算层数，用弯曲刚度近似法向弹簧刚度。两指在驱动力下压缩夹层，最小厚度取两倍壁面静止偏移减一个粒子直径，本布局为 3 毫米。粒子速度按卸载坐标计算。夹指张开时，已压缩的布料在压力消失时释放，达到原开度阈值也会释放。
 
-另行回放[官方 X5 演示](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5)时先安装 `h5py`，并使用新的输出目录。脚本校验 HDF5 摘要并检查 305 条动作与下一帧的 14 维状态逐项相同。脚本复制种子 0、布局 1 的模板，按这段演示拟合上衣 00004 的初始位姿及材质，保留原始布局。相机内参来自录像，腕部外参来自 X5 仿真。
+每个微步开始和中途，用共边邻面的面积加权法向约束三角面的有向面积，减少局部塌缩和翻面。下界取静止面积一半与初始投影面积的较小值。中途刷新自接触，结束时按压缩后的坐标检查附近三角面和指垫的分离轴，每个顶点只接受最深的一次修正。指垫接收夹层和桌面支撑反馈，未回传三角面修正冲量或完整衣重，也未模拟过载滑脱和连续碰撞。着色器沿四个指尖的反射方向采样衣物体素，估算布料反光。升级后须在新目录重编两个动态库。
+
+另行回放[官方 X5 演示的 RGB-D 版](https://modelscope.cn/api/v1/datasets/RoboDojo-Benchmark/RoboDojo/repo?Revision=ec971650b4949d81893d5daa0f30f2ae744f9548&FilePath=data/RoboDojo_depth/fold_clothes/arx_x5/data/episode_0000002.hdf5)时先安装 `h5py`，使用新的输出目录。将文件放在下方 `demo` 指定的位置。脚本校验 HDF5 摘要，也接受[仅含 RGB 的版本](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5)。两份录像中 306 帧三路 JPEG、相机内外参和 14 维动作及状态逐项相同。脚本复制种子 0、布局 1 的模板，按这段演示拟合上衣 00004 的初始位姿及材质，保留原始布局。相机内参来自录像，腕部外参来自 X5 仿真。
 
 ```bash
-demo=data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5
+demo=data/RoboDojo_depth/fold_clothes/arx_x5/data/episode_0000002.hdf5
 python "$port/replay_fold.py" --assets "$ROBODOJO_ASSETS" --demo "$demo" \
   --out "$build/fold-2" --all-frames
 python "$port/check_fold_contact.py" --assets "$ROBODOJO_ASSETS" \
   --trajectory "$build/fold-2/trajectory.npz" --out "$build/fold-2/contact"
+python "$port/compare_depth.py" --demo "$demo" --run "$build/fold-2" --out "$build/fold-depth"
 ```
 
-回放在首次终局时结束。省略 `--all-frames` 只保存部分视图。输出包含 `layout.json`、`eval.json`、`trajectory.npz`、`reference/` 下的原始 JPEG、`candidate/` 下的 RGB 与毫米深度 PNG，以及 `report.json` 中各相机的 RGB 误差。录像没有原生驱动指令、深度、接触或衣物顶点轨迹。拟合演示不能衡量策略成功率，也无法证明 GPU 一致性。
+首次终局时停止。省略 `--all-frames` 只保存部分视图，无法计算完整深度指标。输出包含 `layout.json`、`eval.json`、`trajectory.npz`、`reference/` 下的原始 JPEG、`candidate/` 下的 RGB 和毫米深度 PNG，以及 `report.json` 中各相机的 RGB 误差。`compare_depth.py` 需要 RGB-D 版，逐帧核对 JPEG、帧号和相机，另存 `depth.csv` 和 `report.json`。
 
-在 910B3 上，第 298 步衣袖和下摆通过几何检查，双手张开并归位。稀疏采图与全帧采图两次运行的 299 个状态中，关节值和衣物顶点坐标逐个相同。9,455 个粒子共推进 6,360 个微步，含 0.8 秒沉降。剔除前四组预热后，三路 RGB-D 合计渲染与读回耗时中位数 390 毫秒，P90 为 411 毫秒，未计入物理、场景更新及文件写入。
+305 条有效动作逐条等于下一帧的状态。两臂各六个关节及末端法兰是[仿真实测值](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/observation_manager/obs_manager.py#L141-L211)，夹爪字段记录[上次指令](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/robot_manager/robot_manager.py#L140-L185)。本次将前 298 条动作作为目标。记录缺少独立的 250 Hz 驱动指令、指关节实测值、接触和衣物顶点轨迹。这条拟合回放只能评估跟踪及可见表面，不能推算策略成功率或确认 GPU 物理一致性。
 
-| 第 0–298 步，同布局和动作 | [单向驱动](isaac-fold.csv) | [夹持反馈与遮光](isaac-fold-contact.csv) | [压缩与反射](isaac-fold-pressure.csv) |
-|---|---:|---:|---:|
-| 头部 / 左腕 / 右腕 RGB 平均绝对误差（满量程 255） | 12.87 / 19.95 / 21.51 | 12.84 / 21.08 / 21.23 | 12.88 / 18.16 / 19.02 |
-| 897 对 RGB 整体平均绝对误差 / PSNR | 18.11 / 17.71 dB | 18.38 / 17.31 dB | 16.69 / 18.31 dB |
-| 头部衣物与固定颜色掩膜的 IoU，平均 / 末帧 | 88.94% / 76.76% | 90.24% / 79.96% | 88.84% / 70.28% |
-| 布面穿入指垫的帧数 / 每帧平均穿入面积 | 154 / 131.95 mm² | 0 / 0 mm² | 0 / 0 mm² |
-| 布料严格自交帧数 / 逐帧累计面片对数 | 65 / 259 | 141 / 482 | 157 / 432 |
+在 910B3 上，第 298 步衣袖和下摆通过几何检查，双手张开并归位。分别使用 RGB 和 RGB-D 文件回放，两次的 299 组关节、衣物顶点和附着计数相同，1,794 张 RGB 与深度 PNG 逐字节相同。9,455 个粒子共推进 6,360 个微步，含 0.8 秒沉降。RGB-D 版剔除前四组预热后，三路渲染与读回合计耗时中位数 385 毫秒，P90 为 407 毫秒，未计入物理、场景更新及文件写入。
 
-`check_fold_contact.py` 读取 X5 的 `Robots/x5/meshes/link{7,8}.STL`，逐帧把衣物三角面裁剪到四块指垫的碰撞盒内。检查范围不含手指外壳、布料厚度和帧间运动。严格自交只统计焊接后无共享顶点、边穿过另一三角面内部的面片对，排除共面和边界接触。三版末帧自交均为零。离线投影的 `head_color_iou` 用官方 JPEG 颜色估计衣物区域，`head_visible_iou` 还扣除仿真双臂投影，两者均无人工标注。
+| 第 0–298 步，同布局和动作 | [单向驱动](isaac-fold.csv) | [夹持反馈与遮光](isaac-fold-contact.csv) | [压缩与反射](isaac-fold-pressure.csv) | [有向面积约束与释放](isaac-fold-area.csv) |
+|---|---:|---:|---:|---:|
+| 头部 / 左腕 / 右腕 RGB 平均绝对误差（满量程 255） | 12.87 / 19.95 / 21.51 | 12.84 / 21.08 / 21.23 | 12.88 / 18.16 / 19.02 | 12.82 / 18.04 / 18.65 |
+| 897 对 RGB 整体平均绝对误差 / PSNR | 18.11 / 17.71 dB | 18.38 / 17.31 dB | 16.69 / 18.31 dB | 16.50 / 18.44 dB |
+| 头部衣物与固定颜色掩膜的 IoU，平均 / 末帧 | 88.94% / 76.76% | 90.24% / 79.96% | 88.84% / 70.28% | 90.31% / 84.42% |
+| 布面穿入指垫的帧数 / 每帧平均穿入面积 | 154 / 131.95 mm² | 0 / 0 mm² | 0 / 0 mm² | 0 / 0 mm² |
+| 布料严格自交帧数 / 逐帧累计面片对数 | 65 / 259 | 141 / 482 | 157 / 432 | 78 / 287 |
 
-固定上一版的关节和衣物轨迹，只加入平滑的指尖反射，650/897 对画面误差下降，整体 MAE 从 18.38 降至 18.16。同一离线渲染入口抽查的 39 张深度图逐像素相同。加入压缩后，左腕第 70 步 MAE 从 44.9 降至 22.1。夹爪合拢更接近录像，但衣物自交帧数增加，末帧轮廓重合度下降。
+`check_fold_contact.py` 读取 X5 的 `Robots/x5/meshes/link{7,8}.STL`，逐帧把衣物三角面裁剪到四块指垫的碰撞盒内。检查范围不含手指外壳、布料厚度和帧间运动。严格自交只统计焊接后无共享顶点、边穿过另一三角面内部的面片对，排除共面和边界接触。四版末帧自交均为零。离线投影的 `head_color_iou` 用官方 JPEG 颜色估计衣物区域，`head_visible_iou` 还扣除仿真双臂投影，两者均无人工标注。
 
-在 640×480 腕图第 335–345 行（从 0 起），取红通道低于 40 且连续至少 8 像素的暗段，计算每行最外端之间的跨度，再取中位数。左腕第 47 步、右腕第 153 和 239 步的跨度，官方为 173、173、174 像素，上一版为 317、354、274 像素，本版为 193、191、190 像素。此值受光照和遮挡影响，只反映外轮廓，无法还原真实指间距。
+与压缩版相比，897 对图中有 509 对 RGB 误差降低。右腕第 247 帧退步最多，从 18.18 增至 21.72。第 162 帧的布面自交最多，达 12 对。末帧仍能看出衣物宽度、褶皱、机械臂反光和阴影差异。
+
+按 `approximate_depths` 比较光轴深度。仅计双方都命中且未饱和的像素，排除 0 和 65535，按像素数汇总。折衣的 275,558,400 个像素均有效。NPU 按官方方式截断至整毫米，压缩版取最近整数，版本差异包含量化变化。头部衣物区域按官方 JPEG 颜色固定，候选图中露出的桌面或遮挡也计入误差。
+
+| 深度误差 | 压缩版 | 有向面积约束版 |
+|---|---:|---:|
+| 头部 / 左腕 / 右腕平均绝对误差（毫米） | 2.08 / 6.33 / 5.29 | 1.66 / 5.90 / 4.94 |
+| 全图平均绝对误差 / P95（毫米） | 4.57 / 18 | 4.17 / 17 |
+| 绝对误差不超过 5 毫米的像素 | 84.54% | 84.97% |
+| 头部衣物区域平均绝对误差 / P95（毫米） | 5.13 / 20 | 4.82 / 19 |
+
+按相同帧号对照录像，12 个臂关节的平均绝对误差为 0.00243 弧度。双侧法兰位置和旋转平均误差为 1.445 毫米和 0.343°，腕部相机光心与光轴方向平均误差为 1.662 毫米和 0.285°。末帧头部衣物区域深度误差仍为 11.12 毫米。
+
+在 640×480 腕图第 335–345 行（从 0 起），取红通道低于 40 且连续至少 8 像素的暗段，计算每行最外端之间的跨度，再取中位数。左腕第 47 步、右腕第 153 和 239 步的跨度，官方为 173、173、174 像素，压缩版为 193、191、190 像素，有向面积约束版为 193、192、190 像素。此值受光照和遮挡影响，只反映外轮廓，无法还原真实指间距。
 
 | 第 153 步右腕 | 第 298 步头部 |
 |---|---|
@@ -180,11 +196,11 @@ python "$port/replay_demo.py" --backend isaac-npu --assets "$ROBODOJO_ASSETS" \
   --demo "$build/data/$demo" --out "$build/replay" --all-frames
 ```
 
-演示文件把下一帧实测状态当作当前动作目标，另有三路 JPEG、相机标定和末端法兰位姿。文件不含原评测布局、驱动子步、独立指关节编码器、方块位姿、深度和设备记录。回放将首帧三个方块顶面中心投影到桌面上方 35 毫米的平面，估算初始位置。第 35、120、197 步的腕部图像与 35 毫米方块的投影轮廓吻合。RGB 指标按相同帧号全图计算，包含相机跟踪与布局估算误差。回放实测状态目标只能衡量跟踪误差。
+这份 RGB 文件将下一帧的手臂实测值与夹爪指令作为动作目标，另有三路 JPEG、相机标定和末端法兰位姿。文件不含原评测布局、驱动子步、独立指关节编码器、方块位姿、深度和设备记录。回放将首帧三个方块顶面中心投影到桌面上方 35 毫米的平面，估算初始位置。第 35、120、197 步的腕部图像与 35 毫米方块的投影轮廓吻合。RGB 指标按相同帧号全图计算，包含相机跟踪与布局估算误差。回放实测状态目标只能衡量跟踪误差。
 
 ## 独立演示的光照对照
 
-[演示 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5)未参与调光。两端使用录像内参和[同一步的位姿](examples/episode_0000001-poses.npz)。机器人、两指、积木及相机外参全部来自一次昇腾回放。根据初始头部画面和第 35、118、197 帧腕部轮廓估算 35 毫米积木的布局。录像缺少积木位姿和深度真值。排除这 4 个时刻后，剩余 792 张图的 RGB 平均绝对误差为 CPU 13.72、NPU 12.66。
+[演示 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5)未参与调光。两端使用录像内参和[同一步的位姿](examples/episode_0000001-poses.npz)。机器人、两指、积木及相机外参全部来自一次昇腾回放。根据初始头部画面和第 35、118、197 帧腕部轮廓估算 35 毫米积木的布局。录像缺少积木位姿。排除这 4 个时刻后，剩余 792 张图的 RGB 平均绝对误差为 CPU 13.72、NPU 12.66。
 
 | 机位 | CPU MAE | NPU MAE | CPU PSNR（dB） | NPU PSNR（dB） |
 |---|---:|---:|---:|---:|
@@ -193,7 +209,7 @@ python "$port/replay_demo.py" --backend isaac-npu --assets "$ROBODOJO_ASSETS" \
 | 右腕 | 15.73 | 14.57 | 21.72 | 22.09 |
 | 全部 | 13.71 | 12.65 | 22.40 | 22.95 |
 
-[804 组画面](isaac-views-0000001.csv)中有 788 组的 NPU 结果与官方 JPEG 的 RGB 平均绝对误差更低。两端 RGB 平均绝对误差为 3.41，深度平均绝对误差为 0.00045 毫米。相对官方演示的误差包含回放轨迹和光照差异。此前图册把夹爪指令当成了手指位置。修正后，268 帧中四个指垫与三个方块的包围盒最大穿透量从 17.13 降至 0.0143 毫米。未检查相邻帧间的子步。
+[804 组画面](isaac-views-0000001.csv)中有 788 组的 NPU 结果与官方 JPEG 的 RGB 平均绝对误差更低。两端 RGB 平均绝对误差为 3.41。在两端均四舍五入的旧版测试中，深度平均绝对误差为 0.00045 毫米。相对官方演示的误差包含回放轨迹和光照差异。此前图册把夹爪指令当成了手指位置。修正后，268 帧中四个指垫与三个方块的包围盒最大穿透量从 17.13 降至 0.0143 毫米。未检查相邻帧间的子步。
 
 在 NPU 环境中加载 CPU 光栅扩展和 `h5py`。加 `--frames 35 52 145 210` 可快速试跑。默认只渲染。加 `--verify-replay` 可在渲染前重放 267 条动作，校验全部物体和相机位姿。旧版档案缺少同步相机数据，请用随代码提供的新版档案。
 
@@ -207,7 +223,20 @@ demo1=data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5
 hf download RoboDojo-Benchmark/RoboDojo "$demo1" --repo-type dataset --revision 7289160159f99f9a65d3dc56921b053e14676326 --local-dir "$build/data"
 PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/compare_demo_views.py" \
   --assets "$ROBODOJO_ASSETS" --demo "$build/data/$demo1" \
-  --poses "$port/examples/episode_0000001-poses.npz" --out "$build/views"
+  --poses "$port/examples/episode_0000001-poses.npz" --out "$build/views" --verify-replay
+```
+
+另下载[官方 RGB-D 版](https://modelscope.cn/api/v1/datasets/RoboDojo-Benchmark/RoboDojo/repo?Revision=7b3c27392d3ffce249a106d0391f3347510a9790&FilePath=data/RoboDojo_depth/stack_blocks/arx_x5/data/episode_0000001.hdf5)到下方 `stack_rgbd` 路径。它也可以直接用于上方 `--demo`。两版 268 帧的三路 JPEG、标定、动作和状态逐项相同。回放核对了全部 267 条动作后的连杆和相机变换，绝对容差为 0.000001。两端共用同一组位姿，双腕光心和光轴相对录像的平均误差为 0.954 毫米和 0.173°。位姿包不含关节读数，比较器只使用校验过的变换。
+
+[804 对深度图](isaac-stack-depth.csv)中，NPU 相对官方深度的平均绝对误差为 1.805 毫米，CPU 为 2.140 毫米，P95 均为 3 毫米。NPU 的头部、左腕和右腕分别为 1.39、1.42 和 2.61 毫米。CPU 取最近整数，NPU 和官方记录截断至整毫米。两端平均相差 0.493 毫米，量化会影响比较，不能把差值全部归因于几何精度。
+
+```bash
+stack_rgbd=data/RoboDojo_depth/stack_blocks/arx_x5/data/episode_0000001.hdf5
+for backend in npu cpu; do
+  python "$port/compare_depth.py" --demo "$stack_rgbd" --run "$build/views" \
+    --backend "$backend" --poses "$port/examples/episode_0000001-poses.npz" \
+    --out "$build/views-depth-$backend"
+done
 ```
 
 ## 实际控制指令回放
@@ -251,4 +280,4 @@ python "$port/compare_isaac.py" capture --backend isaac --assets "$ROBODOJO_ASSE
 python "$port/compare_isaac.py" compare --gpu "$build/rtx" --npu "$build/ascend" --out "$build/comparison.json"
 ```
 
-比较器核对 RGB、毫米深度、相机标定、关节、方块位姿和最后一个子步的 18 对方块接触。退出码 0 表示采样值完全相同，1 表示有差异，2 表示对照无效。当前还没有原生 RTX 配对数据。
+比较器核对 RGB、毫米深度、相机标定、关节、方块位姿和最后一个子步的 18 对方块接触。退出码 0 表示采样值完全相同，1 表示有差异，2 表示对照无效。目前仍缺少同布局、同驱动且带接触信息的原生 RTX 采集。

@@ -13,6 +13,8 @@ from replay_demo import rgb_errors
 
 
 DEMO_SHA256 = "56604d1ae7142b2945baf4aa33e061d9f7f464383156d1d074c5f590bbc31cab"
+DEPTH_SHA256 = "539dc148444be10d496da8d01a77640b0c9df1728816963e834f63c200dd9437"
+CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 SAMPLES = (0, 41, 47, 70, 90, 153, 176, 196, 239, 255, 264, 285)
 
 
@@ -40,7 +42,7 @@ def targets(h5):
     return actions[:-1]
 
 
-def run(backend, profile, h5, out, all_frames):
+def run(backend, profile, h5, out, all_frames, *, demo_sha256):
     from PIL import Image
 
     layout_hash = hashlib.sha256((out/"layout.json").read_bytes()).hexdigest()
@@ -48,6 +50,7 @@ def run(backend, profile, h5, out, all_frames):
     targets_25hz = targets(h5)
     views = backend.engine.view
     records, captures, times = [], [], []
+    names = ("L_link6", "R_link6")
     for t in range(len(targets_25hz)+1):
         if t:
             action = action_dict(targets_25hz[t-1])
@@ -56,13 +59,15 @@ def run(backend, profile, h5, out, all_frames):
                 joints.update(zip(port.arm["chains"][side], action[tag+"_arm_joint_state"], strict=True))
                 gripper[side] = action[tag+"_ee_joint_state"][0]
             port.command(dict(joints=joints, gripper=gripper))
+        cameras = np.stack([backend.camera(name) for name in CAMERAS])
+        flanges = np.stack([backend.engine.frames[name] for name in names])
         records.append((backend.engine.vertices.copy(), list(backend.state().values()),
-                        backend.engine.cloth.counts, backend.success))
+                        backend.engine.cloth.counts, backend.success, cameras, flanges))
         if all_frames or t in SAMPLES or t == len(targets_25hz) or backend.done:
             start = time.perf_counter()
             # Use the recorded intrinsics. Both wrist poses come from this run's X5 solver.
             images = {name: views.render(name, K=h5[f"vision/{name}/intrinsic_matrix"][()],
-                                        world_from_optical=backend.camera(name)) for name in port.camera_ids}
+                                        world_from_optical=cameras[i]) for i, name in enumerate(CAMERAS)}
             times.append(time.perf_counter()-start)
             for name, (rgb, mm) in images.items():
                 (out/"reference"/f"{name}_{t}.jpg").write_bytes(bytes(h5[f"vision/{name}/colors"][t]))
@@ -72,15 +77,15 @@ def run(backend, profile, h5, out, all_frames):
         if backend.done:
             break
     port.dump()
-    vertices, joints, counts, success = zip(*records, strict=True)
+    vertices, joints, counts, success, cameras, flanges = zip(*records, strict=True)
     np.savez(out/"trajectory.npz", vertices=vertices, faces=views.mesh.faces, joints=joints,
-             counts=counts, success=success, fps=25)
+             counts=counts, success=success, fps=25, cameras=cameras, frames=flanges, names=names)
     evidence = backend.evidence()
     if (evidence["physics_steps"] != 10*(len(records)-1)
             or evidence["cloth"]["microsteps"] != 20*(len(records)-1+20)
             or evidence["render_frames"] != len(captures)*3):
         raise RuntimeError("Unexpected X5, garment or camera sample count")
-    return dict(demo_sha256=DEMO_SHA256, layout_sha256=layout_hash, transitions=backend.steps,
+    return dict(demo_sha256=demo_sha256, layout_sha256=layout_hash, transitions=backend.steps,
                 available_transitions=len(targets_25hz), paired_states=len(captures),
                 violation=bool(backend.engine.goal.violation), terminal=bool(backend.done),
                 development_success=bool(backend.success), official=False, device=evidence,
@@ -97,8 +102,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--all-frames", action="store_true")
     args = parser.parse_args()
-    if hashlib.sha256(args.demo.read_bytes()).hexdigest() != DEMO_SHA256:
-        parser.error("Expected fold_clothes/arx_x5/data/episode_0000002.hdf5 from revision 7289160")
+    with args.demo.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest not in (DEMO_SHA256, DEPTH_SHA256):
+        parser.error("Expected X5 fold_clothes 0000002 from 7289160 (RGB) or ec97165 (RGB-D)")
     args.out.mkdir(parents=True)
     for folder in ("reference", "candidate"):
         (args.out/folder).mkdir()
@@ -108,7 +115,7 @@ def main():
     with h5py.File(args.demo, "r") as h5:
         backend = IsaacNpu(profile, args.assets, "fold_clothes", path)
         try:
-            report = run(backend, profile, h5, args.out, args.all_frames)
+            report = run(backend, profile, h5, args.out, args.all_frames, demo_sha256=digest)
         finally:
             backend.close()
     (args.out/"report.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n", encoding="utf8")
