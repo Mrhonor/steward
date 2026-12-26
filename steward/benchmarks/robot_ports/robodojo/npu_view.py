@@ -11,6 +11,18 @@ from physx_view import table_mesh
 from npu_surface import StudioShader
 
 
+def mirror_camera(camera, table, height):
+    """Reflect a camera across the top and reverse its x axis to retain handedness."""
+    n = table[:3, 2]
+    plane = table[:3, 3] + height * n
+    reflection = np.eye(3) - 2 * np.outer(n, n)
+    result = np.eye(4)
+    result[:3, 3] = plane + reflection @ (camera[:3, 3] - plane)
+    result[:3, :3] = reflection @ camera[:3, :3]
+    result[:3, 0] *= -1
+    return result
+
+
 def make_renderer(meshes):
     """Pass a single immutable USD geometry pack through T2's geometry-only SAPIEN loader."""
     npu_src = str(Path(__file__).resolve().parents[3] / "npu" / "src")
@@ -59,7 +71,7 @@ class NpuView:
         self.table_height = layout["Table"]["scale"][2] / 2
         self.light = Lighting(assets, layout)
         self.light.sun[0] *= -1
-        self.frames_rendered = self.shadow_passes = 0
+        self.frames_rendered = self.shadow_passes = self.reflection_passes = 0
         self.previous = None
         self.renderer = make_renderer(self.meshes)
         try:
@@ -68,12 +80,11 @@ class NpuView:
             self.renderer.close()
             raise
 
-    def _project(self, camera, poses, lens, h, w, *, shadow=False):
+    def _project(self, camera, poses, lens, h, w, *, shadow=False, mirror=False):
         from proxy2real_render.scene import CameraView, Frame
         view = CameraView("x5", lens, camera, h, w)
-        if shadow:
-            # Only moving objects and the stand occlude the table. Put all other geometry
-            # behind the light, including room vertices authored in world coordinates.
+        if shadow or mirror:
+            # Keep only the robot, blocks and stand in the shadow and reflected views.
             poses = poses.copy()
             poses[self.table_id:, :3, 3] = camera[:3, 3] - 100 * camera[:3, 2]
         batch = self.renderer.prepare_views(Frame(self.frames_rendered, poses, (view,)))
@@ -114,8 +125,14 @@ class NpuView:
             self.previous = poses
         k = spec["K"]
         lens = k[0, 0], k[1, 1], k[0, 2], k[1, 2]
-        depth, ids, batch = self._project(camera, poses, lens, spec["height"], spec["width"])
-        rgb = self.shader.shade(depth, ids, batch)
+        h, w = spec["height"], spec["width"]
+        reflected = mirror_camera(camera, poses[self.table_id], self.table_height)
+        mirrored_lens = (lens[0], lens[1], w - lens[2], lens[3])
+        bounce, _, _ = self._project(reflected, poses, mirrored_lens, h, w, mirror=True)
+        self.reflection_passes += 1
+        mirrored = self.shader.mirror(bounce.flip(1))
+        depth, ids, batch = self._project(camera, poses, lens, h, w)
+        rgb = self.shader.shade(depth, ids, batch, mirrored)
         mm = torch.where((depth > 0) & (depth < 65.535), (depth * 1000).round(), 0.).to(torch.int32)
         if rgb.device != self.device or mm.device != self.device:
             raise RuntimeError("Expected RGB-D output on the selected NPU")
@@ -124,10 +141,11 @@ class NpuView:
         return result
 
     def evidence(self):
-        """Count successful readbacks and device light passes, excluding T2 capacity retries."""
+        """Count successful readbacks and device passes, excluding T2 capacity retries."""
         return dict(device=str(self.device), raster="ascendc-t2", shading="torch_npu-studio",
                     triangles=sum(len(m.faces) for m in self.meshes.values()),
-                    frames=self.frames_rendered, shadow_passes=self.shadow_passes)
+                    frames=self.frames_rendered, shadow_passes=self.shadow_passes,
+                    reflection_passes=self.reflection_passes)
 
     def close(self):
         if self.renderer is not None:

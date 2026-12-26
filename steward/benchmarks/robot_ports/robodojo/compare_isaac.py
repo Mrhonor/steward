@@ -107,6 +107,27 @@ class GpuProbe:
         return dict(physics_device=str(ctx.device), gpu_dynamics=True, gpu=torch.cuda.get_device_name(0),
                     renderer="isaac-rtx", render_products=3, physics_steps=env.sim.unwrapped._sim_step_counter-self.start)
 
+    def camera(self, name):
+        # GPU PhysX does not update USD. Read the actual tiled Camera from Fabric after render.
+        import usdrt
+        from isaacsim.core.utils.stage import get_current_stage
+
+        cameras = self.env.capture_manager
+        path = cameras.camera_prim_paths[0][cameras.camera_names[0].index(name)]
+        stage = get_current_stage(fabric=True)
+        prim = stage.GetPrimAtPath(path)
+        if not prim or not prim.IsValid():
+            raise ValueError(f"Missing Fabric camera {path}")
+        hierarchy = usdrt.hierarchy.IFabricHierarchy().get_fabric_hierarchy(
+            stage.GetFabricId(), stage.GetStageIdAsStageId()
+        )
+        hierarchy.update_world_xforms()
+        # Gf matrices use row vectors. The optical camera points along +Z with +Y down.
+        world = hierarchy.get_world_xform(usdrt.Sdf.Path(path))
+        pose = np.asarray(world, dtype=float).T @ np.diag([1, -1, -1, 1])
+        check_poses(pose, ())
+        return pose
+
     def blocks(self):
         from env.scene_manager.contact_monitor import quat_wxyz_to_matrix, to_numpy
 
@@ -179,7 +200,7 @@ def record(backend, specs, actions, every, out, gpu):
                 rgb, depth = backend.capture(name, spec)
                 k = backend.views[name]["intrinsic_matrix"] if gpu else spec["K"]
                 data[name+"_K"] = np.asarray(k, dtype=float)
-                data[name+"_pose"] = np.asarray(backend.camera(name), dtype=float)
+                data[name+"_pose"] = np.asarray((gpu or backend).camera(name), dtype=float)
                 data[name+"_rgb"] = rgb.copy()
                 data[name+"_mm"] = depth.copy()
             path = out/f"frame_{step:04d}.npz"

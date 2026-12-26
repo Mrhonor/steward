@@ -31,31 +31,33 @@ def packed_link(link, index):
             *((lo+hi)/2), *((hi-lo)/2), *link["inertia"], link["mass"], link["axis"], link["low"], link["high"]]
 
 
-def link_spheres(link):
-    """Fit inscribed spheres for link contacts. Keep the bend in the third link."""
+def link_hull(link):
+    """Bound support loss by adding the vertex farthest outside the current hull."""
     from scipy.spatial import ConvexHull
 
-    hull = link["hull"].astype(float)
-    pieces = 4 if link["name"] == "link3" else 1
-    axis = np.ptp(hull, axis=0).argmax()
-    cuts = np.linspace(hull[:, axis].min(), hull[:, axis].max(), pieces+1)
-    spheres = []
-    for start, stop in zip(cuts[:-1], cuts[1:], strict=True):
-        points = hull[(hull[:, axis] >= start) & (hull[:, axis] <= stop)]
-        planes = ConvexHull(points).equations
-        grid = [np.linspace(lo, hi, 25 if i == axis else 7)[1:-1]
-                for i, (lo, hi) in enumerate(zip(points.min(0), points.max(0), strict=True))]
-        centers = np.stack(np.meshgrid(*grid), axis=-1).reshape(-1, 3)
-        radii = -(centers @ planes[:, :3].T + planes[:, 3]).max(1)
-        score = radii.copy()
-        for _ in range(12//pieces):
-            i = score.argmax()
-            if radii[i] <= 0:
-                raise ValueError("Empty X5 collision hull")
-            spheres.extend([*centers[i], radii[i]])
-            distance = np.linalg.norm(centers-centers[i], axis=1)
-            score = np.minimum(score, (distance+radii-radii[i])/2)
-    return spheres
+    raw = np.asarray(link["hull"], dtype=float)
+    points = raw[ConvexHull(raw).vertices]
+    if len(points) < 24:
+        raise ValueError("Unexpected reduced X5 collision topology")
+    # A full dimensional simplex exists along the initial segment, its
+    # farthest perpendicular and the farthest point from that triangle.
+    a = points[np.argmin(points[:, np.ptp(points, axis=0).argmax()])]
+    b = points[np.linalg.norm(points-a, axis=1).argmax()]
+    c = points[np.linalg.norm(np.cross(points-a, b-a), axis=1).argmax()]
+    d = points[np.abs((points-a) @ np.cross(b-a, c-a)).argmax()]
+    vertices = [a, b, c, d]
+    while len(vertices) < 24:
+        planes = ConvexHull(vertices).equations
+        violation = (points @ planes[:, :3].T + planes[:, 3]).max(axis=1)
+        vertices.append(points[violation.argmax()])
+    vertices = np.asarray(vertices)
+    faces = ConvexHull(vertices).simplices
+    if len(faces) != 44:
+        raise ValueError("Unexpected reduced X5 collision topology")
+    center = vertices.mean(axis=0)
+    radius = np.linalg.norm(vertices-center, axis=1).max()
+    # Three base-24 indices fit exactly into one float32.
+    return [*center, radius, *vertices.ravel(), *(faces @ [1, 24, 24*24])]
 
 
 class NpuWorld:
@@ -72,7 +74,7 @@ class NpuWorld:
         path = Path(lib).resolve(strict=True)
         self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
         try:
-            self.kernel = ctypes.CDLL(str(path)).advance_x5_v2
+            self.kernel = ctypes.CDLL(str(path)).advance_x5_v4
         except AttributeError as exc:
             raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*4
@@ -81,7 +83,8 @@ class NpuWorld:
         torch.npu.set_device(self.device)
         self.names = []
         self.boxes, self.masses, self.inertias = [], [], []
-        self.host = np.zeros(392, np.float32)
+        self.host = np.zeros(416, np.float32)
+        self.host[392::8] = .4  # Wake timers for the three dynamic blocks.
         self.transforms = self.host[34:298].reshape(22, 4, 3)
         self.state = self.model = None
 
@@ -120,13 +123,13 @@ class NpuWorld:
                     self.transforms[len(self.names)-1, 0] += (
                         self.transforms[len(self.names)-1, 1+link["axis"]] * link["home"] * (1 if i == 7 else -1))
         if prefix == "L_":
-            self.spheres = [value for link in links for value in link_spheres(link)]
+            self.hulls = [value for link in links for value in link_hull(link)]
             self.params = params
             return
         if params != self.params:
             raise ValueError("The two X5 arms must use the same mass properties and colliders")
-        model = np.array(self.boxes+self.masses+self.inertias+params+self.spheres, dtype=np.float32)
-        if model.shape != (760,) or not np.isfinite(model).all() or not np.isfinite(self.host).all():
+        model = np.array(self.boxes+self.masses+self.inertias+params+self.hulls, dtype=np.float32)
+        if model.shape != (1408,) or not np.isfinite(model).all() or not np.isfinite(self.host).all():
             raise ValueError("Invalid Ascend dynamics buffers")
         self.model = torch.from_numpy(model).to(self.device)
         self.host[388:390] = self.host[[8, 16]]

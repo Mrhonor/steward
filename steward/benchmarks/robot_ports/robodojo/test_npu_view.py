@@ -8,6 +8,23 @@ import numpy as np
 import pytest
 
 
+def test_mirror_camera_preserves_handedness_and_reflects_optical_rays():
+    pytest.importorskip("torch")
+    pytest.importorskip("pxr")
+    from npu_view import mirror_camera
+
+    table = np.eye(4)
+    table[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    table[1, 3] = .8
+    camera = np.eye(4)
+    camera[:3, 3] = [1, .2, 2]
+    result = mirror_camera(camera, table, .05)
+    assert np.linalg.det(result[:3, :3]) == pytest.approx(1.)
+    np.testing.assert_allclose(result[:3, 3], [1., 1.3, 2.])
+    # A mirrored pixel at W-x-.5 with principal point W-cx reverses the optical x ray.
+    np.testing.assert_allclose(result[:3, :3] @ [-.1, .4, 1.], [.1, -.4, 1.])
+
+
 def measure(view, engine, specs):
     """Time three sequential readbacks, including both light passes after each 1 mm change."""
     samples = []
@@ -70,6 +87,7 @@ def test_npu_studio_capture(tmp_path):
 
             initial = {key: compare(key) for key in port.camera_ids}
             assert view.evidence()["frames"] == 3
+            assert view.evidence()["reflection_passes"] == 3
             assert view.evidence()["shadow_passes"] == 2
             # In-place transforms must also invalidate the shared light passes.
             engine.frames["block_0"][2, 3] += .08
@@ -80,6 +98,7 @@ def test_npu_studio_capture(tmp_path):
             times = measure(view, engine, port.specs)
             evidence = view.evidence()
             assert evidence["frames"] == 76 and evidence["shadow_passes"] == 52
+            assert evidence["reflection_passes"] == 76
             print(json.dumps(dict(metrics=metrics, timing=times, evidence=evidence)))
         finally:
             view.close()

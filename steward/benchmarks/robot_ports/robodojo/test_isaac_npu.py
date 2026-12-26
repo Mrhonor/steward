@@ -160,3 +160,28 @@ def test_opposing_wrists_cannot_share_a_pose(x5):
     assert not any(contacts[:25]) and any(contacts[25:])
     frames = world.frames()
     assert frames["L_link6"][0, 3] < -.03 and frames["R_link6"][0, 3] > .03
+
+
+@pytest.mark.parametrize("name,fall,rest", [("pick30", .810671, .780), ("pick40", .820766, .785)])
+def test_release_matches_physx_after_loss_of_finger_contact(name, fall, rest):
+    """Compare the last airborne pose and the final resting height with the 4 ms SDK replay."""
+    from check_contacts import CASES, plan
+    from npu_dynamics import NpuWorld
+    from physx_stack import load_scene
+    from port import Rig, layout_file
+
+    assets = Path(os.environ["ROBODOJO_ASSETS"])
+    layout = json.loads(layout_file(assets, "stack_blocks", 0, CASES[name]).read_bytes())
+    rig = Rig("robodojo-arx-x5")
+    world = NpuWorld()
+    try:
+        load_scene(world, rig.profile, assets, layout)
+        heights = []
+        for row in plan(rig, name, layout, np.asarray(world.positions())):
+            world.step(row)
+            heights.append(world.frames()["block_0"][2, 3])
+        assert heights[112] > .90
+        assert heights[116] == pytest.approx(fall, abs=.001)
+        assert heights[-1] == pytest.approx(rest, abs=.0001)
+    finally:
+        world.close()

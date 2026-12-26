@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from npu_normals import LinkNormals
 from physx_light import normalized
 from physx_surface import TableFinish
 
@@ -93,7 +94,7 @@ class StudioShader:
                 if texture is None:
                     texture = np.rint(np.array(mesh.color) * 255).reshape(1, 1, 3)
                 elif not name.startswith("room_"):
-                    edge = 768 if name == "table" else 256
+                    edge = 768 if name == "table" else 512
                     texture = cv2.resize(texture, (edge, edge), interpolation=cv2.INTER_AREA)
                 h, w = texture.shape[:2]
                 slots[key] = (offset, w, h)
@@ -105,6 +106,12 @@ class StudioShader:
             raise ValueError("Expected Simple_Room_nolight with a ParquetFloor material")
         if offset >= 2**24:
             raise ValueError("X5 texture atlas exceeds exact FP32 addressing")
+        self.link_normals = LinkNormals(meshes, assets, device)
+        blocks = [meshes[f"block_{i}"] for i in range(3)]
+        self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
+                                         dtype=torch.int32, device=device)
+        self.radii = upload([np.ptp(m.vertices, axis=0).max() * .5 for m in blocks])
+        self.paint = upload([np.mean((m.texture / 255.) ** 2.2, (0, 1)) for m in blocks])
         self.materials = upload(records)
         self.colors = upload(np.concatenate(atlas))
         self.attrs = upload(np.concatenate(attrs))
@@ -172,7 +179,36 @@ class StudioShader:
             valid = valid & (gap >= limit)
         return shadow.clamp_max(1.)[..., None]
 
-    def shade(self, depth, triangles, batch):
+    def mirror(self, depth):
+        """Blur reflected coverage and the depth of the occluding surfaces."""
+        mask = (depth > 0).float()
+        return self._blur(mask, 3.2), self._blur(mask, 22.), self._blur(depth, 22.)
+
+    def _table_visibility(self, mirrored, depth):
+        # A longer reflected path yields a broader, fainter silhouette.
+        sharp, broad, distance = mirrored
+        hit_depth = distance / broad.clamp_min(1.e-5)
+        gap = (hit_depth - depth).clamp_min(0.)
+        blend = (gap / hit_depth.clamp_min(.001) * 8).clamp_max(1.)
+        mask = sharp * (1 - blend) + broad * blend
+        return (1 - .91 * mask * (.004 / (.004 + gap.square())))[..., None]
+
+    def _metal(self, poses, xyz, reflection, spec):
+        """Approximate nearby blocks as glossy reflectors with their mean linear albedo."""
+        centers = poses.index_select(0, self.block_ids)[:, :3, 3]
+        delta = centers - xyz[..., None, :]
+        distance2 = (delta * delta).sum(-1)
+        along = (delta * reflection[..., None, :]).sum(-1)
+        radius2 = self.radii.square()
+        spread = (.25 * along).square()
+        cover = ((radius2 - (distance2 - along.square())) / (spread + 1.e-6) + .5).clamp(0, 1)
+        cover = cover * (radius2 / (radius2 + spread)) * (along > 0).float()
+        near = (.08**2 / (.08**2 + distance2)).amax(-1, keepdim=True)
+        bounce = .004 * self.tint * (-reflection[..., 2:]).clamp_min(0.)
+        ambient = (spec * .295 + bounce) * (1 - .94 * near)
+        return ambient + (cover[..., None] * self.paint).sum(-2) * .018
+
+    def shade(self, depth, triangles, batch, mirrored):
         """Reconstruct positions on the winning triangles and shade in linear RGB."""
         h, w = depth.shape
         camera = batch.world_from_camera.reshape(4, 4)
@@ -187,8 +223,8 @@ class StudioShader:
         owner = self.owners.index_select(0, ids.reshape(-1)).reshape(h, w)
         local = _gather(batch.poses, owner).reshape(h, w, 4, 4)
         attr = _gather(self.attrs, ids)
-        normals = _rotate(attr[..., :3], local)
         points = _local(xyz, local)
+        normals = _rotate(self.link_normals.sample(ids, points, attr[..., :3]), local)
         uv = (points.unsqueeze(-2) * attr[..., 3:9].reshape(h, w, 2, 3)).sum(-1) + attr[..., 9:]
         slot, tw, th, rough, metal, block, wood, floor = _gather(self.materials, owner).unbind(-1)
         rgb = _sample(self.colors, uv[..., 0] * tw - .5, (1 - uv[..., 1]) * th - .5, tw, th, slot)
@@ -215,7 +251,7 @@ class StudioShader:
         env = fine * (1 - blend) + broad * blend
         shadow = self._shadow(xyz, owner)
         facing = (normals * self.sun).sum(-1, keepdim=True).clamp_min(0.)
-        diffuse = .40 + .82 * facing * (1 - .68 * shadow)
+        diffuse = .40 + .82 * facing * (1 - .58 * shadow)
         diffuse = torch.where(top, diffuse * 2.72, diffuse)
         block, wood, floor = (x[..., None] > 0 for x in (block, wood, floor))
         room = (owner > self.table_id)[..., None]
@@ -232,11 +268,12 @@ class StudioShader:
         diffuse = torch.where(floor, ambient * grain[..., 7:8], diffuse)
         f0 = .04 * (1 - metal) + base * metal
         fresnel = f0 + (torch.maximum(1 - rough, f0) - f0) * (1 - nv).pow(5)
-        spec = fresnel * env * (1 - .55 * shadow) * .30
+        spec = fresnel * env * (1 - .47 * shadow) * .30
         pole = .06 * self.overhead * reflection[..., 2:].clamp_min(0).pow(6) * (1 - .5 * shadow)
-        spec = torch.where(top, spec * self.polish + pole, spec)
+        table_spec = (spec * self.polish + pole) * self._table_visibility(mirrored, depth)
+        spec = torch.where(top, table_spec, spec)
         spec = torch.where(room, spec * .45, spec)
-        spec = torch.where(block, spec * 1.65, spec)
+        spec = torch.where(block, spec * .42, spec)
         normal = F.normalize(grain[..., 3:6] * 2 - 1, dim=-1)
         reflected = 2 * (normal * view).sum(-1, keepdim=True) * normal - view
         cosine = (reflected * self.floor_key).sum(-1, keepdim=True).clamp(0, 1)
@@ -244,8 +281,7 @@ class StudioShader:
         falloff = (1 - cosine) * exponent
         highlight = .34 * torch.exp(-falloff.square()) + .025 * cosine.pow(3.)
         spec = torch.where(floor, highlight * grain[..., 7:8], spec)
-        bounce = .004 * self.tint * (-reflection[..., 2:]).clamp_min(0.)
-        spec = torch.where(metal > .7, spec * .28 + bounce, spec)
+        spec = torch.where(metal > .7, self._metal(poses, xyz, reflection, spec), spec)
         diffuse = torch.where(metal > .7, diffuse * .18, diffuse)
         linear = base * (1 - metal) * diffuse + spec
         bright = (linear - .46).clamp_min(0.)
@@ -262,6 +298,6 @@ class StudioShader:
         image = torch.minimum(image, torch.maximum(across, along) + 12)
         gray = (image * self.luma).sum(-1).round()[None, None]
         contrast = F.max_pool2d(gray, 3, 1, 1) + F.max_pool2d(-gray, 3, 1, 1)
-        weight = ((contrast[0, 0] - 22) / 100).clamp(0., .8)[..., None]
+        weight = ((contrast[0, 0] - 22) / 100).clamp(.58, .85)[..., None]
         soft = self._blur(image.permute(2, 0, 1), .74).permute(1, 2, 0).round()
         return (image * (1 - weight) + soft * weight).round().byte()

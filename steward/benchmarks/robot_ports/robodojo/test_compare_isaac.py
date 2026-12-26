@@ -197,3 +197,36 @@ def test_runtime_evidence_is_required(native, update):
     fixture.steps = 3
     with pytest.raises(ValueError):
         audit.validate_evidence("isaac" if native else "isaac-npu", fixture.evidence() | update, 3, 2)
+
+
+def test_gpu_camera_reads_the_rendered_prim_from_fabric_after_motion(monkeypatch):
+    capture = SimpleNamespace(camera_names=[["cam_right_wrist", "cam_left_wrist"]],
+                              camera_prim_paths=[["/right", "/left"]])
+    probe = object.__new__(audit.GpuProbe)
+    probe.env = SimpleNamespace(capture_manager=capture)
+    current = np.array([[0., 1., 0., 0.], [-1., 0., 0., 0.],
+                        [0., 0., 1., 0.], [1., 2., 3., 1.]])
+    refreshed = []
+
+    def read(path):
+        assert path == "/left" and refreshed.pop()
+        return current
+
+    hierarchy = SimpleNamespace(update_world_xforms=lambda: refreshed.append(True), get_world_xform=read)
+    interface = SimpleNamespace(get_fabric_hierarchy=lambda fid, sid: {(41, 42): hierarchy}[fid, sid])
+    stage = SimpleNamespace(GetFabricId=lambda: 41, GetStageIdAsStageId=lambda: 42,
+                            GetPrimAtPath=lambda path: SimpleNamespace(IsValid=lambda: path == "/left"))
+    monkeypatch.setitem(sys.modules, "usdrt", SimpleNamespace(Sdf=SimpleNamespace(Path=str),
+                        hierarchy=SimpleNamespace(IFabricHierarchy=lambda: interface)))
+    monkeypatch.setitem(sys.modules, "isaacsim.core.utils.stage",
+                        SimpleNamespace(get_current_stage=lambda *, fabric: stage if fabric else None))
+    expected = np.array([[0., 1., 0., 1.], [1., 0., 0., 2.],
+                         [0., 0., -1., 3.], [0., 0., 0., 1.]])
+    np.testing.assert_array_equal(probe.camera("cam_left_wrist"), expected)
+    current[3, 0] = .25
+    assert probe.camera("cam_left_wrist")[0, 3] == .25
+    with pytest.raises(ValueError, match="Missing Fabric camera"):
+        probe.camera("cam_right_wrist")
+    current[3, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        probe.camera("cam_left_wrist")
