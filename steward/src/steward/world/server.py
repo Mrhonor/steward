@@ -91,7 +91,7 @@ class StewardHost:
                  chat: ChatConfig | None = None, phase: str | None = None, fallback_phase: str = DEFAULT_PHASE,
                  bind_wait_s: float = 0.0, pause_on_perception_fault: bool = False, freeze_idle: bool = False,
                  appearance: str = DEFAULT_WORLD_APPEARANCE, misnames: dict[str, str] | None = None, body: str | None = None,
-                 dispatch_task: bool = False, odom_drift: bool = False):
+                 dispatch_task: bool = False, odom_drift: bool = False, use_published: bool = False):
         # ``phase`` pins the level for every episode; None: each scenario's declared level, or
         # ``fallback_phase`` for a scenario that declares none.
         phase_modules(phase or fallback_phase)
@@ -104,7 +104,7 @@ class StewardHost:
         self._pinned_phase = phase
         self._fallback_phase = fallback_phase
         self.phase = phase or fallback_phase
-        self.authoring = AuthoringService(root)
+        self.authoring = AuthoringService(root, use_published=use_published)
         self.benchmarks = BenchmarkConsole(root, chat)
         self.chat = HarnessChat(chat, lambda: self.wca.url, self._scenario_verdict)
         # Session files of reset episodes, whose thinking the console no longer shows.
@@ -154,9 +154,7 @@ class StewardHost:
 
     # --------------------------------------------------------------- episodes
     def scenario_for(self, name: str) -> dict:
-        """Scenario ``name`` as it will load: built on first use, its robots given :attr:`body`."""
-        # A builtin scenario the operator picked from the catalog is built on first use, so the
-        # console offers every scene without a separate build command per root.
+        """Resolve the selected scenario and give its robots :attr:`body`."""
         self.authoring.ensure_scenario(name)
         scenario = self.authoring.load_scenario(name)
         if self.body is None or set(scenario_embodiments(scenario)[r]["id"] for r in scenario["robots"]) == {self.body}:

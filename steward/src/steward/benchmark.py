@@ -20,7 +20,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.request import urlopen
 
-from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, split_manifest
+from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, retired_world, split_manifest
 from steward.net import HttpError
 from steward.render_policy import VERSIONS, configure
 from steward.trajectory import default_root
@@ -80,7 +80,7 @@ def _catalog(args):
     catalogs = cache.catalog(args.split, version) if cache else sorted((root / "scenarios").glob("*.toml"))
     scenes = {}
     for file in catalogs:
-        # Open variants do not have independent split assignments.
+        # The standalone open-object Worlds do not have split assignments.
         if args.split and file.name == "steward-open.toml":
             continue
         with file.open("rb") as stream:
@@ -88,6 +88,9 @@ def _catalog(args):
         if type(data.get("version")) is not int or data["version"] != 1 or not isinstance(data.get("scene"), dict):
             raise BenchmarkError(f"{file} needs version 1 and [scene.NAME] entries")
         for name, spec in data["scene"].items():
+            # The mounted and pinned TOML catalogs can still include old paired Worlds.
+            if file.name == "steward-open.toml" and retired_world(name):
+                continue
             if name in scenes or not re.fullmatch("[a-z][a-z0-9_-]*", name):
                 raise BenchmarkError(f"{file} has a duplicate or invalid scenario {name}")
             if not isinstance(spec, dict) or set(spec) - {"body", "python", "port", "smoke", "env", "params",
@@ -113,6 +116,16 @@ def _catalog(args):
                 raise BenchmarkError(f"{file} scene {name} overrides a managed environment variable")
             if cache:
                 cache.portable(name, spec)
+            if "adapters/steward/episode.py" in spec["port"]:
+                env = spec.setdefault("env", {})
+                env["STEWARD_BENCH_ROOT"] = "{root}"
+                env["PYTHONUTF8"] = "1"
+                if not cache:
+                    env["PYTHONPATH"] = os.pathsep.join(filter(None, (
+                        str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH"))))
+                # SFS records can select a newer scene revision than the catalog.
+                spec["requires"] = [p for p in spec.get("requires", [])
+                                    if not p.startswith("sources/steward/data/scenes/")]
             if name in ("libero-pro", "libero-plus") and spec["python"] == f"envs/{name}/bin/python":
                 common = "envs/libero/bin/python"
                 if not (root / spec["python"]).exists() and (root / common).is_file():
@@ -689,13 +702,14 @@ def run_scenario(args) -> int:
         failed = 0
         for row in rows:
             name = row["scenario"].removeprefix("bench:")
+            run_root = root
             if cache:
-                cache.prepare(name)
-                if missing := _missing(root, scenes[name]):
+                run_root = cache.prepare(name) or root
+                if missing := _missing(run_root, scenes[name]):
                     raise BenchmarkError(f"download incomplete for {name}: {', '.join(missing)}")
             out = Path(tempfile.mkdtemp(prefix=name + "-", dir=runs))
             renderer = getattr(args, "renderer", None) or os.getenv("STEWARD_BENCH_RENDERER", "auto")
-            status = _run_one(args, root, scenes[name], out, row | {"mode": mode, "renderer": renderer})
+            status = _run_one(args, run_root, scenes[name], out, row | {"mode": mode, "renderer": renderer})
             if status == 130:
                 return status
             failed += status != 0

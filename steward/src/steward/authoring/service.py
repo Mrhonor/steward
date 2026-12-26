@@ -21,12 +21,14 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from steward import benchmark_download as downloads
 from steward.assets.cobot import ARM_MOUNT_X
 from steward.assets.generators import GENERATORS
 from steward.assets.library import AssetLibrary, instantiate
 from steward.assets.preview import render_scene, render_template
 from steward.assets.validator import validate_template
-from steward.assets.world_files import mounted_variants, read_world_scene
+from steward.assets.world_files import read_world_scene
+from steward.authoring.household_goals import MEROM_TASK, with_household_goal
 from steward.authoring.merom import build_merom_house, merom_house_spec
 from steward.authoring.robot_tests import RETIRED_ROBOT_TESTS, ROBOT_TESTS, TEST_ASSETS, RobotTest
 from steward.authoring.imported_kitchens import PANDAOMRON, SCENARIOS as BUILTIN_KITCHENS, kitchen_scenario
@@ -43,9 +45,58 @@ class AuthoringError(ValueError):
     pass
 
 
+def published_names() -> set[str]:
+    """Names shared by mounted Worlds and the public distribution."""
+    return set(json.loads(downloads.PINS.read_bytes())["worlds"])
+
+
+def _installed_records() -> Path | None:
+    root = downloads.installation()
+    return root / downloads.WORLD / "data/scenarios" if root else None
+
+
+def _is_generated_record(name: str, record: dict) -> bool:
+    scene = record.get("scene", "")
+    versioned = scene.startswith(f"{name}-v") and scene.removeprefix(f"{name}-v").isdecimal()
+    return record.get("name") == name and (scene == name or versioned)
+
+
+def is_local_scenario(name: str, path: Path) -> bool:
+    """A local alias for an authored scene is independent of the published scenario."""
+    return path.is_file() and not _is_generated_record(name, json.loads(path.read_bytes()))
+
+
+def load_published_scenario(name: str) -> dict:
+    """Load instructions, checks and geometry from the same published scenario."""
+    try:
+        pair = published_world(name)
+        if not pair:
+            raise DownloadError("no published record")
+        record, scene = pair
+        scenario = json.loads(record.read_bytes())
+        if scenario.get("name", name) != name:
+            raise DownloadError("scenario name differs from the selected World")
+        state = read_world_scene(scene)
+        scenario = with_household_goal(scenario, state, BUILTIN_SCENARIOS, published=True)
+        return scenario | {"sceneState": state}
+    except (DownloadError, OSError, ValueError, KeyError) as exc:
+        raise AuthoringError(f"cannot load published World {name}: {exc}") from exc
+
+
+def _catalog_entry(name: str, scenario: dict) -> dict:
+    return {"name": name, "task": scenario["task"], "mission": scenario.get("mission"),
+            "robots": scenario_embodiments(scenario), "built": True}
+
+
 class AuthoringService:
-    def __init__(self, root: Path | str):
+    def __init__(self, root: Path | str, *, use_published: bool = False):
         self.root = Path(root)
+        installed = downloads.installation()
+        if installed and self.root.resolve().is_relative_to(installed.resolve()):
+            raise AuthoringError("Choose a writable data root outside the benchmark installation")
+        self.use_published = use_published
+        self._published = published_names()
+        self._published_catalog: dict[str, dict] = {}
         self.library = AssetLibrary(self.root / "assets")
         (self.root / "scenes").mkdir(parents=True, exist_ok=True)
         (self.root / "scenarios").mkdir(parents=True, exist_ok=True)
@@ -211,25 +262,38 @@ class AuthoringService:
     def list_scenes(self) -> list[str]:
         return sorted(p.stem for p in (self.root / "scenes").glob("*.json"))
 
-    def scenario_catalog(self) -> list[dict]:
-        """Every scenario the host can load, with its task and the body of each robot.
+    def _uses_publication(self, name: str) -> bool:
+        local = self.root / "scenarios" / f"{name}.json"
+        if downloads.retired_world(name) and not is_local_scenario(name, local):
+            raise AuthoringError(f"retired scenario {name!r}, use {name.removesuffix('-open')!r}")
+        if name not in self._published or is_local_scenario(name, local):
+            return False
+        records = _installed_records()
+        if records and (records / local.name).is_file():
+            return True
+        return self.use_published or (not local.exists() and name.startswith("open-"))
 
-        Built scenarios are read from disk; builtin scenarios not yet built in this root are
-        listed from their specs (``built: false``) so the console can offer them and
-        :meth:`ensure_scenario` builds them on first load.
-        """
-        out: dict[str, dict] = {}
+    def scenario_catalog(self) -> list[dict]:
+        """List installed and local scenarios without downloading unselected Worlds."""
+        records = _installed_records()
+        installed = {p.stem for p in records.glob("*.json") if p.stem in self._published} if records else set()
+        out = self._published_catalog.copy() if not records else {}
         kitchens = bundle_scenes("robocasa365")
-        for name in sorted(set(self.list_scenarios()) | mounted_variants()):
+        for name in sorted(set(self.list_scenarios()) | installed):
             if name in BUILTIN_KITCHENS:
                 out[name] = {"name": name, "task": kitchens[name]["task"], "built": True,
                              "robots": {"w:robot-1": describe(PANDAOMRON)}, "fixedBody": PANDAOMRON}
                 continue
-            scenario = self.load_scenario(name)
-            if name in ROBOT_TESTS and scenario.get("testRevision", 1) < ROBOT_TESTS[name].revision:
-                continue
-            out[name] = {"name": name, "task": scenario["task"], "mission": scenario.get("mission"),
-                         "robots": scenario_embodiments(scenario), "built": True}
+            if self._uses_publication(name):
+                if name not in installed:
+                    continue
+                scenario = load_published_scenario(name)
+            else:
+                scenario = self.load_scenario(name)
+                if (name in ROBOT_TESTS and _is_generated_record(name, scenario)
+                        and scenario.get("testRevision", 1) < ROBOT_TESTS[name].revision):
+                    continue
+            out[name] = _catalog_entry(name, scenario)
         for name, builtin in BUILTIN_SCENARIOS.items():
             if name in out:
                 continue
@@ -244,10 +308,12 @@ class AuthoringService:
 
     def ensure_scenario(self, name: str) -> None:
         """Install missing builtins and refresh older generated robot tests in this data root."""
-        if name in BUILTIN_KITCHENS:
+        if name in BUILTIN_KITCHENS or self._uses_publication(name):
             return
         built = name in self.list_scenarios()
         if built and name in ROBOT_TESTS:
+            if is_local_scenario(name, self.root / "scenarios" / f"{name}.json"):
+                return
             built = self.load_scenario(name).get("testRevision", 1) >= ROBOT_TESTS[name].revision
         if name in BUILTIN_SCENARIOS and not built:
             BUILTIN_SCENARIOS[name]["build"](self)
@@ -270,6 +336,7 @@ class AuthoringService:
             if rid not in ids:
                 raise AuthoringError(f"scenario robot {rid!r} is not in scene {scenario['scene']!r}")
         record = {"perturbationPolicy": {"allowed": [], "budget": 0}, **scenario}
+        record = with_household_goal(record, scene, BUILTIN_SCENARIOS)
         path = self.root / "scenarios" / f"{scenario['name']}.json"
         path.write_text(json.dumps(record, indent=2), encoding="utf-8")
         return {"name": scenario["name"], "path": str(path)}
@@ -282,25 +349,31 @@ class AuthoringService:
             except (DownloadError, OSError, ValueError, KeyError) as exc:
                 raise AuthoringError(f"Cannot load {name}: {exc}") from exc
         path = self.root / "scenarios" / f"{name}.json"
-        if not path.exists() and (name.startswith("open-") or name.endswith("-open")):
-            try:
-                if pair := published_world(name):
-                    record, scene = pair
-                    return json.loads(record.read_bytes()) | {"sceneState": read_world_scene(scene)}
-            except (DownloadError, OSError, ValueError) as exc:
-                raise AuthoringError(f"cannot load published World {name}: {exc}") from exc
+        if self._uses_publication(name):
+            scenario = load_published_scenario(name)
+            if _assembly_enabled() and name == "toy-assembly":
+                from steward.assembly_profile import validate_toy_model
+                try:
+                    validate_toy_model(scenario)
+                except ValueError as exc:
+                    raise AuthoringError(str(exc)) from exc
+            if self.use_published and not downloads.installation():
+                self._published_catalog[name] = _catalog_entry(name, scenario)
+            return scenario
         if not path.exists():
             raise AuthoringError(f"unknown scenario {name!r}")
         scenario = json.loads(path.read_text(encoding="utf-8"))
         builtin_test = ROBOT_TESTS.get(name)
-        if builtin_test is not None and scenario.get("testRevision") == builtin_test.revision:
+        if builtin_test and _is_generated_record(name, scenario) and scenario.get("testRevision") == builtin_test.revision:
             scenario["task"] = builtin_test.task
         scene = self.load_scene(scenario["scene"])
         restore_builtin_visuals(name, scene)
-        return scenario | {"sceneState": scene}
+        return with_household_goal(scenario, scene, BUILTIN_SCENARIOS) | {"sceneState": scene}
 
     def list_scenarios(self) -> list[str]:
-        names = {p.stem for p in (self.root / "scenarios").glob("*.json") if p.stem not in RETIRED_ROBOT_TESTS}
+        names = {p.stem for p in (self.root / "scenarios").glob("*.json")
+                 if p.stem not in RETIRED_ROBOT_TESTS
+                 and (not downloads.retired_world(p.stem) or is_local_scenario(p.stem, p))}
         return sorted(names | BUILTIN_KITCHENS.keys())
 
 
@@ -1339,7 +1412,7 @@ def _build_robot_test(service: AuthoringService, name: str, case: RobotTest) -> 
 # them before they exist in a root. ``build`` may write several scenarios at once (the kitchen
 # builder saves all three Phase 0 scenarios), so the table names each one it produces.
 BUILTIN_SCENARIOS: dict[str, dict] = {
-    "merom-house": {"build": build_merom_house, "spec": merom_house_spec, "task": ""},
+    "merom-house": {"build": build_merom_house, "spec": merom_house_spec, "task": MEROM_TASK},
     "phase0-kitchen": {"build": build_default_kitchen, "spec": kitchen_spec, "task": KITCHEN_TASK},
     "phase0-shuttle": {"build": build_default_kitchen, "spec": shuttle_spec, "task": SHUTTLE_TASK},
     "phase0-chores": {"build": build_default_kitchen, "spec": chores_spec, "task": CHORES_TASK},

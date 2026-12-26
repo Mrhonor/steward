@@ -17,16 +17,22 @@ from steward.math3d import quat_from_yaw
 from steward.scene.schema import mesh, pose
 
 
-def _fit(folder: Path, asset: str, size: tuple[float, float, float]) -> Path:
-    src = folder / asset / f"{asset}.obj"
-    dest = visual_cache(folder) / "fitted" / f"{asset}-{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}.obj"
+def _fit(folder: Path, asset: str, size: tuple[float, float, float] | float, *,
+         axes: tuple[int, ...] = (0, 1, 2)) -> Path:
+    """Fit three dimensions or scale uniformly to the longest of the selected axes."""
+    content = (folder / asset / f"{asset}.obj").read_bytes()
+    tag = "-".join(f"{side:.3f}" for side in size) if isinstance(size, tuple) else f"{size:.3f}"
+    dest = visual_cache(folder, f"fitted/{asset}-{tag}.obj", content=content, parameters=(size, axes))
     if dest.is_file():
         return dest
-    lines = src.read_text(encoding="utf-8").splitlines()
-    verts = [tuple(float(v) for v in line.split()[1:4]) for line in lines if line.startswith("v ")]
-    lo = [min(p[i] for p in verts) for i in range(3)]
-    hi = [max(p[i] for p in verts) for i in range(3)]
-    scale = tuple(size[i] / (hi[i] - lo[i]) for i in range(3))
+    lines = content.decode("utf-8").splitlines()
+    verts = _vertices(lines)
+    extent = _extent(verts)
+    if not isinstance(size, tuple):
+        # Keep the same rounding as the three-dimension fit for existing scans.
+        factor = size / max(extent[i] for i in axes)
+        size = tuple(side * factor for side in extent)
+    scale = tuple(size[i] / extent[i] for i in range(3))
     out = []
     index = 0
     for line in lines:
@@ -53,25 +59,22 @@ def _geom(folder: Path, asset: str, size: tuple[float, float, float], rgba: list
     return _scan(mesh(str(obj), None, rgba, str(png)))
 
 
-def _extent(folder: Path, asset: str) -> list[float]:
-    src = folder / asset / f"{asset}.obj"
-    verts = [tuple(float(v) for v in line.split()[1:4])
-             for line in src.read_text(encoding="utf-8").splitlines() if line.startswith("v ")]
+def _vertices(lines: list[str]) -> list[tuple[float, ...]]:
+    return [tuple(float(v) for v in line.split()[1:4]) for line in lines if line.startswith("v ")]
+
+
+def _extent(verts: list[tuple[float, ...]]) -> list[float]:
     return [max(p[i] for p in verts) - min(p[i] for p in verts) for i in range(3)]
 
 
 def _fit_diameter(folder: Path, asset: str, diameter: float) -> Path:
     """One scale for every axis, taken from the widest horizontal span."""
-    extent = _extent(folder, asset)
-    scale = diameter / max(extent[0], extent[1])
-    return _fit(folder, asset, (extent[0] * scale, extent[1] * scale, extent[2] * scale))
+    return _fit(folder, asset, diameter, axes=(0, 1))
 
 
 def _fit_height(folder: Path, asset: str, height: float) -> Path:
     """One scale for every axis, taken from the height, so a mug or a glass is not stretched."""
-    extent = _extent(folder, asset)
-    scale = height / extent[2]
-    return _fit(folder, asset, (extent[0] * scale, extent[1] * scale, extent[2] * scale))
+    return _fit(folder, asset, height, axes=(2,))
 
 
 def _textured(folder: Path, asset: str, obj: Path, rgba: list[float]) -> dict:
@@ -133,9 +136,9 @@ def plate_mesh(radius: float, height: float, rgba: list[float]) -> dict:
     return _textured(gso, "salad_plate", obj, [1.0, 1.0, 1.0, 1.0])
 
 
-@lru_cache(maxsize=64)
-def _plate_height(path: Path) -> float:
-    heights = [float(line.split()[3]) for line in path.read_bytes().splitlines() if line.startswith(b"v ")]
+@lru_cache(maxsize=8)
+def _plate_height(content: bytes) -> float:
+    heights = [float(line.split()[3]) for line in content.splitlines() if line.startswith(b"v ")]
     return max(heights) - min(heights)
 
 
@@ -146,7 +149,7 @@ def fitted_plate(visual: dict, height: float) -> dict:
     path = Path(visual["ref"])
     if path.parts[-4:-1] != ("visual", "gso", "fitted") or not path.match("salad_plate-*.obj"):
         return visual
-    actual = _plate_height(path)
+    actual = _plate_height(path.read_bytes())
     if math.isclose(actual, height, abs_tol=1e-6):
         return visual
     return {**visual, "scale": [1.0, 1.0, height / actual]}
@@ -174,14 +177,11 @@ def wine_glass_mesh(height: float, rgba: list[float]) -> dict:
 
 def _fit_span(folder: Path, asset: str, length: float, axis: int = 0) -> Path:
     """One scale for every axis, taken from one axis of the scan."""
-    extent = _extent(folder, asset)
-    scale = length / extent[axis]
-    return _fit(folder, asset, (extent[0] * scale, extent[1] * scale, extent[2] * scale))
+    return _fit(folder, asset, length, axes=(axis,))
 
 
 def _fit_longest(folder: Path, asset: str, length: float) -> Path:
-    extent = _extent(folder, asset)
-    return _fit_span(folder, asset, length, max(range(3), key=lambda i: extent[i]))
+    return _fit(folder, asset, length)
 
 
 def _photo(folder: Path, asset: str, obj: Path) -> dict:
@@ -230,12 +230,13 @@ def split_drawer_front(asset: str, size: tuple[float, float, float], yaw: float,
     tag = (f"{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}"
            f"-{y0:.3f}-{y1:.3f}-{z0:.3f}-{z1:.3f}-{kind}")
     poly = visual_source("polyhaven")
-    shell_path = visual_cache(poly) / "fitted" / f"{asset}-shell-{tag}.obj"
-    front_path = visual_cache(poly) / "fitted" / f"{asset}-front-{tag}.obj"
+    fitted = _fit(poly, asset, size)
+    parameters = (str(fitted), yaw, opening, origin, photo_front)
+    shell_path = visual_cache(poly, f"fitted/{asset}-shell-{tag}.obj", parameters=parameters)
+    front_path = visual_cache(poly, f"fitted/{asset}-front-{tag}.obj", parameters=parameters)
     png = str(poly / asset / f"{asset}.png")
     ready = shell_path.is_file() and (front_path.is_file() or not photo_front)
     if not ready:
-        fitted = _fit(poly, asset, size)
         verts, uvs, faces = _parse_obj(fitted)
         entity = [_rotate(v, yaw) for v in verts]
         front_x = max(p[0] for p in entity)
@@ -271,32 +272,31 @@ def scanned_drawer(asset: str, size: tuple[float, float, float], yaw: float,
     its hole.
     """
     poly = visual_source("polyhaven")
-    extent = _extent(poly, asset)
+    source = poly / asset / f"{asset}.obj"
+    extent = _extent(_vertices(source.read_text(encoding="utf-8").splitlines()))
     scale = tuple(size[i] / extent[i] for i in range(3))
-    tag = (f"{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}"
-           f"-{origin[0]:.3f}-{origin[1]:.3f}-{origin[2]:.3f}")
-    shell_path = _scale_obj(poly / asset / f"{asset}-shell.obj", scale,
-                            visual_cache(poly) / "fitted" / f"{asset}-shell-{tag}.obj")
-    drawer_path = _scale_obj(poly / asset / f"{asset}-drawer.obj", scale,
-                             visual_cache(poly) / "fitted" / f"{asset}-drawer-{tag}.obj",
-                             lambda v: _sub(_rotate(v, yaw), origin))
+    shell_path = _scale_obj(source.with_name(f"{asset}-shell.obj"), scale)
+    drawer_path = _scale_obj(source.with_name(f"{asset}-drawer.obj"), scale, yaw=yaw, origin=origin)
     png = str(poly / asset / f"{asset}.png")
     shell = _scan(mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png))
     drawer = _scan(mesh(str(drawer_path), pose(), [1.0, 1.0, 1.0, 1.0], png))
     return shell, drawer
 
 
-def _scale_obj(source: Path, scale: tuple[float, float, float], dest: Path, transform=None) -> Path:
+def _scale_obj(source: Path, scale: tuple[float, float, float], *, yaw: float = 0.0,
+               origin: tuple[float, float, float] | None = None) -> Path:
+    content = source.read_bytes()
+    dest = visual_cache(source.parent.parent, f"fitted/{source.name}", content=content, parameters=(scale, yaw, origin))
     if dest.is_file():
         return dest
     out = []
-    for line in source.read_text(encoding="utf-8").splitlines():
+    for line in content.decode("utf-8").splitlines():
         if line.startswith("mtllib") or line.startswith("usemtl"):
             continue
         if line.startswith("v "):
             point = tuple(float(v) * scale[i] for i, v in enumerate(line.split()[1:4]))
-            if transform is not None:
-                point = transform(point)
+            if origin is not None:
+                point = _sub(_rotate(point, yaw), origin)
             out.append(f"v {point[0]:.6f} {point[1]:.6f} {point[2]:.6f}")
         else:
             out.append(line)
@@ -359,8 +359,8 @@ def _write_obj(path: Path, verts: list[tuple[float, float, float]], uvs: list[st
 
 def _surface_box(size: tuple[float, float, float], tile: float) -> Path:
     """A box centred on the origin. Each face carries its own texture coordinates, in metres."""
-    folder = visual_cache(visual_source("polyhaven")) / "surfaces"
-    dest = folder / f"box-v2-{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}-{tile:.2f}.obj"
+    name = f"surfaces/box-v2-{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}-{tile:.2f}.obj"
+    dest = visual_cache(visual_source("polyhaven"), name, parameters=(size, tile))
     if dest.is_file():
         return dest
     write_mesh(dest, _surface_obj(size, tile))

@@ -16,6 +16,8 @@ from PIL import Image
 
 from preview_worlds import build_world, world_names
 from steward.assets.world_files import mounted_variants
+from steward.authoring.service import published_names
+from steward.benchmark_download import installation, retired_world
 from steward.scene.schema import SceneState
 from steward.world import DEFAULT_WORLD_APPEARANCE
 from steward.world.rendering import world_backend, world_renderer
@@ -31,10 +33,14 @@ def _mesh_backend() -> str:
 
 
 def installed_names(root: Path) -> list[str]:
-    """List native, fixed kitchen and installed open-object scenarios once each."""
-    variants = {p.stem for p in (root / "scenarios").glob("*.json")
-                if p.stem.startswith("open-") or p.stem.endswith("-open")}
-    return world_names() + sorted(variants | mounted_variants())
+    """List the published gallery without reviving paired Worlds from old local caches."""
+    base = world_names()
+    mount = installation()
+    available = mounted_variants() if mount else published_names()
+    if not mount or not root.resolve().is_relative_to(mount.resolve()):
+        available.update(p.stem for p in (root / "scenarios").glob("*.json")
+                         if (p.stem.startswith("open-") or p.stem.endswith("-open")) and not retired_world(p.stem))
+    return base + sorted(available.difference(base))
 
 
 def render_frame(name: str, root: Path, out: Path, width: int, height: int) -> dict:

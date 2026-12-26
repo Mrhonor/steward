@@ -22,6 +22,20 @@ Cobot 按物理夹爪分别跟踪持物。显式 `arm` 选择工作手，不会�
 
 [Steward 默认行为与可选设置](docs/opt-in-flags.md)介绍了感知与操作逻辑、螺丝板评分规则以及影响结果可比性的仿真设置。
 
+World 通过 `GET /wca/goal` 报告下列七项任务的评分。优先采用 SFS 的目标。已知家务任务缺少目标时，Steward 在内存中补齐检查项。Merom 住宅的旧记录缺少指令和目标时，一并补齐两者。最终状态须持续 0.25 秒仿真时间。编辑世界会使本局失效。
+
+| 场景 | 成功条件 |
+| --- | --- |
+| `phase0-kitchen` | 松开杯子，让它直立在桌面上。 |
+| `phase0-shuttle` | 先将碗从柜顶搬到餐边柜，再交替搬杯和碗，每次放到下一处空位。第六次搬运后，杯回到餐桌，碗回到柜顶。 |
+| `phase0-chores` | 按占地面积沿餐桌长轴将五件餐具排成一行，最小件可在任一端。将碗叠放到餐边柜台面上，两只杯子也直立放在台面上。对调两只抽屉中的全部物品并关好抽屉。 |
+| `cobot-table` | 每次只用一个夹爪，把碗放到盘子上，用过的机械臂都回到停放姿态。 |
+| `cobot-kitchen` | 将三个碗在桌上从大到小叠放，两只杯子留在桌上。 |
+| `cobot-errand` | 持碗行驶到台面前，再升起升降柱，将碗直立放到台面上并松开。 |
+| `merom-house` | 沿备餐桌左侧的过道直行约 1.2 米，在棕色长沙发前停稳。 |
+
+大小顺序按物理包围盒的水平面积确定，面积相差 1% 以内的物品允许互换次序。`cobot-table` 和 `cobot-errand` 中的机械臂及升降柱检查依赖 `cobot-magic`。切换到其他机体时，这两项任务不判分。
+
 共享的机器人 Harness 会话归属于场景中的第一个机器人；思考预览与全文读取使用该机器人的实际 ID，其他机器人不会继承此会话。
 
 可选的[分割辅助 CPU 定位实验](docs/localization/README.zh.md)使用 RGB-D、语义掩膜和 EKF。给 `steward up` 或支持的 pytest 动作用例添加 `--localization-experiment`，可同时启用累计里程计漂移和融合定位反馈。用 `--odom-drift` 或 `--apply-localization` 可分别启用，两项默认关闭。
@@ -37,14 +51,14 @@ uv sync
 .venv/bin/steward demo          # 构建厨房并运行「把杯子放到桌上」，按 World State 判定成败
 .venv/bin/steward up --scenario phase0-shuttle --no-dispatch-task   # 常驻运行世界与机器人，搬运交给下面的 shuttle
 open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、相机、地图、指标、控制
-.venv/bin/steward shuttle --api http://127.0.0.1:7420 --steps 0   # 在餐桌、柜子、餐边柜之间循环搬运
+.venv/bin/steward shuttle --api http://127.0.0.1:7420 --steps 6
 ./scripts/check.sh              # Python 测试、DSH 插件编译与测试、组合配置快照比对
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
 在 **World State** 旁的 **包围盒** 列表选择物体，即可显示随物体转动的虚线包围盒。使用 **碰撞体** 可以用青色线框查看所选物体当前生效的 MuJoCo 碰撞几何。
 
-`shuttle` 任务在每次搬运前检查哪些台面已被占用。若抽屉的估计范围与柜顶物体重叠，且物体中心位于柜子或餐边柜的顶面上方、水平投影落在顶面内，任务会将该物体计入柜顶。
+脚本 `steward shuttle` 默认搬运六次后退出。指定 `--steps 0` 时持续搬运，按 Ctrl+C 停止。`shuttle` 任务在每次搬运前检查哪些台面已被占用。若抽屉的估计范围与柜顶物体重叠，且物体中心位于柜子或餐边柜的顶面上方、水平投影落在顶面内，任务会将该物体计入柜顶。
 
 `chores` 任务在抽屉突出柜体大于 2 厘米且小于 5 厘米时短推一次。推后复查滑轨开度是否在 2 厘米内，使用 Phase 0 检测结果时扣除把手突出的 3.5 厘米。叠碗时，若跟踪到的物体类别和颜色同时变化，任务会重新观察原定位置，核对尺寸、类别和颜色后再抓取。
 
@@ -78,9 +92,11 @@ AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿�
 
 ## World 相机与外观
 
-新启动的 World 默认使用带贴图的 Mesh。控制台、机器人相机、预览和录像共用这套外观，RGB、深度和实例 ID 取自同一套几何体。用 `NPU_DEVICE` 分配昇腾物理卡后默认使用 [T4](npu/validation/T4-GL8.md)，未分配卡时使用 MuJoCo。可用 `--appearance flat` 选择平涂外观。运行中切换控制台外观只影响观察视角。旧版内置场景加载时可以在内存中补上匹配的网格，保留原场景文件、自定义外观、碰撞形状和任务定义。
+新启动的 World 默认使用带贴图的 Mesh。控制台、机器人相机、预览和录像共用这套外观，RGB、深度和实例 ID 取自同一套几何体。用 `NPU_DEVICE` 分配昇腾物理卡后默认使用 [T4](npu/validation/T4-GL8.md)，未分配卡时使用 MuJoCo。可用 `--appearance flat` 选择平涂外观。运行中切换控制台外观只影响观察视角。拟合网格按源文件路径、内容和拟合参数缓存。
 
 要复现共享图库，先运行 `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks`，或将其设为可信的安装目录。Steward 从该目录下的 `sources/steward/assets/visual/` 读取扫描资产，从 `sources/steward/data/` 读取场景。派生网格写入安装目录外的 `$XDG_CACHE_HOME/steward/meshes/` 或 `~/.cache/steward/meshes/`。在内层 `steward/` 目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews`，每个场景会输出一张 JPEG 和一份 JSON 记录。图库支持 `t4`、`npu_tex` 和 `mujoco`。如需使用 `STEWARD_RENDER_BACKEND=npu_hybrid` 等实验后端，请手动启动 World。
+
+没有挂载盘时，在同一目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --out previews`。图库共 41 项，包括 34 个内置场景、3 个独立开放物体任务（`open-cookware-stow`、`open-fruit-sort`、`open-table-declutter`）和 4 个固定厨房。旧脚本中的配对场景名请去掉 `-open` 后缀。指定场景名可以只下载所需场景。资产更新后请去掉 `--resume`，重新生成已有的图片。
 
 ## Doro 控制器
 
@@ -170,9 +186,11 @@ Universal Ego 为实时感知预留 10.5 秒。`/ego/observe` 或 `/ego/candidat
 
 Windows 用户请参照[本机 benchmark 安装](#windows)。MetaWorld 预览支持四个视角，显示场景和夹爪图像以及 MuJoCo 匿名实例掩码。其他原生仿真器提供各自的相机列表。配置 robot-1 的 Ego profile 后，点击**运行任务**可以启动新任务或接管当前预览。控制台显示机器人只读对话、计划、事件和适配器评分。选择 Steward 可返回内置 World 控制台。
 
-Steward 依次使用 `--bench-root`、`STEWARD_BENCH_ROOT` 和挂载目录 `/mnt/sfs_steward/steward-benchmarks`。适配器以当前用户权限运行，请只指定可信目录。没有本地安装时，原命令会从 `https://linxlab-research.com/steward_data/` 下载固定版本的资源包。列举时只取目录信息，运行时下载选中的内置场景或该外部 benchmark 的共享资源，后者可能有数 GB。在 Linux 上，外部适配器需要 Bash 和对应的仿真器原生依赖。
+Steward 依次使用 `--bench-root`、`STEWARD_BENCH_ROOT` 和挂载目录 `/mnt/sfs_steward/steward-benchmarks`。适配器以当前用户权限运行，请只指定可信目录。对于已发布的 World，`steward up` 和 benchmark 从同一份 SFS 任务记录加载场景、指令和评分目标，已有的内置副本不会覆盖它。自定义任务请使用独立名称。Python 调用方可通过 `AuthoringService(root, use_published=True)` 或 `StewardHost(root, use_published=True)` 选择同一公开源。
 
-Steward 使用随客户端发布的 SHA-256 校验下载文件，缓存位于 `$XDG_CACHE_HOME/steward/benchmarks`，默认是 `~/.cache/steward/benchmarks`。下载中断后重新执行原命令会复用已完成的包。缓存齐全时可离线运行。可按名称启动开放场景，它们不参与两个版本的划分。
+未挂载时，Steward 从 `https://linxlab-research.com/steward_data/steward-benchmarks/` 读取选中的 World。每次启动都会刷新两份 JSON，结合 HTTP 元数据和本地 SHA-256 校验所引用的网格与纹理，复用未变化的资产。准备期间任一 JSON 发生变化，本次启动会停止，重试即可加载新版。首次连接失败时，Steward 会给出警告并仅使用已通过完整性校验的本地快照。缓存位于 `$XDG_CACHE_HOME/steward/benchmarks`，默认是 `~/.cache/steward/benchmarks`。
+
+下载的适配器代码和外部 benchmark 资源包仍按随客户端发布的 SHA-256 校验。列举场景只加载目录信息。外部仿真器的共享资源可能有数 GB，在 Linux 上还需要 Bash 和原生依赖。下载中断后重新执行原命令即可继续。开放场景可按名称启动，不参与划分。
 
 ```sh
 steward benchmark list
@@ -239,13 +257,15 @@ steward up --scenario bench:libero --split-version v2.1 --split test --index 150
 
 `merom-house` 加载随包提供的 `phyagentos_assets_new` 优化版全屋布局。环境使用米和 Z 轴向上坐标，包含 132 个固定实体和 1,163 个独立碰撞部件：105 个物体、15 段墙和 12 块地板。物体类别标明家具和物品种类；所有导入刚体保持固定。Cobot Magic 机器人从客厅 `(1.7, 7.2, 0)` m 处开始，朝向沙发一侧的 +Y 方向。计入踢脚线后，10 处门洞的净宽为 0.99–1.61 m。感知系统分别识别门洞两侧的墙段和上方的门楣，导航地图保留通行开口。不需要原始 USD 文件或 USD 解码器。
 
+底盘中心须停在 X 为 1.50–1.90 米、Y 为 8.25–8.55 米的区域内，线速度不超过 0.02 米/秒，角速度不超过 0.05 弧度/秒，持续 0.25 秒。
+
 安装后，在本目录运行：
 
 ```sh
 .venv/bin/steward --root var/merom-wide-doors up --scenario merom-house --phase phase0 --freeze-idle --wca-port 7460 --robot-port 0 --api-port 0 --no-dispatch-task --segmentation-config '' --world-harness '' --robot-harness ''
 ```
 
-打开输出的控制台地址。场景也会出现在控制台场景选择器中，首次加载时安装。网格解压到指定数据目录；后续加载会保留已有场景编辑。[资产清单](src/steward/assets/merom_house/manifest.json)记录源文件哈希、坐标约定和几何数量。资产包保留优化后的工作台、桌下开放空间、分块碰撞代理和金黄色吐司。
+打开输出的控制台地址。每次加载已发布的房屋都使用当前 SFS 文件。[本地资产清单](src/steward/assets/merom_house/manifest.json)记录本地构建所用的源文件哈希、坐标约定和几何数量。房屋保留优化后的工作台、桌下开放空间、分块碰撞代理和金黄色吐司。
 
 在控制台本体选择框中选择 Cobot Magic 或 Steward，选择 `merom-house` 并点击**加载**，即可让对应本体从客厅位置开始。命令行对应参数为 `--body cobot-magic` 或 `--body steward-bot`。切换本体会开启新 Episode。已有数据目录保留保存的场景，包括旧的不含机器人或未标注语义的副本；上述命令使用独立目录安装当前资产包。
 

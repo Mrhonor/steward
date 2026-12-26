@@ -55,6 +55,14 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def world_names(primary, supplemental):
+    """Preserve the catalog order while omitting paired copies still present on SFS."""
+    base = tomllib.loads(Path(primary).read_text(encoding="utf-8"))["scene"]
+    extra = tomllib.loads(Path(supplemental).read_text(encoding="utf-8"))["scene"]
+    paired = {name + "-open" for name in base}
+    return [*base, *(name for name in extra if name not in paired)]
+
+
 def world_files(name):
     """Include only the meshes, textures and scene records referenced by this World."""
     scenario = WORLD + f"data/scenarios/{name}.json"
@@ -140,6 +148,7 @@ def build(output):
     output.mkdir(exist_ok=True)
     catalogs = ["scenarios/" + name + ".toml" for name in ("benchmark-scenes", "steward", "steward-open")]
     pins = {"catalog": {p: snapshot(output, p) for p in catalogs}, **split_snapshots(output),
+            "worldRuntime": {p: sha(p) for p in ("adapters/steward/episode.py", WORLD + "config/misnames.toml")},
             "groups": {}, "worlds": {}, "bundles": {"robocasa365": kitchen_bundle(output)}}
     groups = {name: {} for name in TREES}
     # Read the manifest on the publishing host. Clients only need the requested shard.
@@ -187,9 +196,8 @@ def build(output):
         return pack(output, [(p, (p, sha(p))) for p in sorted(world_files(name))])
 
     with ThreadPoolExecutor(16) as pool:
-        for catalog in catalogs[1:]:
-            names = tomllib.loads(Path(catalog).read_text())["scene"]
-            pins["worlds"].update(zip(names, pool.map(world, names)))
+        names = world_names(*catalogs[1:])
+        pins["worlds"].update(zip(names, pool.map(world, names)))
         print("worlds", len(pins["worlds"]))
         for name, entries in sorted(groups.items(), key=lambda item: len(item[1])):
             pins["groups"][name] = list(pool.map(lambda batch: pack(output, batch), batches(entries)))

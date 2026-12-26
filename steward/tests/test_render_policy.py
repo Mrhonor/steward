@@ -25,6 +25,32 @@ def test_pinned_version_does_not_enable_fallback(group, version, name):
         assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0"
 
 
+@pytest.mark.parametrize(("options", "env", "expected"), [
+    ([], None, "auto"),
+    ([], "t3", "t3"),
+    (["--renderer", "t4"], "t3", "t4"),
+])
+def test_downloaded_benchmark_uses_prepared_root_and_requested_renderer(tmp_path, monkeypatch, options, env, expected):
+    from steward import benchmark
+    from steward.cli import main
+
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    cache = SimpleNamespace(pins={"groups": {}}, prepare=lambda name: prepared)
+    monkeypatch.setattr(benchmark, "_catalog", lambda args: (tmp_path, {"libero": {}}, cache))
+    monkeypatch.setattr(benchmark, "_missing", lambda root, spec: [])
+    run = Mock(return_value=0)
+    monkeypatch.setattr(benchmark, "_run_one", run)
+    if env is None:
+        monkeypatch.delenv("STEWARD_BENCH_RENDERER", raising=False)
+    else:
+        monkeypatch.setenv("STEWARD_BENCH_RENDERER", env)
+    assert main(["--root", str(tmp_path), "up", "--scenario", "bench:libero", "--bench-mode", "serve", *options]) == 0
+    run.assert_called_once()
+    assert run.call_args.args[1] == prepared
+    assert run.call_args.args[-1]["renderer"] == expected
+
+
 def test_missing_device_warns_only_in_auto(monkeypatch):
     monkeypatch.delenv("NPU_DEVICE", raising=False)
     with pytest.warns(RuntimeWarning, match="NPU_DEVICE"):

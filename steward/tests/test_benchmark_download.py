@@ -43,7 +43,7 @@ pathlib.Path(os.environ["OUT"], "smoke.json").write_text('{"pass":true}')
         urls[f"downloads/{digest}.zip"] = buffer.getvalue()
         return digest
 
-    names = ("cat", "dog", "wall", "cat-open")
+    names = ("cat", "dog", "wall", "open-cat")
     catalog = "version = 1\n" + "".join(f"""
 [scene.{name}]
 body = "test"
@@ -141,14 +141,14 @@ def test_corrupt_bundle_never_runs_and_can_be_retried(published, tmp_path, capsy
     assert requests.count(key) == 2
 
 
-def test_native_open_world_resolves_assets_and_local_copy_wins(published, tmp_path):
+def test_standalone_open_world_resolves_assets_and_local_copy_wins(published, tmp_path):
     from steward.authoring.service import AuthoringService
 
     service = AuthoringService(tmp_path / "data")
-    assert Path(service.load_scenario("cat-open")["sceneState"]["mesh"]).is_file()
+    assert Path(service.load_scenario("open-cat")["sceneState"]["mesh"]).is_file()
     (service.root / "scenes/local.json").write_text('{"local":true}')
-    (service.root / "scenarios/cat-open.json").write_text('{"scene":"local"}')
-    assert service.load_scenario("cat-open")["sceneState"] == {"local": True}
+    (service.root / "scenarios/open-cat.json").write_text('{"scene":"local"}')
+    assert service.load_scenario("open-cat")["sceneState"] == {"local": True}
 
 
 @pytest.mark.parametrize("name", ["../escape", "/absolute", "x/../../escape", "D:/escape", r"..\escape"])

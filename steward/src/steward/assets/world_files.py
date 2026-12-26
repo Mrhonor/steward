@@ -23,15 +23,18 @@ def visual_source(family: str) -> Path:
     return _VISUAL / family
 
 
-def visual_cache(source: Path) -> Path:
-    """Keep derived files separate for each installation, including symlinked checkouts."""
+def visual_cache(source: Path, name: str | None = None, *, content: bytes = b"", parameters: tuple = ()) -> Path:
+    """Separate derived files by installation, source bytes and exact fitting parameters."""
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    key = hashlib.sha256(os.fsencode(source.resolve())).hexdigest()[:16]
+    digest = hashlib.sha256(os.fsencode(source.resolve()))
+    digest.update(b"\0" + repr(parameters).encode() + b"\0")
+    digest.update(content)
+    key = digest.hexdigest()[:32]
     cache = (base / "steward" / "meshes" / key / "visual" / source.name).resolve()
     mount = catalog.installation()
     if mount and cache.is_relative_to(mount.resolve()):
         raise ValueError("Set XDG_CACHE_HOME outside the read-only benchmark installation")
-    return cache
+    return catalog._path(cache, name) if name is not None else cache
 
 
 def write_mesh(path: Path, content: bytes) -> None:
@@ -47,15 +50,15 @@ def mounted_variants() -> set[str]:
         return set()
     records = root / catalog.WORLD / "data" / "scenarios"
     published = json.loads(catalog.PINS.read_bytes())["worlds"]
-    return {p.stem for p in records.glob("*.json")
-            if p.stem in published and (p.stem.startswith("open-") or p.stem.endswith("-open"))}
+    return {p.stem for p in records.glob("open-*.json") if p.stem in published}
 
 
 def _asset_path(root: Path, value: str) -> str:
     for prefix in _PREFIXES:
         if value.startswith(prefix):
             relative = value[len(prefix):]
-            if relative.startswith((catalog.WORLD + "assets/", catalog.WORLD + "data/imports/")):
+            if (relative.startswith((catalog.WORLD + "assets/", catalog.WORLD + "data/imports/"))
+                    or relative == catalog.WORLD + "src/steward/assets/lab_rack/packet.obj"):
                 return str(catalog._path(root, relative))
     return value
 

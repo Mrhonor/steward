@@ -8,10 +8,11 @@ from pathlib import Path
 
 import mujoco
 
-from steward.assets.world_files import mounted_variants, read_world_scene
+from steward.assets.world_files import read_world_scene
 from steward.authoring.imported_kitchens import SCENARIOS, kitchen_directory, kitchen_scenario
-from steward.authoring.service import AuthoringService, BUILTIN_SCENARIOS, restore_builtin_visuals
-from steward.benchmark_download import installation, published_world
+from steward.authoring.service import (AuthoringService, BUILTIN_SCENARIOS, is_local_scenario,
+                                       load_published_scenario, published_names, restore_builtin_visuals)
+from steward.benchmark_download import installation, retired_world
 from steward.glrender import free_camera
 from steward.scene.imported_mjcf import ImportedMjcf
 from steward.world import DEFAULT_WORLD_APPEARANCE
@@ -34,7 +35,7 @@ _KITCHEN_VIEWS = {
 
 
 def _overview(scenario: dict, aspect: float) -> dict:
-    name = scenario["name"].removesuffix("-open")
+    name = scenario["name"]
     if name.startswith("test-lab-rack-"):
         aim, distance, azimuth, elevation = [-0.45, -0.60, 0.98], 4.05, 60, -20
     elif name.startswith("puzzle-"):
@@ -66,10 +67,6 @@ def _overview(scenario: dict, aspect: float) -> dict:
         view.update(distance=2.22)
     elif name == "cobot-errand":
         view.update(distance=4.1)
-    if scenario["name"] in {"cobot-kitchen-open", "cobot-table-open"}:
-        view.update(lookat=[0.53, 0, 0.68], distance=2.46, azimuth=102, elevation=-37)
-    elif scenario["name"] == "cobot-errand-open":
-        view.update(lookat=[1.46, 0, 0.55], distance=4.05, azimuth=90, elevation=-36)
     elif name == "open-cookware-stow":
         view.update(lookat=[0.18, 0.32, 0.78], distance=4.55, azimuth=47, elevation=-52)
     elif name.startswith("open-"):
@@ -87,21 +84,26 @@ def build_world(name: str, root: str | Path, *, width: int = 960, height: int = 
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
         raise ValueError("Invalid scenario name")
     record = Path(root) / "scenarios" / f"{name}.json"
+    mount = installation()
+    on_mount = mount and Path(root).resolve().is_relative_to(mount.resolve())
+    if retired_world(name) and (on_mount or not is_local_scenario(name, record)):
+        raise ValueError(f"No installed scenario named {name!r}")
     if name in SCENARIOS:
         scenario = kitchen_scenario(name)
+    elif on_mount and not record.is_file():
+        raise ValueError(f"No installed scenario named {name!r}")
+    elif not on_mount and name in published_names() and not is_local_scenario(name, record):
+        scenario = load_published_scenario(name)
     elif record.is_file():
         scenario = json.loads(record.read_bytes())
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", scenario["scene"]):
             raise ValueError("Invalid scene name")
         scene_path = Path(root) / "scenes" / (scenario["scene"] + ".json")
         scenario["sceneState"] = read_world_scene(scene_path)
-        restore_builtin_visuals(name, scenario["sceneState"])
-    elif name in mounted_variants() and (pair := published_world(name)):
-        record, scene_path = pair
-        scenario = json.loads(record.read_bytes()) | {"sceneState": read_world_scene(scene_path)}
+        if not on_mount:
+            restore_builtin_visuals(name, scenario["sceneState"])
     else:
-        mount = installation()
-        if name not in BUILTIN_SCENARIOS or (mount and Path(root).resolve().is_relative_to(mount.resolve())):
+        if name not in BUILTIN_SCENARIOS:
             raise ValueError(f"No installed scenario named {name!r}")
         service = AuthoringService(root)
         service.ensure_scenario(name)
