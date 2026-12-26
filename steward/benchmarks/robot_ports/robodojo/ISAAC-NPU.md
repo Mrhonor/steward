@@ -2,7 +2,7 @@
 
 English | [中文](ISAAC-NPU.zh.md)
 
-`--bench-set backend=isaac-npu` runs the dual X5 `stack_blocks` pilot on one Ascend device. The patched Isaac Sim 5.1 SimulationApp manages the OpenUSD stage. Steward supplies the AscendC solver and renderer. This path has no dependency on Kit, CUDA or RTX and produces development results only.
+`--bench-set backend=isaac-npu` runs the dual X5 `stack_blocks` and `fold_clothes` pilots on one Ascend device. The patched Isaac Sim 5.1 SimulationApp manages the OpenUSD stage. Steward supplies the AscendC solver and renderer. This path has no dependency on Kit, CUDA or RTX and produces development results only.
 
 ## Build and launch
 
@@ -44,6 +44,43 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
 ```
 
 The expected renderer is `ascend-t2-isaac-npu`. Use `--bench-mode serve` for an interactive port. If the operator library cannot load, check the CANN version, vendor directory and shared library paths. Missing NPU resources fail the run. There is no CPU rendering fallback.
+
+## Folding a shirt on Ascend
+
+Use one `Garment/Top_Long` item without rigid clutter. Include its `object.usdz`, `metadata.json` and the layout's `Material/Garment` USD and textures. Rebuild with `build_dynamics.sh` in a new directory. Keep `cloth.so` beside `dynamics.so`. If OpenUSD lives outside the Python environment, pass `--extensions /path/to/directory-containing-pxr` to `install.py`. The port has an isolated Python path.
+
+```bash
+python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
+  --bench-root "$build/manifest" --bench-mode smoke \
+  --bench-set backend=isaac-npu --bench-set task=fold_clothes
+```
+
+This checks the default evaluation layout (seed 0, layout 0, shirt 00009). Use `serve` to control both arms. Each 40 ms action runs ten X5 steps. The measured flange poses and finger openings drive twenty 2 ms cloth steps with sixteen position iterations each. AscendC integrates gravity, stretch, bending, table friction, particle and point-edge self-contact. Nearby particles attach compliantly when the pads close. The port reports a hold while particles remain attached. The arms receive no reaction force from the garment. The pads lack continuous solid contact with the cloth. The host prepares topology, updates the USD stage and evaluates the fold. T2 renders the moving mesh with updated normals and culling bounds.
+
+For the separate [public X5 replay](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5), install `h5py` and use a fresh output path. The script verifies the HDF5 digest and checks that 305 recorded actions equal the following 14-component state. It fits shirt 00004's initial pose and material using this demonstration, starting with a copy of seed 0, layout 1. The original templates stay unchanged. Camera intrinsics come from the recording and wrist poses come from the simulated X5.
+
+```bash
+demo=data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5
+python "$port/replay_fold.py" --assets "$ROBODOJO_ASSETS" --demo "$demo" \
+  --out "$build/fold-2" --all-frames
+```
+
+The replay stops at the first terminal state. Omit `--all-frames` to save only selected views. Inspect `layout.json`, `eval.json`, `trajectory.npz`, the original JPEGs in `reference/`, RGB and millimetre depth PNGs in `candidate/` and per-camera RGB errors in `report.json`. The recording lacks native drive commands, depth, contacts and cloth vertex trajectories. This fitted example cannot measure policy success or establish GPU equivalence.
+
+On a 910B3 the development check passed at step 298. Both hands opened and returned home after both sleeve and hem checks passed. Two runs produced identical joint states and garment coordinates at all 299 states. The 9,455 particles took 6,360 microsteps including 0.8 s of settling. Three RGB-D readbacks together took a median 376 ms and p90 400 ms after four warm-up sets, excluding dynamics, stage updates and file writes.
+
+| [Measurements at steps 0–298](isaac-fold.csv) | Result |
+|---|---:|
+| RGB MAE out of 255, head / left wrist / right wrist | 12.87 / 19.95 / 21.51 |
+| Pooled RGB MAE / PSNR, 897 pairs | 18.11 / 17.71 dB |
+| Head garment IoU against a fixed color mask, mean / final | 88.94% / 76.76% |
+| Frames with strict triangle crossings / total frames | 65 / 299 |
+
+The offline audit projects the simulated shirt into the head view. `head_color_iou` uses a color estimate from the recorded JPEG. `head_visible_iou` also removes the projected arms from that estimate. Neither is a labeled mask. Strict crossings count nonadjacent triangle pairs with an edge through the other triangle's interior, excluding coplanar and boundary contacts. There were 259 pairs summed over frames, peaking at 11 at step 260, with zero at the final step. This check cannot rule out penetration between frames or through fingers.
+
+| Right wrist at step 153 | Head at step 298 |
+|---|---|
+| ![Simulated pinch](examples/isaac-fold-right-wrist-153.png) | ![Simulated fold](examples/isaac-fold-head-298.png) |
 
 ## RGB-D
 

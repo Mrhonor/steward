@@ -110,11 +110,19 @@ class StudioShader:
         if offset >= 2**24:
             raise ValueError("X5 texture atlas exceeds exact FP32 addressing")
         self.link_normals = LinkNormals(meshes, assets, device)
-        blocks = [meshes[f"block_{i}"] for i in range(3)]
-        self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
-                                         dtype=torch.int32, device=device)
-        self.radii = upload([np.ptp(m.vertices, axis=0).max() * .5 for m in blocks])
-        self.paint = upload([np.mean((m.texture / 255.) ** 2.2, (0, 1)) for m in blocks])
+        self.fabric = None
+        if "target" in meshes:
+            if next(iter(meshes)) != "target":
+                raise ValueError("The deforming garment must be first in the T2 geometry pack")
+            roughness = meshes["target"].roughness_map
+            self.fabric = upload(roughness.reshape(-1, 1)) / 255
+            self.fabric_height, self.fabric_width = roughness.shape
+        else:
+            blocks = [meshes[f"block_{i}"] for i in range(3)]
+            self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
+                                             dtype=torch.int32, device=device)
+            self.radii = upload([np.ptp(m.vertices, axis=0).max() * .5 for m in blocks])
+            self.paint = upload([np.mean((m.texture / 255.) ** 2.2, (0, 1)) for m in blocks])
         self.materials = upload(records)
         self.colors = upload(np.concatenate(atlas))
         self.attrs = upload(np.concatenate(attrs))
@@ -150,6 +158,11 @@ class StudioShader:
             radius = 1 if sigma == .74 else round(3 * sigma / stride)
             self.filters[sigma] = (upload(cv2.getGaussianKernel(2 * radius + 1, sigma / stride)), stride)
         self.luma = upload([.299, .587, .114])
+
+    def update_garment(self, mesh):
+        """Rebuild UV and smooth normal interpolation planes after deformation."""
+        self.attrs[:len(mesh.faces)].copy_(torch.as_tensor(_attributes(mesh), device=self.attrs.device))
+        self.link_normals.update_fabric(mesh)
 
     def _blur(self, image, sigma):
         # Broad soft shadows need far fewer samples at a coarser scale.
@@ -204,6 +217,9 @@ class StudioShader:
 
     def _metal(self, poses, xyz, reflection, spec):
         """Approximate nearby blocks as glossy reflectors with their mean linear albedo."""
+        bounce = .004 * self.tint * (-reflection[..., 2:]).clamp_min(0.)
+        if self.fabric is not None:
+            return spec * .295 + bounce
         centers = poses.index_select(0, self.block_ids)[:, :3, 3]
         delta = centers - xyz[..., None, :]
         distance2 = (delta * delta).sum(-1)
@@ -213,7 +229,6 @@ class StudioShader:
         cover = ((radius2 - (distance2 - along.square())) / (spread + 1.e-6) + .5).clamp(0, 1)
         cover = cover * (radius2 / (radius2 + spread)) * (along > 0).float()
         near = (.08**2 / (.08**2 + distance2)).amax(-1, keepdim=True)
-        bounce = .004 * self.tint * (-reflection[..., 2:]).clamp_min(0.)
         ambient = (spec * .295 + bounce) * (1 - .94 * near)
         return ambient + (cover[..., None] * self.paint).sum(-2) * .018
 
@@ -246,6 +261,10 @@ class StudioShader:
         normals = torch.where(top, _rotate(micro, table), normals)
         base = torch.where(top, base * self.tint, base)
         rough = torch.where(top, maps[..., 4:5], rough[..., None])
+        if self.fabric is not None:
+            fw, fh = self.fabric_width, self.fabric_height
+            texture = _sample(self.fabric, uv[..., 0] * fw - .5, (1 - uv[..., 1]) * fh - .5, fw, fh)
+            rough = torch.where((owner == 0)[..., None], texture, rough)
         metal = torch.where(top, maps[..., 5:6], metal[..., None])
 
         view = -F.normalize(rays, dim=-1)
@@ -299,6 +318,14 @@ class StudioShader:
         linear = base * (1 - metal) * diffuse + spec
         bright = (linear - .46).clamp_min(0.)
         linear = linear + bright / (1 + bright / .54) - bright
+        if self.fabric is not None:
+            # Two-sided diffuse and fibre highlights calibrated on flat fabric.
+            cloth_light = .85 + .69 * facing * (1 - .57 * shadow)
+            fibre = .205 * (1 - .62 * shadow) + .05 * (1 - nv).square()
+            cloth = base * cloth_light + fibre + spec
+            excess = (cloth - .74).clamp_min(0.)
+            cloth = cloth - excess + excess / (1 + excess / .26)
+            linear = torch.where((owner == 0)[..., None], cloth, linear)
         x, y = ((points[..., :2] + 1) * 384 - .5).unbind(-1)
         occlusion = _sample(self.contact, x, y, 768, 768)
         linear = torch.where(top, linear * occlusion, linear)

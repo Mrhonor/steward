@@ -9,7 +9,7 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 | `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
 | `cpu-usd` | All 54 CPU configurations | MuJoCo dynamics with OpenUSD meshes, texture sampling and CPU RGB-D rendering. |
 | `physx`, `isaac-cpu` | `stack_blocks` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
-| `isaac-npu` | `stack_blocks` | AscendC X5 dynamics and three T2 RGB-D views on a single Ascend card. See the setup and measurements in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
+| `isaac-npu` | `stack_blocks`, `fold_clothes` (one long-sleeved top, no clutter) | AscendC X5 dynamics and three T2 RGB-D views on a single Ascend card. See the setup and measurements in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start

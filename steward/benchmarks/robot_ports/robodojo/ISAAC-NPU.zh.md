@@ -2,7 +2,7 @@
 
 [English](ISAAC-NPU.md) | 中文
 
-`--bench-set backend=isaac-npu` 在单张昇腾卡上运行双臂 X5 的 `stack_blocks` 试验场景。打过补丁的 Isaac Sim 5.1 SimulationApp 管理 OpenUSD 场景，Steward 提供 AscendC 求解器和渲染器。该模式无需 Kit、CUDA 或 RTX，结果仅供开发验证。
+`--bench-set backend=isaac-npu` 在单张昇腾卡上运行双臂 X5 的 `stack_blocks` 和 `fold_clothes` 试验场景。打过补丁的 Isaac Sim 5.1 SimulationApp 管理 OpenUSD 场景，Steward 提供 AscendC 求解器和渲染器。该模式无需 Kit、CUDA 或 RTX，结果仅供开发验证。
 
 ## 构建和启动
 
@@ -44,6 +44,43 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
 ```
 
 预期渲染器为 `ascend-t2-isaac-npu`。交互运行时改用 `--bench-mode serve`。若算子库加载失败，检查 CANN 版本、算子包目录及动态库搜索路径。缺少 NPU 资源会使启动或渲染失败，不会自动切换至 CPU 渲染。
+
+## 在昇腾上折衣
+
+选用仅含一件 `Garment/Top_Long` 上衣且无刚体杂物的布局。准备衣物的 `object.usdz`、`metadata.json` 和布局引用的 `Material/Garment` 材质与纹理。在新目录重新运行 `build_dynamics.sh`，将 `cloth.so` 和 `dynamics.so` 放在一起。端口有独立的 Python 搜索路径，若 OpenUSD 安装在解释器环境之外，注册时给 `install.py` 加上 `--extensions /包含pxr的目录`。
+
+```bash
+python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
+  --bench-root "$build/manifest" --bench-mode smoke \
+  --bench-set backend=isaac-npu --bench-set task=fold_clothes
+```
+
+这条命令检查默认评测布局（种子 0、布局 0、上衣 00009）。改为 `serve` 可控制双臂。每个 40 毫秒动作推进十步 X5 动力学，求解出的法兰位姿和夹指开度驱动二十步布料仿真，每步 2 毫秒、迭代 16 次。AscendC 计算重力、拉伸、弯曲、桌面摩擦、粒子间和点边自接触。指垫闭合时柔性约束附近粒子，有粒子附着时端口报告夹持。布料没有向手臂施加反作用力，指垫与衣物间缺少连续实体碰撞检测。主机准备拓扑、同步 USD 并判定折叠状态。T2 更新形变网格的法线和剔除范围并渲染。
+
+另行回放[官方 X5 演示](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5)时先安装 `h5py`，并使用新的输出目录。脚本校验 HDF5 摘要并检查 305 条动作与下一帧的 14 维状态逐项相同。脚本复制种子 0、布局 1 的模板，按这段演示拟合上衣 00004 的初始位姿及材质，保留原始布局。相机内参来自录像，腕部外参来自 X5 仿真。
+
+```bash
+demo=data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5
+python "$port/replay_fold.py" --assets "$ROBODOJO_ASSETS" --demo "$demo" \
+  --out "$build/fold-2" --all-frames
+```
+
+回放在首次终局时结束。省略 `--all-frames` 只保存部分视图。输出包含 `layout.json`、`eval.json`、`trajectory.npz`、`reference/` 下的原始 JPEG、`candidate/` 下的 RGB 与毫米深度 PNG，以及 `report.json` 中各相机的 RGB 误差。录像没有原生驱动指令、深度、接触或衣物顶点轨迹。拟合演示不能衡量策略成功率，也无法证明 GPU 一致性。
+
+在 910B3 上，衣袖和下摆通过几何检查，双手张开并归位，第 298 步触发开发判定。两次运行的 299 个状态中，关节值和衣物顶点坐标逐个相同。9,455 个粒子共推进 6,360 个微步，含 0.8 秒沉降。剔除前四组预热后，三路 RGB-D 合计渲染与读回耗时中位数 376 毫秒，P90 为 400 毫秒，未计入物理、场景更新及文件写入。
+
+| [第 0–298 步逐帧数据](isaac-fold.csv) | 实测结果 |
+|---|---:|
+| RGB 平均绝对误差（满量程 255），头部 / 左腕 / 右腕 | 12.87 / 19.95 / 21.51 |
+| 897 对 RGB 整体平均绝对误差 / PSNR | 18.11 / 17.71 dB |
+| 头部衣物与固定颜色掩膜的 IoU，平均 / 末帧 | 88.94% / 76.76% |
+| 有严格三角面自交的帧数 / 总帧数 | 65 / 299 |
+
+离线检查将仿真衣物投影到头部视图。`head_color_iou` 用官方 JPEG 的颜色估计衣物区域，`head_visible_iou` 再从估计区域扣除仿真双臂投影。两者都没有使用人工标注。严格自交只统计无共享顶点、边穿过另一三角面内部的面片对，排除共面和边界接触。逐帧累计 259 对，第 260 步最多 11 对，末帧为零。该检查无法排除帧间穿插或夹指穿过衣物。
+
+| 第 153 步右腕 | 第 298 步头部 |
+|---|---|
+| ![仿真夹持](examples/isaac-fold-right-wrist-153.png) | ![仿真折叠结果](examples/isaac-fold-head-298.png) |
 
 ## RGB-D
 
