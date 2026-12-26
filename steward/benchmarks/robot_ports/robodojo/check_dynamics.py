@@ -115,11 +115,12 @@ def _error(values):
 def tracking_errors(reference_arm, candidate_arm, reference_tools, candidate_tools):
     """Compare physical arm joints and flange poses, independent of the gripper commands."""
     errors = dict(arm_rad=_error(np.abs(reference_arm - candidate_arm)))
-    errors.update(_pose_errors("tools", reference_tools, candidate_tools))
+    errors.update(pose_errors("tools", reference_tools, candidate_tools))
     return errors
 
 
-def _pose_errors(key, a, b):
+def pose_errors(key, a, b):
+    """Measure position and orientation error by time step and body index."""
     x, y = a[..., :3, :], b[..., :3, :]
     distance = np.linalg.norm(x[..., 3] - y[..., 3], axis=-1)
     r = x[..., :3].swapaxes(-1, -2) @ y[..., :3]
@@ -137,7 +138,7 @@ def compare(reference, candidate):
     arms = [*range(6), *range(8, 14)]
     errors = tracking_errors(a["joints"][:, arms], b["joints"][:, arms], a["tools"], b["tools"])
     errors["finger_mm"] = _error(1000 * np.abs(a["joints"] - b["joints"])[:, [6, 7, 14, 15]])
-    errors.update(_pose_errors("blocks", a["blocks"], b["blocks"]))
+    errors.update(pose_errors("blocks", a["blocks"], b["blocks"]))
     return dict(steps=STEPS, errors=errors, reference=events(a), candidate=events(b))
 
 
