@@ -906,7 +906,12 @@ def _episode_memory(cfg: DriverConfig, instruction: str, env: dict[str, str]) ->
 
 def _validate_selection(cfg: DriverConfig, report: dict) -> None:
     """Verify the port actually loaded the requested V0 task before contacting the controller."""
-    if cfg.bench == "libero":
+    if cfg.bench == "robodojo":
+        if (report.get("official") is not False or report.get("steps") != 0 or report.get("done") is not False
+                or report.get("development_success") is not False or report.get("renderer") != "mujoco-cpu"):
+            raise ValueError("Expected a fresh RoboDojo CPU episode")
+        actual = {key: str(report.get(key)) for key in ("task", "seed", "layout", "renderer", "layout_sha256")}
+    elif cfg.bench == "libero":
         actual = {"suite": report.get("suite"), "task-id": str(report.get("task_id")), "init": str(report.get("init"))}
     elif cfg.bench == "robotwin":
         actual = {"task": report.get("task"), "key": str(report.get("key"))}
@@ -1083,6 +1088,10 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         deadline = time.monotonic() + cfg.wall_s
         while True:
             ev = _read_eval_json(cfg.out_dir)
+            if (cfg.bench == "robodojo" and ev.get("official") is False
+                    and ev.get("development_success") is True and ev.get("done") is True):
+                # Stop on the CPU verdict without changing the port's official score on disk.
+                ev["success"] = True
             if not cfg.stop_on_success:
                 ev.pop("success", None)
             reason = _classify_port_end(

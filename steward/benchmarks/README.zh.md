@@ -18,6 +18,7 @@
 | ManiSkill2 0.5 | Franka Panda | SAPIEN 2 | [`robot_ports/`](robot_ports/) |
 | ManiSkill3 | Franka Panda | SAPIEN 3 | [`robot_ports/`](robot_ports/) |
 | MetaWorld v3 | Sawyer（mocap 驱动的手） | MuJoCo | [`robot_ports/`](robot_ports/) |
+| RoboDojo | 双臂 ARX X5 | MuJoCo CPU 开发场景和实验性 Isaac Sim 适配器 | [运行说明](robot_ports/robodojo/README.zh.md) |
 | RoboTwin 2.0 | ALOHA AgileX（双臂 Piper） | SAPIEN 3 | [`robot_ports/`](robot_ports/) |
 | ALOHA（gym-aloha） | ViperX 300s（双臂，仅 port） | MuJoCo（dm_control） | [`robot_ports/`](robot_ports/) |
 | MolmoSpaces | Franka FR3 | MuJoCo | [`robot_ports/`](robot_ports/) |

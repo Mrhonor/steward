@@ -1856,6 +1856,7 @@ class UniversalEgoRuntime:
         self._last_cmd_tcp_map: dict[str, np.ndarray] = {}
         self._last_cmd_joints: dict[str, dict[str, float]] = {}
         is_rt_port = isinstance(self._identity, dict) and str(self._identity.get("action") or "").startswith("RoboTwin")
+        is_rt_port = is_rt_port or body == "robodojo-arx-x5"
         self._dual_arm_cmd_mode: str = "joints_map" if is_rt_port else "tcp"
         self._dual_grip_mode: str = "gripper_link" if is_rt_port else "auto"
         self.stamp: float = 0.0

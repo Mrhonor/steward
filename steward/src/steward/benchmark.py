@@ -393,7 +393,8 @@ def _drive(args, proc, out, url, body, mode, capture=None):
     with ExitStack() as stack:
         info = {"robot": url, "body": body}
         if mode != "serve":
-            if sys.platform == "win32" and body != "metaworld-sawyer" and args.segmentation_config is None:
+            if (sys.platform == "win32" and body not in ("metaworld-sawyer", "robodojo-arx-x5")
+                    and args.segmentation_config is None):
                 from steward.windows_benchmark import depth_segmenter
                 segmenter = depth_segmenter()
             else:
@@ -507,6 +508,23 @@ def episode_body(root, spec, entry):
     return body
 
 
+def _robodojo_npu_runtime(env):
+    """Preserve activated Ascend paths and card visibility. Registered paths take priority."""
+    keys = ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH",
+            "ASCEND_CUSTOM_OPP_PATH", "ASCEND_AICPU_PATH", "ASCEND_CACHE_PATH", "ASCEND_WORK_PATH",
+            "TOOLCHAIN_HOME", "TORCH_DEVICE_BACKEND_AUTOLOAD", "STEWARD_ISAAC51_SOURCE",
+            "STEWARD_NPU_DYNAMICS", "STEWARD_NPU_TEX_VENDOR", "STEWARD_ASCENDSIM_DIR", "STEWARD_NPU_TEX_CACHE")
+    for key in keys:
+        if key in os.environ:
+            env.setdefault(key, os.environ[key])
+    roots = [Path(env[k]).resolve() for k in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH")
+             if env.get(k)]
+    cann = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+            if p and Path(p).is_absolute() and any(Path(p).resolve().is_relative_to(r) for r in roots)]
+    if cann:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH"), *cann]))
+
+
 def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     """Resolve a port or a POSIX smoke script using the same isolated environment on both entry points."""
     interpreter = str(root / spec["python"])
@@ -521,6 +539,8 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
         command = [arg.format_map(values) for arg in spec["smoke" if smoke else "port"]]
     except (KeyError, IndexError, AttributeError) as exc:
         raise BenchmarkError(f"invalid manifest placeholder {exc}") from exc
+    if body == "robodojo-arx-x5" and params.get("backend") == "isaac-npu":
+        _robodojo_npu_runtime(env)
     if body in _LIBERO_ROOMS.values() and not Path(env.get("STEWARD_PROFILE_PATH", "")).is_file():
         from steward.assets.generated import GENERATED_DIR
 
@@ -556,10 +576,23 @@ def _episode(args, root, spec, out, result):
             raise BenchmarkError(f"install a Steward runtime with the {body} body profile or use serve mode")
     port = _free_port()
     native = spec.get("native")
+    requested = result["renderer"]
+    if body == "robodojo-arx-x5":
+        native = "robodojo"
+        backend = params.get("backend", "cpu")
+        renderers = {"cpu": "mujoco-cpu", "cpu-usd": "mujoco-cpu-usd-tex-lit", "isaac": "isaac-rtx",
+                     "physx": "physx-cpu-steward-tex-lit", "isaac-cpu": "physx-cpu-steward-tex-lit",
+                     "isaac-npu": "ascend-t2-isaac-npu"}
+        if backend not in renderers:
+            raise BenchmarkError(f"Unknown RoboDojo backend {backend}")
+        # RoboDojo binds rendering to its simulation backend, including in native smoke tests.
+        version = {"isaac-npu": "t2", "isaac": "native"}.get(backend, "cpu")
+        if requested not in ("auto", "native", version, renderers[backend]):
+            raise BenchmarkError(f"RoboDojo backend {backend} cannot provide renderer {requested}")
+        result["renderer"] = renderers[backend]
     command, env = _command(root, spec, params, body, port, out, result["renderer"], smoke=mode == "smoke" and not native)
     group = result["scenario"].removeprefix("bench:")
-    requested = result["renderer"]
-    if mode == "smoke" and requested not in ("auto", "native"):
+    if mode == "smoke" and body != "robodojo-arx-x5" and requested not in ("auto", "native"):
         raise BenchmarkError("Catalog smoke scripts do not guarantee a renderer. Select serve, ego or agent")
     for key in ("STEWARD_T3_SOURCE", "STEWARD_NPU_PYTHON", "STEWARD_NPU_TEX_PYTHON", "STEWARD_MUJOCO_COVERAGE",
                 "STEWARD_MUJOCO_SHADING", "STEWARD_RENDER_SIDECAR", "STEWARD_ASCENDSIM_DIR", "ASCEND_HOME_PATH",
@@ -568,7 +601,11 @@ def _episode(args, root, spec, out, result):
         if key in os.environ:
             env[key] = os.environ[key]
     repo = Path(__file__).resolve().parents[3]
-    name = configure(group, "native" if mode == "smoke" else requested, env, repo)
+    if body == "robodojo-arx-x5":
+        name = result["renderer"]
+        env["STEWARD_RENDER_REQUESTED"] = requested
+    else:
+        name = configure(group, "native" if mode == "smoke" else requested, env, repo)
     if name != "native" and not native:
         for i, arg in enumerate(command):
             if arg.startswith("adapters/benchmarks/") and arg.endswith(".py"):
@@ -686,7 +723,8 @@ def run_scenario(args) -> int:
             if any(pair.partition("=")[0] in row.get("fixed", ()) for pair in args.bench_set or ()):
                 raise BenchmarkError("cannot override a split selector, choose the scene with --index")
             row["params"] = _parameters({"params": row["params"]}, args.bench_set)
-            if os.name != "posix" and (not cache or name in cache.pins["groups"]) and not spec.get("native"):
+            if (os.name != "posix" and spec.get("body") != "robodojo-arx-x5"
+                    and (not cache or name in cache.pins["groups"]) and not spec.get("native")):
                 raise BenchmarkError(f"{name} requires a Linux adapter")
             if spec.get("install"):
                 raise BenchmarkError(f"install Windows dependencies with: {spec['install']}")

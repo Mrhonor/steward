@@ -606,7 +606,76 @@ def make_cameras(env, ids: list[str], task: str, name: str, workdir: str):
     )
 
 
-class RoboTwinPort:
+class CalibratedCameras:
+    """Encode synchronized RGB-D and OpenCV calibration for the robot HTTP port."""
+    def _cam(self, cam: str | None) -> str:
+        cid = cam or self.camera_ids[0]
+        if cid not in self.camera_ids:
+            raise KeyError(f"camera {cid!r} is not served; cameras: {list(self.camera_ids)}")
+        return cid
+
+    def frame(self, cid):
+        return self.capture()[cid]
+
+    def rgbd(self, cam: str | None) -> bytes:
+        cid = self._cam(cam)
+        rgb, depth = self.frame(cid)
+        header = self.proprioception()
+        header["camera"] = cid
+        buf = io.BytesIO()
+        np.savez(buf, camera=cid, rgb=rgb, depth=np.clip(np.nan_to_num(depth), 0, 65535).astype(np.uint16),
+                 fovy=self.cams.specs[cid]["fovy"], header=json.dumps(header))
+        return buf.getvalue()
+
+    def camera_png(self, cam: str | None, width: int, height: int) -> bytes:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.fromarray(self.frame(self._cam(cam))[0]).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def camera_packet(self, images: bool = False) -> dict:
+        poses = {c: np.asarray(self.cams.pose_cv(c), float) for c in self.camera_ids}
+        inv = np.linalg.inv(poses[self.camera_ids[0]])
+        views = {}
+        for c in self.camera_ids:
+            s = self.cams.specs[c]
+            views[c] = {"camera_to_reference": np.round(inv @ poses[c], 12).tolist(),
+                        "width": int(s["width"]), "height": int(s["height"])}
+        if images:
+            from PIL import Image
+
+            cap = self.capture()
+            for c in self.camera_ids:
+                buf = io.BytesIO()
+                Image.fromarray(cap[c][0]).save(buf, format="JPEG", quality=90)
+                views[c].update({
+                    "K": np.asarray(self.cams.specs[c]["K"]).tolist(),
+                    "image": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"),
+                })
+        prop = self.proprioception()
+        return {
+            "stamp": prop["stamp"],
+            "reference_camera": self.camera_ids[0],
+            "calibration_source": "rig_calibration",
+            "camera_axes": "opencv_x_right_y_down_z_forward",
+            "odometry": prop["odometry"],
+            "joint_encoders": prop["joints"],
+            "views": views,
+        }
+
+    def camera_calibration(self) -> dict:
+        out = self.camera_packet(images=False)
+        for c, v in out["views"].items():
+            s = self.cams.specs[c]
+            v.update({"K": np.asarray(s["K"]).tolist(), "fovy": float(s["fovy"])})
+        out.pop("stamp", None)
+        out.pop("odometry", None)
+        out.pop("joint_encoders", None)
+        return out
+
+
+class RoboTwinPort(CalibratedCameras):
     def __init__(self, task: str, key: int, out: str, profile: dict, task_config: str,
                  cameras: tuple[str, ...], seeds_spec: str, seed_group: int, seed_recheck: str,
                  instruction_type: str, save_frames: bool, planner_note: str, shader_note: str):
@@ -704,12 +773,6 @@ class RoboTwinPort:
         ent = self.robot.left_entity if side == "L" else self.robot.right_entity
         q = np.asarray(ent.get_qpos(), float)
         return float(sum(q[self.fingers[f][1]] for f in self.profile["gripper"]["arms"][side]["fingers"]))
-
-    def _cam(self, cam: str | None) -> str:
-        cid = cam or self.camera_ids[0]
-        if cid not in self.camera_ids:
-            raise KeyError(f"camera {cid!r} is not served; cameras: {list(self.camera_ids)}")
-        return cid
 
     def _recover_camera(self, exc):
         import warnings
@@ -832,63 +895,6 @@ class RoboTwinPort:
         return {**self.proprioception(), "cameras": cams, "imaging": "rgbd", "masks": False,
                 "imagingInfo": {"renderer": self.renderer_spec if self.renderer_mode == "plugin" else self.renderer_mode,
                                 "depth": "mm"}}
-
-    def rgbd(self, cam: str | None) -> bytes:
-        cid = self._cam(cam)
-        rgb, depth = self.capture()[cid]
-        header = self.proprioception()
-        header["camera"] = cid
-        buf = io.BytesIO()
-        np.savez(buf, camera=cid, rgb=rgb, depth=np.clip(np.nan_to_num(depth), 0, 65535).astype(np.uint16),
-                 fovy=self.cams.specs[cid]["fovy"], header=json.dumps(header))
-        return buf.getvalue()
-
-    def camera_png(self, cam: str | None, width: int, height: int) -> bytes:
-        from PIL import Image
-
-        buf = io.BytesIO()
-        Image.fromarray(self.capture()[self._cam(cam)][0]).save(buf, format="PNG")
-        return buf.getvalue()
-
-    def camera_packet(self, images: bool = False) -> dict:
-        poses = {c: np.asarray(self.cams.pose_cv(c), float) for c in self.camera_ids}
-        inv = np.linalg.inv(poses[self.camera_ids[0]])
-        views = {}
-        for c in self.camera_ids:
-            s = self.cams.specs[c]
-            views[c] = {"camera_to_reference": np.round(inv @ poses[c], 12).tolist(),
-                        "width": int(s["width"]), "height": int(s["height"])}
-        if images:
-            from PIL import Image
-
-            cap = self.capture()
-            for c in self.camera_ids:
-                buf = io.BytesIO()
-                Image.fromarray(cap[c][0]).save(buf, format="JPEG", quality=90)
-                views[c].update({
-                    "K": np.asarray(self.cams.specs[c]["K"]).tolist(),
-                    "image": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"),
-                })
-        prop = self.proprioception()
-        return {
-            "stamp": prop["stamp"],
-            "reference_camera": self.camera_ids[0],
-            "calibration_source": "rig_calibration",
-            "camera_axes": "opencv_x_right_y_down_z_forward",
-            "odometry": prop["odometry"],
-            "joint_encoders": prop["joints"],
-            "views": views,
-        }
-
-    def camera_calibration(self) -> dict:
-        out = self.camera_packet(images=False)
-        for c, v in out["views"].items():
-            s = self.cams.specs[c]
-            v.update({"K": np.asarray(s["K"]).tolist(), "fovy": float(s["fovy"])})
-        out.pop("stamp", None)
-        out.pop("odometry", None)
-        out.pop("joint_encoders", None)
-        return out
 
     # ------------------------------------------------------------------ command & clock
     def _reject(self, msg: str) -> None:

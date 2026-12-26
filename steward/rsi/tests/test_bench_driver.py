@@ -50,6 +50,15 @@ class EpisodeDriverTest(unittest.TestCase):
         self.assertIn("robotwin-aloha-agilex", plan["egoCmd"])
         self.assertEqual(plan["egoUrl"], "http://127.0.0.1:20972")
 
+    def test_robodojo_cpu_selection_requires_fresh_matching_layout(self):
+        selector = dict(task="stack_blocks", layout="1", seed="0", renderer="mujoco-cpu", layout_sha256="a"*64)
+        cfg = self.config(bench="robodojo", task="stack_blocks", seed=0, baseline_params=selector)
+        report = dict(selector, layout=1, seed=0, steps=0, done=False, development_success=False, official=False)
+        driver._validate_selection(cfg, report)
+        for change in (dict(layout=2), dict(layout_sha256="b"*64), dict(steps=1), dict(official=True), dict(done=True)):
+            with self.assertRaises(ValueError):
+                driver._validate_selection(cfg, report | change)
+
     def test_libero_suite_selects_body_and_task_id(self):
         plan = driver.dry_run_plan(self.config(bench="libero", task="libero_object:2"))
         self.assertEqual(plan["portEnv"]["STEWARD_BODY"], "libero-mounted-panda-floor")

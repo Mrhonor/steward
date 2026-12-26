@@ -135,6 +135,16 @@ class TestLite(unittest.TestCase):
         self.assertEqual(j["state"],"succeeded")
         self.assertEqual(lm.rt.link.command.call_args[0][0],dict(base=[0.,.13,math.pi/2+.33]))
 
+    def test_robodojo_gripper_runs_one_synchronous_action(self):
+        lm = setup("robodojo-arx-x5")
+        with self.assertRaises(ValueError):
+            lm.atomic("gripper", dict(action="close", arm="L", ticks=3))
+        job = lm.atomic("gripper", dict(action="close", arm="L"))
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(job["postcondition"]["ticks"], 1)
+        lm.rt.link.command.assert_called_once_with({"gripper": {"L": "close"}})
+        self.ticks.assert_not_called()
+
     def test_robotwin(self):
         lm=setup("robotwin-aloha-agilex")
         with self.assertRaises(ValueError):lm.atomic("gripper",dict(action="open"))

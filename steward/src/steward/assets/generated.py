@@ -93,6 +93,9 @@ def generated_body(profile: dict) -> dict:
     links["base"]["geometry"]["collision"] = [box]
 
     arm = profile["arms"][0]
+    if arm.get("model") == "arx_x5":
+        _real_links(entity, profile)
+        return entity
     mount = joints["gripper_mount"]["origin"]["value"]["p"][0]
     lift_origin = joints["lift"]["origin"]["value"]
     lift_origin["p"] = [float(arm["tool_offset"]) - mount, float(arm["lateral"]), lift_origin["p"][2]]

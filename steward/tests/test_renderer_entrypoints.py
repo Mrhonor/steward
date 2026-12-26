@@ -80,3 +80,32 @@ def test_shell_passes_default_or_pin_without_starting_services(tmp_path, version
     subprocess.run(["bash", str(PORTS / "launch_npu_8card.sh"), "--jobs-file", str(jobs), "--no-sam3",
                     "--out-dir", str(tmp_path)], env=env, check=True, timeout=15)
     assert (tmp_path / "logs/job_1_card2.log").read_text().strip() == f"{version} 2"
+
+
+@pytest.mark.parametrize(("backend", "expected"), [
+    ("cpu", "mujoco-cpu"), ("cpu-usd", "mujoco-cpu-usd-tex-lit"), ("isaac-npu", "ascend-t2-isaac-npu"),
+])
+def test_robodojo_smoke_keeps_backend_renderer_and_rejects_t4(tmp_path, monkeypatch, backend, expected):
+    from argparse import Namespace
+    from contextlib import nullcontext
+
+    from steward import benchmark, windows_benchmark
+
+    result = dict(scenario="bench:robodojo", params={"backend": backend}, mode="smoke", renderer="auto")
+    spec = dict(body="robodojo-arx-x5", python="python", port=["port.py"])
+    args = Namespace(bench_timeout=10)
+    monkeypatch.setattr(benchmark, "_free_port", lambda: 12345)
+    monkeypatch.setattr(benchmark, "_connect", lambda *args: "http://localhost")
+    monkeypatch.setattr(windows_benchmark, "smoke", lambda *args: None)
+    (tmp_path / "smoke.json").write_text('{"pass":true}')
+
+    def adapter(command, root, env, log):
+        assert env["STEWARD_BENCH_RENDERER"] == expected
+        assert env["STEWARD_RENDER_REQUESTED"] == "auto"
+        return nullcontext()
+
+    monkeypatch.setattr(benchmark, "_adapter", adapter)
+    assert benchmark._episode(args, tmp_path, spec, tmp_path, result)["status"] == "smoke_passed"
+    assert result["renderer"] == expected and result["renderer_requested"] == "auto"
+    with pytest.raises(benchmark.BenchmarkError, match="cannot provide renderer t4"):
+        benchmark._episode(args, tmp_path, spec, tmp_path, dict(result, renderer="t4"))

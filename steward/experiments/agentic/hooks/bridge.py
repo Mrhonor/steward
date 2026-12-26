@@ -1,4 +1,4 @@
-"""Minimal sensor, waypoint and execution bridge for three v2 public robot ports."""
+"""Minimal sensor, waypoint and execution bridge for public robot ports."""
 from __future__ import annotations
 
 import io, itertools, json, math, os, threading, time, traceback, uuid

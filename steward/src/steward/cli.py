@@ -303,7 +303,8 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
                action_cameras: bool = False, body_controls: bool = False):
     from steward.authoring.imported_kitchens import PANDAOMRON
 
-    engine = os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower()
+    default_engine = "universal_lite" if body == "robodojo-arx-x5" else "stock"
+    engine = os.environ.get("STEWARD_EGO_ENGINE", default_engine).strip().lower()
     assisted = engine == "universal_lite"
     if assisted and (body_controls or action_cameras):
         raise ValueError(f"{engine} expects a standard Robot Port")
