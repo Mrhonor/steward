@@ -11,7 +11,7 @@ pytest.importorskip("cv2")
 
 import npu_garment as garment
 from npu_normals import LinkNormals
-from npu_surface import StudioShader, _attributes
+from npu_surface import HandOcclusion, StudioShader, _attributes
 from port import Rig
 
 
@@ -157,3 +157,18 @@ def test_garment_uses_home_order_and_per_capture_optics(monkeypatch):
     view.close()
     with pytest.raises(RuntimeError, match="closed"):
         view.update(mesh.vertices, home)
+
+def test_hand_shadow_follows_the_nearest_palm_and_fingertip_in_world_space():
+    # Both hands share one pose. Coincident disks must contribute only once.
+    xyz = torch.tensor([[0., 0., 0.], [0., .02, 0.], [0., 1., 0.]])
+    points = np.array([[-.005, -.01, -.01], [.005, .01, .01]])
+    meshes = {f"{s}_link{i}": SimpleNamespace(vertices=points) for s in "LR" for i in (6, 7, 8)}
+    shade = HandOcclusion(meshes, "cpu")
+    poses = torch.eye(4).repeat(6, 1, 1)
+    expected = torch.tensor([0., (np.pi/(np.pi+1))*(np.pi/(np.pi+.5)),
+                             1/((1+.0004/np.pi)*(1+.0002/np.pi))], dtype=torch.float32)
+    torch.testing.assert_close(shade.visibility(poses, xyz)[:, 0], expected)
+    poses[:3, 1, 3] = .02
+    assert shade.visibility(poses, xyz)[1, 0] == 0
+    poses[:, 1, 3] += .01
+    assert shade.visibility(poses, xyz)[0, 0] > 0

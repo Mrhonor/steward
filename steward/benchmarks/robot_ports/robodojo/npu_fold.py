@@ -13,7 +13,7 @@ from steward.ego.lite_port_motion import Rig
 
 
 class NpuFold(StackScene):
-    """The rigid arm trace drives compliant garment attachments at the physical pad locations."""
+    """Exchange X5 pad motion and garment contact loads on the NPU every 4 ms."""
 
     def __init__(self, profile, assets, task, path, *, device):
         layout = json.loads(path.read_bytes())
@@ -33,7 +33,8 @@ class NpuFold(StackScene):
             self.refresh()
             self.home = {s: self.frames[s+"_link6"] for s in "LR"}
             self.view = GarmentView(assets, layout, Rig("robodojo-arx-x5"), self.world.device)
-            self.cloth = NpuCloth(self.view.mesh, layout, self.world.device)
+            self.cloth = NpuCloth(self.view.mesh, layout, self.world.device, pads=self.world.pads)
+            self.world.cloth = self.cloth
             self.cloth.settle()
             self.view.update(self.vertices, self.state())
         except BaseException:
@@ -52,7 +53,6 @@ class NpuFold(StackScene):
 
     def step(self, action):
         self.drive(action)
-        self.cloth.drive(self.world.trace)
         q = self.state()
         self.view.update(self.vertices, q)
         self.success = self.goal.update(self.vertices, q, [self.at_origin(s) for s in "LR"])

@@ -67,6 +67,43 @@ def _rotate(vectors, pose):
     return (vectors.unsqueeze(-2) * pose[..., :3, :3]).sum(-1)
 
 
+class HandOcclusion:
+    """Use a projected disk for each palm and a shorter-range term under either finger."""
+
+    def __init__(self, meshes, device):
+        names = list(meshes)
+        ids, centers, areas = [], [], []
+        for side in "LR":
+            for i in (6, 7, 8):
+                key = f"{side}_link{i}"
+                ids.append(names.index(key))
+                vertices = meshes[key].vertices
+                if i == 6:
+                    # Equal-area disk for the YZ projection of the motor housing.
+                    areas.append(np.ptp(vertices, axis=0)[1:].prod())
+                else:
+                    # Isolate the same distal 15 mm as the X5 pad collider.
+                    vertices = vertices[vertices[:, 0] > vertices[:, 0].max() - .015]
+                    areas.append(np.ptp(vertices, axis=0)[[0, 2]].prod())
+                if areas[-1] <= 0:
+                    raise ValueError(f"Missing X5 occlusion area for {key}")
+                centers.append(.5 * (vertices.min(0) + vertices.max(0)))
+        self.radius2 = torch.as_tensor(np.array(areas) / np.pi, device=device, dtype=torch.float32)
+        self.ids = torch.as_tensor(ids, device=device, dtype=torch.int32)
+        self.offsets = torch.as_tensor(np.array(centers), device=device, dtype=torch.float32)
+
+    def visibility(self, poses, xyz):
+        hand = poses.index_select(0, self.ids)
+        centers = hand[:, :3, 3] + (hand[:, :3, :3] * self.offsets[:, None, :]).sum(-1)
+        delta = xyz[..., None, :] - centers
+        # Use the nearest of each type to avoid double-darkening overlapping fingers.
+        d = (delta * delta).sum(-1) / self.radius2
+        left, tip1, tip2, right, tip3, tip4 = d.unbind(-1)
+        palm = torch.minimum(left, right)
+        finger = torch.minimum(torch.minimum(tip1, tip2), torch.minimum(tip3, tip4))
+        return ((palm / (palm + 1)) * (finger / (finger + 1)))[..., None]
+
+
 class StudioShader:
     """Device texture atlas and material constants from the same USD/MDL inputs as StudioView."""
 
@@ -117,6 +154,7 @@ class StudioShader:
             roughness = meshes["target"].roughness_map
             self.fabric = upload(roughness.reshape(-1, 1)) / 255
             self.fabric_height, self.fabric_width = roughness.shape
+            self.hand = HandOcclusion(meshes, device)
         else:
             blocks = [meshes[f"block_{i}"] for i in range(3)]
             self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
@@ -325,6 +363,7 @@ class StudioShader:
             cloth = base * cloth_light + fibre + spec
             excess = (cloth - .74).clamp_min(0.)
             cloth = cloth - excess + excess / (1 + excess / .26)
+            cloth = cloth * self.hand.visibility(poses, xyz)
             linear = torch.where((owner == 0)[..., None], cloth, linear)
         x, y = ((points[..., :2] + 1) * 384 - .5).unbind(-1)
         occlusion = _sample(self.contact, x, y, 768, 768)

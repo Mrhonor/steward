@@ -60,6 +60,20 @@ def link_hull(link):
     return [*center, radius, *vertices.ravel(), *(faces @ [1, 24, 24*24])]
 
 
+def pad_geometry(params):
+    """Extract the signed inner offsets and common X5 pad box in flange axes."""
+    fingers = np.reshape(params, (8, 37))[-2:]
+    center = fingers[:, :3] + fingers[:, 24:27]
+    half = fingers[:, 27:30]
+    inner = center[:, 1]*[1, -1] - half[:, 1]
+    if (not np.allclose(fingers[:, 3:12], np.eye(3).ravel(), atol=1.e-6)
+            or not np.all(fingers[:, 34] == 1) or not np.allclose(half[0], half[1], atol=1.e-6)
+            or not np.allclose(center[0, [0, 2]], center[1, [0, 2]], atol=1.e-6)
+            or np.min(half) <= 0 or np.min(inner) < 0):
+        raise ValueError("Expected matching X5 pads sliding along the two flange Y axes")
+    return [*inner, *center[:, [0, 2]].mean(axis=0), *half[0, [0, 2, 1]]]
+
+
 class NpuWorld:
     """Run exactly ten 4 ms substeps per call. Host reads serve USD, sensors and the evaluator."""
     def __init__(self, device=0, *, garment=False):
@@ -75,14 +89,15 @@ class NpuWorld:
         self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
         try:
             library = ctypes.CDLL(str(path))
-            self.kernel = library.advance_x5_fold_v1 if garment else library.advance_x5_v4
+            self.kernel = library.advance_x5_fold_v2 if garment else library.advance_x5_v4
         except AttributeError as exc:
             raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
-        self.kernel.argtypes = [ctypes.c_void_p]*(5 if garment else 4)
+        self.kernel.argtypes = [ctypes.c_void_p]*4 + ([ctypes.c_void_p]*3 + [ctypes.c_int] if garment else [])
         self.kernel.restype = None
         self.device = torch.device("npu:0")
         torch.npu.set_device(self.device)
-        self.trace = torch.zeros((11, 2, 16), device=self.device) if garment else None
+        self.trace = torch.zeros((4, 2, 16), device=self.device, dtype=torch.float32) if garment else None
+        self.cloth = None
         self.names = []
         self.boxes, self.masses, self.inertias = [], [], []
         self.host = np.zeros(416, np.float32)
@@ -133,6 +148,8 @@ class NpuWorld:
         if prefix == "L_":
             self.hulls = [value for link in links for value in link_hull(link)]
             self.params = params
+            if self.trace is not None:
+                self.pads = pad_geometry(params)
             return
         if params != self.params:
             raise ValueError("The two X5 arms must use the same mass properties and colliders")
@@ -152,11 +169,21 @@ class NpuWorld:
         action = torch.from_numpy(values).to(self.device)
         args = (self.model, self.state, action)
         if self.trace is not None:
-            args += (self.trace,)
-        if any(t is None or t.device != self.device or not t.is_contiguous() for t in args):
-            raise RuntimeError("Expected contiguous dynamics buffers on the active NPU")
+            if self.cloth is None:
+                raise RuntimeError("Missing X5 garment interaction buffers")
+            args += (self.trace, self.cloth.feedback, self.cloth.params)
+        if any(t is None or t.device != self.device or t.dtype != torch.float32 or not t.is_contiguous()
+               for t in args):
+            raise RuntimeError("Expected contiguous float32 dynamics buffers on the active NPU")
         stream = torch.npu.current_stream(self.device)
-        self.kernel(stream.npu_stream, *(t.data_ptr() for t in args))
+        pointers = [stream.npu_stream, *(t.data_ptr() for t in args)]
+        if self.trace is None:
+            self.kernel(*pointers)
+        else:
+            for tick in range(10):
+                self.kernel(*pointers, tick)
+                self.cloth.substep(self.trace[:3])
+            self.cloth.readback()
         updated = self.state.cpu().numpy()
         if updated[1] or updated[0] != self.host[0]+10 or not np.isfinite(updated).all():
             self.close()
@@ -186,4 +213,4 @@ class NpuWorld:
         return sorted(sorted([self.names[a+1], self.names[b]]) for a, b in pairs)
 
     def close(self):
-        self.state = self.model = self.trace = None
+        self.state = self.model = self.trace = self.cloth = None

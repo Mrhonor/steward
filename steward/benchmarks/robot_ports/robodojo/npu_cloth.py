@@ -10,7 +10,7 @@ import numpy as np
 # Fixed buffer strides in cloth_dynamics.asc. Particle capacity also bounds AIV local storage.
 CAPACITY = 10560
 SPRINGS = 24
-SCRATCH = 32 + SPRINGS + 49 * 8
+SCRATCH = 48 + SPRINGS + 97 * 8
 SPLIT = 2
 DT = .004 / SPLIT
 
@@ -39,7 +39,11 @@ def topology(vertices, faces):
             else:
                 edges[key] = opposite
     neighbours = [[] for _ in x]
-    model = np.zeros((len(x), 2 + 2 * SPRINGS), dtype=np.float32)
+    model = np.zeros((len(x), 3 + 2 * SPRINGS), dtype=np.float32)
+    # Each vertex owns a third of every incident triangle in the unloaded shirt.
+    a, b, c = points[faces].transpose(1, 0, 2)
+    share = np.linalg.norm(np.cross(b-a, c-a), axis=1)/6
+    model[:, -1] = np.bincount(mapping[faces].ravel(), np.repeat(share, 3), minlength=len(x))
     for col, pairs in enumerate((list(edges), bend)):
         links = np.asarray(pairs, dtype=np.int32).reshape(-1, 2)
         lengths = np.linalg.norm(x[links[:, 0]] - x[links[:, 1]], axis=1)
@@ -55,7 +59,7 @@ def topology(vertices, faces):
     return x, mapping, model
 
 
-def coefficients(layout):
+def coefficients(layout, pads=None):
     """Convert the X5 layout to SI units and mass-normalized XPBD compliance."""
     record, = layout["Garment"]["Top_Long"]
     config = record["physics"]
@@ -72,14 +76,25 @@ def coefficients(layout):
     damping = np.exp(-DT * (material["damping"] + .25 * garment["spring_damping"]))
     # Equal masses, distance springs across adjacent triangles for bending and shear.
     force = 25.
+    diameter = 2 * system["solid_rest_offset"]
+    if pads is None:
+        # No active hand in the free-fall diagnostic.
+        pads = [0.] * 7
+        thickness_per_area = 0.
+    else:
+        if np.shape(pads) != (7,) or not np.isfinite(pads).all() or min(pads[4:]) <= 0:
+            raise ValueError("Expected seven X5 pad values with positive half-extents")
+        # Count a single particle diameter of overhang at the edge of the pad.
+        area = (2*pads[4]+diameter)*(2*pads[5]+diameter)
+        thickness_per_area = diameter / area
     values = np.array([
         DT, material["gravity_scale"] * 9.81, floor, damping, system["max_velocity"],
         material["friction"], 2 * system["solid_rest_offset"],
         material["friction"] * material["particle_friction_scale"], force * DT**2 / mass / (32 // SPLIT),
         mass / (garment["stretch_stiffness"] * DT**2), mass / (garment["bend_stiffness"] * DT**2),
-        1.95, .48,
+        1.95, .48, system["rest_offset"], thickness_per_area, *pads,
     ], dtype=np.float32)
-    if not np.isfinite(values).all() or min(values[[4, 6, 8, 9, 10]]) <= 0:
+    if not np.isfinite(values).all() or min(values[[4, 6, 8, 9, 10, 13]]) <= 0:
         raise ValueError("Invalid garment simulation parameters")
     return values
 
@@ -87,25 +102,29 @@ def coefficients(layout):
 class NpuCloth:
     """Keep positions, velocities, multipliers, spatial hash and attachments on the selected NPU."""
 
-    def __init__(self, mesh, layout, device):
+    def __init__(self, mesh, layout, device, *, pads=None):
         import torch
 
         lib = Path(os.environ["STEWARD_NPU_DYNAMICS"]).resolve().with_name("cloth.so")
         if not lib.is_file():
             raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
         self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
-        self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v1
-        self.kernel.argtypes = [ctypes.c_void_p]*6 + [ctypes.c_int]*3
+        try:
+            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v2
+        except AttributeError as exc:
+            raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
+        self.kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3
         self.kernel.restype = ctypes.c_int
         self.device = device
         x, self.mapping, model = topology(mesh.vertices, mesh.faces)
         self.n = len(x)
         self.stride = (self.n + 31) // 32 * 32
-        state = np.zeros(self.stride * 20, np.float32)
+        state = np.zeros(self.stride * 24, np.float32)
         state[:3*self.n] = x.ravel()
         self.data = torch.from_numpy(state).to(device)
         self.scratch = torch.empty((self.stride, SCRATCH), dtype=torch.float32, device=device)
-        self.params = torch.from_numpy(coefficients(layout)).to(device)
+        self.params = torch.from_numpy(coefficients(layout, pads)).to(device)
+        self.feedback = torch.zeros((40, 16), device=device, dtype=torch.float32)
         self.model = torch.from_numpy(model).to(device)
         self.counts = [0, 0]
         self.steps = 0
@@ -113,29 +132,49 @@ class NpuCloth:
 
     def advance(self, motion):
         """Advance 40 ms using device-side flange transforms and physical half openings."""
-        import torch
-
         if motion.shape != (10*SPLIT+1, 2, 16):
             raise ValueError("Expected a full X5 control interval, including its initial pose")
-        args = (self.data, self.params, self.model, self.scratch, motion)
+        self._launch(motion, 10*SPLIT)
+        self.readback()
+
+    def substep(self, motion):
+        """Enqueue the two microsteps between consecutive rigid solves on the same stream."""
+        if motion.shape != (SPLIT+1, 2, 16):
+            raise ValueError("Expected initial, middle and final pad poses")
+        self._launch(motion, SPLIT)
+
+    def _launch(self, motion, ticks):
+        import torch
+
+        args = (self.data, self.params, self.model, self.scratch, motion, self.feedback)
         if any(a is None or a.device != self.device or a.dtype != torch.float32 or not a.is_contiguous()
                for a in args):
             raise RuntimeError("Expected contiguous float32 cloth buffers on the active NPU")
         stream = torch.npu.current_stream(self.device)
-        status = self.kernel(stream.npu_stream, *(a.data_ptr() for a in args), self.n, 10*SPLIT, 32//SPLIT)
+        status = self.kernel(stream.npu_stream, *(a.data_ptr() for a in args), self.n, ticks, 32//SPLIT)
         if status:
             self.close()
             raise RuntimeError("Cloth kernel rejected buffer dimensions or iteration count")
-        # Read the committed state once for OpenUSD, material updates and the development evaluator.
+
+    def readback(self):
+        """Accept one control interval only after all cores have committed twenty microsteps."""
         raw = self.data.cpu().numpy()
         m = self.stride
-        status = raw[19*m:]
+        status = raw[19*m:20*m]
+        feedback = self.feedback.cpu().numpy()
+        if not np.all(feedback[:, 2] == (self.steps+1)*10*SPLIT):
+            self.close()
+            raise RuntimeError(f"Incomplete X5 garment microsteps at interval {self.steps}, "
+                               f"observed {np.unique(feedback[:, 2]).tolist()}")
         if not np.isfinite(raw).all() or status.any():
             self.close()
             raise RuntimeError(f"Unstable cloth or contact buffer overflow at step {self.steps}, "
                                f"status [{status.min()}, {status.max()}]")
         side = raw[12*m:16*m].reshape(m, 4)[:self.n, 3]
         self.counts = [int(np.count_nonzero(side == i)) for i in (1, 2)]
+        if not np.array_equal(feedback[:, :2].sum(axis=0), self.counts):
+            self.close()
+            raise RuntimeError("Inconsistent garment attachment counts")
         self.vertices = raw[:3*self.n].reshape(-1, 3)[self.mapping]
         self.steps += 1
 
@@ -148,20 +187,13 @@ class NpuCloth:
         for _ in range(20):
             self.advance(idle)
 
-    def drive(self, trace):
-        """Subdivide each rigid step. The midpoint interpolates the two physical flange poses."""
-        import torch
-
-        pairs = torch.stack((trace[:-1], .5*(trace[:-1] + trace[1:])), dim=1)
-        self.advance(torch.cat((pairs.reshape(-1, 2, 16), trace[-1:])))
-
     def attachments(self):
         return [[f"{side}_link6", "target"] for side, count in zip("LR", self.counts) if count]
 
     def evidence(self):
         return dict(device=str(self.device), kernel_sha256=self.digest, particles=self.n,
                     microsteps=self.steps * 10 * SPLIT, microstep_s=DT, iterations=32//SPLIT,
-                    grasp_particles=list(self.counts), grip_model="compliant-pad-attachment")
+                    grasp_particles=list(self.counts), grip_model="volume-limited-pad-attachment")
 
     def close(self):
-        self.data = self.params = self.model = self.scratch = None
+        self.data = self.params = self.model = self.scratch = self.feedback = None
