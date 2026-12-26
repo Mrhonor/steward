@@ -33,6 +33,68 @@ function liteMotionView(r) {
   return motion
 }
 
+// This process can hold provider credentials. Only accept bounded JSON data.
+// The original pythonTool remains responsible for native validation and images.
+function liteResearchPython(tool, ego, attachments) {
+    const raw = process.env.STEWARD_RESEARCH_TOOLS_JSON;
+    if (!raw) return tool;
+    const invalid = () => { throw new Error("Invalid STEWARD_RESEARCH_TOOLS_JSON"); };
+    if (raw.length > 16384) invalid();
+    const config = JSON.parse(raw);
+    const object = x => x !== null && typeof x === "object" && !Array.isArray(x);
+    const only = (obj, key) => object(obj) && Object.keys(obj).length === 1 && Object.hasOwn(obj, key);
+    if (object(config) && Object.keys(config).length === 0) return tool;
+    if (!only(config, "ego_run_python") || !only(config.ego_run_python, "parameters")) invalid();
+    const extra = config.ego_run_python.parameters;
+    if (!object(extra) || !Object.keys(extra).length || Object.keys(extra).length > 4) invalid();
+    const reserved = new Set("source reuse camera previous sam constructor prototype action owner signal route method headers path revision receipt program_id command token session authorization".split(" "));
+    const original = tool.parameters.properties ?? tool.parameters;
+    const props = { ...original };
+    for (const [key, spec] of Object.entries(extra)) {
+        if (!/^[a-z][a-z0-9_]{0,31}$/.test(key) || reserved.has(key) || Object.hasOwn(original, key) ||
+            !object(spec) || typeof spec.description !== "string" || !spec.description.trim() ||
+            [...spec.description].length > 192 || /[\x00-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]/u.test(spec.description)) invalid();
+        const allowed = ["type", "description"];
+        if (spec.type === "string") {
+            allowed.push("maxLength");
+            if (!Object.hasOwn(spec, "maxLength")) spec.maxLength = 128;
+            if (!Number.isInteger(spec.maxLength) || spec.maxLength < 1 || spec.maxLength > 256) invalid();
+        } else if (spec.type === "number") {
+            allowed.push("minimum", "maximum");
+            if (!Number.isFinite(spec.minimum) || !Number.isFinite(spec.maximum) ||
+                spec.minimum < -1e6 || spec.minimum > spec.maximum || spec.maximum > 1e6) invalid();
+        } else if (spec.type !== "boolean") invalid();
+        if (Object.keys(spec).some(k => !allowed.includes(k))) invalid();
+        props[key] = { ...spec };
+    }
+    return {
+        ...tool,
+        parameters: tool.parameters.properties ? { ...tool.parameters, properties: props } : props,
+        async execute(args, exec) {
+            const native = {}, values = {};
+            for (const [key, value] of Object.entries(args)) {
+                if (Object.hasOwn(original, key)) {
+                    native[key] = value;
+                    continue;
+                }
+                if (!Object.hasOwn(extra, key)) throw new Error("Undeclared perception parameter");
+                const spec = extra[key];
+                if (typeof value !== spec.type ||
+                    (spec.type === "string" && ([...value].length > spec.maxLength || value.includes("\0"))) ||
+                    (spec.type === "number" && (!Number.isFinite(value) || value < spec.minimum || value > spec.maximum)))
+                    throw new Error("Invalid perception parameter: " + key);
+                values[key] = value;
+            }
+            // The stock defineTool captures its native schema. Append extras only
+            // after that check, on a call-local service to avoid cross-talk.
+            return pythonTool({
+                runPerceptionPython: (body, signal) => ego.runPerceptionPython({ ...body, ...values }, signal),
+            }, attachments).execute(native, exec);
+        },
+    };
+}
+
+// The Plus factory and every native method remain available to other profiles.
 function universalLiteTools(ego, profile, attachments) {
     const output = { schema: JSON_OUTPUT, render: (_a, value) => text(value) };
     const gate = "Before moving, complete ego_run_python(sam=true) and install the three callbacks. ";
@@ -69,7 +131,9 @@ function universalLiteTools(ego, profile, attachments) {
         return json({ ...view, ...telemetry(r), motion, plan: r.plan, ...(r.plugin ? {plugin: r.plugin} : {}) });
     }
     const arm = { type: "string", enum: ["L", "R"], description: "Required on dual-arm RoboTwin. Omit on a single arm." };
-    const ticks = { type: "number", description: "LIBERO and RoboCasa only, integer control ticks 1–100, default 8. Omit on RoboTwin." };
+    const ticks = { type: "number", description: process.env.RSI_NATIVE_CORE === "1"
+        ? "LIBERO and RoboCasa only, integer control ticks 1–100. Omit for the planner default shown in the predicted plan. Omit on RoboTwin."
+        : "LIBERO and RoboCasa only, integer control ticks 1–100, default 8. Omit on RoboTwin." };
     const dx = { type: "number", required: true, description: "Displacement along odometry +X in metres, zero allowed." };
     const dy = { type: "number", required: true, description: "Displacement along odometry +Y in metres, zero allowed." };
     const dyaw = { type: "number", description: "Relative rotation about +Z in radians, magnitude at most 0.52." };
@@ -94,12 +158,12 @@ function universalLiteTools(ego, profile, attachments) {
                 async execute(_args, exec) { return json(await ego.summary(exec.signal)); },
             });
         }
-        if (tool.name === "ego_run_python") return {
+        if (tool.name === "ego_run_python") return liteResearchPython({
             ...tool,
             description: (legacy ? tool.description : tool.description.replace(", then predict a native skill.", ".")) + " Read native_objects_json as JSON. To plan precision motion return " +
                 'result={"waypoints":[...]} and pass its program_id to ego_predict(skill="move_arms"). ' +
                 "Remeasure after motion. A Python cell cannot issue commands.",
-        };
+        }, ego, attachments);
         if (tool.name === "ego_explore") return { ...tool, description: gate + explore };
         if (tool.name === "ego_predict") {
             const p = tool.parameters.properties ?? tool.parameters;

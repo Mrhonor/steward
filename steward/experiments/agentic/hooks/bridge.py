@@ -10,10 +10,11 @@ from urllib.parse import urlsplit, parse_qs, quote
 
 import numpy as np
 from steward.ego.perception_python import PythonPerception, public_frame
+from steward.ego.point_location import LOCATE, PointLocator
 from steward.ego.program_tracks import ProgramTracks
 from steward.ego.segmenter import Segmenter
 from steward.ego.plus_bench_hooks import Hooks
-from port_motion import Rig, pose, xyzq, rigid, prepare, COMMON, GUIDES
+from port_motion import DUAL_ARM, Rig, pose, xyzq, rigid, prepare, COMMON, GUIDES
 
 
 def read(f):
@@ -105,6 +106,9 @@ class Bridge:
         self.clock=0;self.sam_cells=0
         self.segmenter=Segmenter.from_files(Path(os.environ['STEWARD_SOURCE'])/'config/segmentation.toml',d/'services.toml')
         self.python=PythonPerception(self)
+        self.locator=None
+        if 'STEWARD_POINT_SAM_PORT' in os.environ:
+            self.locator=PointLocator.configured(self.link.cameras,self.link.primary_camera,self.location_frame)
         self.programs={};self.receipts={};self.jobs={};self.seq=0
         self.tx=threading.RLock()
         self.stop=threading.Event();self.worker=None
@@ -146,6 +150,12 @@ class Bridge:
         _,s=public_frame(self,camera,False)
         if camera in self.link.intrinsics:s['K']=self.link.intrinsics[camera]
         return s,self.link.last
+
+    def location_frame(self,camera):
+        episode,sample=public_frame(self,camera,False)
+        if episode!=self.link.episode:raise ValueError('Robot episode changed during capture')
+        if camera in self.link.intrinsics:sample['K']=self.link.intrinsics[camera]
+        return sample
 
     def done(self):
         d=self.out_dir
@@ -232,7 +242,7 @@ class Bridge:
                         reply=public(self.link.port,'/command',cmd)
                         if isinstance(reply,dict) and reply.get('ok') is False:raise RuntimeError('port did not execute command')
                     n=min(left,4)
-                    if self.group!='robotwin':
+                    if self.group not in DUAL_ARM:
                         public(self.link.port,'/clock/wait',dict(seconds=.05*n,timeoutS=70))
                     self.clock+=n;left-=n
                     now=self.link.state()
@@ -250,11 +260,35 @@ class Bridge:
         log(self.out_dir/'jobs.jsonl',job=job)
         self._publish_view_scene()
 
+    def with_shared(self, request, component):
+        import ast, hashlib
+        source = request.get('source')
+        revision = os.environ.get('RSI_REV')
+        if not isinstance(source, str) or not revision or self.out_dir.name == 'probe':
+            return request
+        module = Path(revision)/component
+        if not module.exists():
+            return request
+        library = module.read_text(encoding='utf8')
+        functions = {f.name for f in ast.parse(library).body if isinstance(f, ast.FunctionDef)}
+        try:
+            calls = {n.func.id for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Name) and n.func.id in functions}
+        except (SyntaxError, ValueError):
+            return request
+        if not calls:
+            return request
+        code = library.rstrip() + '\n' + source
+        log(self.out_dir/'shared.jsonl', component=component, references=sorted(calls),
+            sha256=hashlib.sha256(code.encode()).hexdigest())
+        return dict(request, source=code)
+
     def api(self,path,b):
         u=urlsplit(path);route=u.path
         query={k:v[0] for k,v in parse_qs(u.query).items()}
         if self.done():raise ValueError('Physical trial ended')
-        if route=='/ego/control':return dict(assemblyProfile='off',perceptionPython=True,pythonBeliefMode='python-only',runtimePlugins=True,rgbdEstimator='tracks')
+        if route=='/ego/control':return dict(assemblyProfile='off',perceptionPython=True,pythonBeliefMode='python-only',runtimePlugins=True,rgbdEstimator='tracks',
+                  **(self.locator.capabilities() if self.locator else {}))
         if route=='/ego/summary':return dict(self=self.link.state(),rgbdCameras=list(self.link.cameras),motionAPI=GUIDES[self.group]+COMMON,
                   program_tracks=self.registry.snapshot(self),samCells=self.sam_cells,currentSkill=list(self.jobs.values())[-1] if self.jobs else None,plugin=self.hooks.status())
         if route=='/skill/status':return self.jobs[query['job']].copy()
@@ -272,6 +306,11 @@ class Bridge:
             return {'id':1}
         with self.tx:
             if self.busy():raise ValueError('Poll the running job before measuring, replanning or changing hooks.')
+            if route==LOCATE[1] and self.locator:
+                result=self.locator.locate(b)
+                if self.done():raise ValueError('Physical trial ended during localization')
+                log(self.out_dir/'locations.jsonl',**result)
+                return result
             if route=='/ego/perception/python':
                 # Reuse the source only. Revoke its earlier actions before frame capture,
                 # even if the new run raises, fails, or returns identical waypoints.
@@ -281,13 +320,13 @@ class Bridge:
                     for receipt in self.receipts.values():
                         if isinstance(receipt['params'],dict) and receipt['params'].get('program_id')==pid:
                             receipt['programRevoked']=True
-                r=self.python.run(b)
+                r=self.python.run(self.with_shared(b,'helpers.py'))
                 wps=r['result'].get('waypoints') if isinstance(r.get('result'),dict) else None
                 if r.get('ok') and isinstance(wps,list) and wps:
                     self.programs[r['program_id']]=(self.review_version(),wps)
                 log(self.out_dir/'cells.jsonl',ok=r.get('ok'),sam=bool(b.get('sam')),id=r.get('program_id'),frame=r.get('frame_id'))
                 return r
-            if route=='/ego/estimator/plugin':return self.hooks.manage(b)
+            if route=='/ego/estimator/plugin':return self.hooks.manage(self.with_shared(b,'guards.py'))
             if route=='/ego/predict':return self.predict(b)
             if route=='/skill/run':return self.run(b['receipt'])
         raise ValueError('Unsupported robot operation '+route)
@@ -298,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
     def serve(self):
         try:
             body=json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))) or b'{}')
+            if urlsplit(self.path).path==LOCATE[1] and self.command!=LOCATE[0]:
+                raise ValueError('Localization requires POST')
             reply=self.server.agent.api(self.path,body)
             payload=json.dumps(dict(reply,trialClock=self.server.agent.budget()),allow_nan=False).encode()
             status=200

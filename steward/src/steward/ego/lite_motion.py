@@ -7,25 +7,35 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from steward.ego.lite_port_motion import number, pose, prepare, xyzq
+from steward.ego.lite_port_motion import DUAL_ARM, number, pose, prepare, xyzq
 from steward.net import call, HttpError
+
+
+def _flags(command):
+    return "gripper" in command, "base" in command, "tcp" in command or "joints" in command
+
+
+def _checked_ticks(value, limit):
+    if type(value) is not int or not 1 <= value <= limit:
+        raise ValueError(f"Core timing must be an integer in 1..{limit}")
+    return value
 
 
 def _atomic(robot, verb, args):
     """Convert a single relative command to one measured, absolute waypoint."""
     args = dict(args)
-    twin = robot.group == "robotwin"
+    twin = robot.group in DUAL_ARM
     wp = {}
     if "ticks" in args:
         if twin:
-            raise ValueError("RoboTwin commands are synchronous. Omit ticks.")
+            raise ValueError("Dual-arm commands are synchronous. Omit ticks.")
         wp["ticks"] = args.pop("ticks")
     suffix = ""
     if twin:
         arm = str(args.pop("arm", "")).lower()
         suffix = {"l": "_left", "left": "_left", "r": "_right", "right": "_right"}.get(arm)
         if not suffix:
-            raise ValueError("Choose arm L or R for RoboTwin.")
+            raise ValueError("Choose arm L or R for this dual-arm robot.")
     if verb == "gripper":
         grip = args.pop("action", None)
         if grip not in ("open", "close"):
@@ -121,6 +131,15 @@ class LiteMotion:
             else:
                 raise ValueError("Supply waypoints or program_id.")
             cmds = prepare(rt.robot, wps, rt.corrections.snapshot())
+            rules = getattr(rt, "core_rules", None)
+            if rules is not None and rt.robot.group not in DUAL_ARM:
+                # Time only validated commands, before the plugin inspects the plan.
+                for wp, item in zip(wps, cmds):
+                    if "ticks" not in wp:
+                        default = rules.plan(*_flags(item["command"]), len(cmds))
+                        before = item["ticks"]
+                        item["ticks"] = _checked_ticks(default, 16)
+                        rt.audit("core", function="plan", before=before, after=item["ticks"])
             plan.update(waypoints=deepcopy(wps), commands=cmds, ticks=sum(c["ticks"] for c in cmds))
             verdict = self._event(skill, "on_plan", self._context(plan))
             if verdict.get("reject"):
@@ -206,11 +225,15 @@ class LiteMotion:
         try:
             start_step = self._steps()
             params = self._context(plan)
+            rules = getattr(rt, "core_rules", None)
             for i, item in enumerate(plan["commands"]):
                 cmd, total = item["command"], item["ticks"]
-                for offset in range(0, total, 4):
+                offset = 0
+                while offset < total:
                     if rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
+                    remaining = total - offset
+                    count = min(4, remaining)
                     ev = dict(job=job["id"], skill=job["skill"], phase=job["skill"], waypoint=i,
                               stage="tracking" if offset else "before_command",
                               base_motion="possible" if rt.robot.group == "robocasa" else "fixed",
@@ -219,6 +242,11 @@ class LiteMotion:
                     decision = self._event(job["skill"], "on_motion", params, ev)
                     if decision.get("action", "continue") != "continue":
                         raise InterruptedError(f'on_motion {decision["action"]}: {decision.get("reason", "")}')
+                    if rules is not None and rt.robot.group not in DUAL_ARM:
+                        interval = rules.execute(remaining, *_flags(cmd))
+                        chunk = min(remaining, _checked_ticks(interval, 4))
+                        rt.audit("core", function="execute", before=count, after=chunk)
+                        count = chunk
                     if rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
                     if offset == 0:
@@ -227,9 +255,9 @@ class LiteMotion:
                             raise ValueError("Robot port declined command")
                         intended = cmd
                         sent += 1
-                    count = min(4, total-offset)
-                    if rt.robot.group != "robotwin":
+                    if rt.robot.group not in DUAL_ARM:
                         call("POST", rt.link.url + "/clock/wait", dict(seconds=.05*count,timeoutS=70),timeout=90)
+                    offset += count
                     ticks += count
                     rt.audit("actions", execution=ev, measured=rt.robot.state(), clock_ticks=ticks)
                 job["log"].append(f"waypoint {i} elapsed")

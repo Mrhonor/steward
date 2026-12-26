@@ -20,8 +20,11 @@ import os
 from concurrent.futures import CancelledError
 
 from steward.ego.identity import EgoIdentity
+from steward.ego.point_location import LOCATE, add_location_routes
 if os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() == "universal_lite":
     from steward.ego.universal_lite import UniversalLiteRuntime as EgoRuntime
+elif os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() == "universal_plus":
+    from steward.ego.universal_plus import UniversalPlusRuntime as EgoRuntime
 elif os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}:
     from steward.ego.universal_runtime import UniversalEgoRuntime as EgoRuntime
 else:
@@ -72,11 +75,14 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
 
     universal_or_macro = getattr(runtime, "_is_universal", False) or getattr(runtime, "_is_direct_macro", False)
 
-    # Only Lite has episode-local program audits. Never replay agent code as world inputs.
-    program_routes = runtime.plus_routes() if getattr(runtime, "engine_name", None) == "universal_lite" else {}
+    # Program requests have episode-local audits and must stay out of world replay.
+    has_programs = getattr(runtime, "engine_name", None) in {"universal_lite", "universal_plus"}
+    program_routes = runtime.plus_routes() if has_programs else {}
 
     def recorded(route, fn):
-        if route in UNRECORDED or route in program_routes or (universal_or_macro and route in _UNIVERSAL_UNRECORDED):
+        if route in UNRECORDED or route in program_routes or route == LOCATE:
+            return fn
+        if universal_or_macro and route in _UNIVERSAL_UNRECORDED:
             return fn
         method, path = route
         if universal_or_macro and route == ("GET", "/ego/summary"):
@@ -133,6 +139,8 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         routes[("POST", "/ego/gripper")] = lambda q, b: runtime.actuate_gripper(b)
         routes[("POST", "/ego/base-delta")] = lambda q, b: runtime.base_delta(b)
     routes.update(program_routes)
+    if not (has_programs or universal_or_macro) and hasattr(getattr(runtime, "estimator", None), "link_pose"):
+        add_location_routes(runtime, routes)
     for route in getattr(runtime, "unsupported_ego_routes", ()):
         routes.pop(route, None)
     handlers = {k: guarded(k, recorded(k, v)) for k, v in routes.items()}

@@ -15,7 +15,7 @@ else:
     from steward.ego import lite_port_motion as _motion
 
 __all__ = (
-    "COMMON", "GUIDES", "PLANAR", "Rig", "base_pose", "number", "pose",
+    "DUAL_ARM", "COMMON", "GUIDES", "PLANAR", "Rig", "base_pose", "number", "pose",
     "prepare", "request", "rigid", "rotation", "vector", "xyzq",
 )
 globals().update({name: getattr(_motion, name) for name in __all__})

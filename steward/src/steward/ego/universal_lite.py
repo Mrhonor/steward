@@ -4,6 +4,7 @@ import json
 import os
 import numpy as np
 from steward.ego.universal_plus import UniversalPlusRuntime
+from steward.ego.point_location import LOCATE
 from steward.ego.universal_runtime import _SkillAborted
 from steward.ego.lite_motion import LiteMotion
 from steward.ego.lite_port_motion import Rig, GUIDES, COMMON, xyzq
@@ -56,6 +57,8 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
             # Plus captures these bound methods when installing its plugin guards.
             self.predict = self.run = self.explore = self.observe = _disabled
         super().__init__(*args, **kwargs)
+        if not self.legacy_skills and self.locator:
+            self.allowed_ego_routes = _LITE_ROUTES | {LOCATE}
         self.robot = _MeasuredBody(self)
         self.lite = LiteMotion(self)
         self.programs = {}
@@ -184,7 +187,11 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
             return s
         policy = (' Native manipulation cannot drive. Navigate explicitly. Native pick stops after a miss. '
                   if self.legacy_skills else ' Use move_arms or atomic commands only. ')
-        s.update(motionAPI=GUIDES[self.robot.group]+COMMON+policy+
+        guide = GUIDES[self.robot.group]
+        if getattr(self, 'core_rules', None) is not None:
+            guide = guide.replace('1..100 default 8 at 20 Hz',
+                                  '1..100 at 20 Hz, default chosen by the planner, see predicted ticks')
+        s.update(motionAPI=guide+COMMON+policy+
                  'Use ego_run_python for fresh pose checks. Skill completion never verifies task success.',
                  measuredBody=self.robot.state(), engine=self.engine_name)
         if self.lite.current is not None:
