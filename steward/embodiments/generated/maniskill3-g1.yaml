@@ -2909,9 +2909,9 @@
     ]
    },
    "fovy": 90.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "ManiSkill3 UnitreeG1PlaceAppleInBowl-v1 sensor_configs default 128x128"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (UnitreeG1PlaceAppleInBowl-v1 sensor_configs)"
   },
   {
    "id": "head_camera",
@@ -2931,9 +2931,9 @@
     ]
    },
    "fovy": 90.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "ManiSkill3 UnitreeG1PlaceAppleInBowl-v1 sensor_configs default 128x128"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (UnitreeG1PlaceAppleInBowl-v1 sensor_configs)"
   }
  ],
  "kinematics": {

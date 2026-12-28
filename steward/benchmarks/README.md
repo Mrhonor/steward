@@ -35,8 +35,10 @@ Steward against that port and judge the results themselves.
   files (`steward/src/steward/ego`, `embodiments.py`). This directory adds the adapters (robot ports), their setup
   and run scripts, an optional renderer and data files.
 - Benchmark settings are the official ones across all 13 adapters: official scenes, task configs, initial states /
-  evaluation splits, camera resolutions, controllers, horizons and success checks. The adapters do not tune scenes,
-  seeds, control rates or success checks.
+  evaluation splits, camera poses and fields of view, controllers, horizons and success checks. The adapters do not
+  tune scenes, seeds, control rates or success checks. The LIBERO family, RoboCasa, ManiSkill, CALVIN and RoboTwin
+  serve 640x480 images, the size of Steward's Cobot cameras, instead of their smaller official sizes; one variable
+  per adapter restores the official size ([`robot_ports/setup.md`](robot_ports/setup.md)).
 - Benchmark robots with a Steward body (12 of the 13 benchmarks; only ALOHA VX300s remains port-only because Steward's
   generated-body loader supports single-arm `grid` and dual-arm AgileX `piper` bodies) are added the way Steward adds a
   body: a profile generated from the benchmark's own model files, registered beside the existing bodies and selected
@@ -114,7 +116,7 @@ show what the adapter can do independently of Steward.
 
 ## The cameras each adapter serves
 
-Each adapter serves the benchmark's own cameras, unchanged, as RGB and depth. One episode per benchmark,
+Each adapter serves the benchmark's own cameras as RGB and depth. One episode per benchmark at its official size,
 with the native renderer and with `STEWARD_BENCH_RENDERER=npu_tex` side by side:
 
 | Benchmark | Episode in the figure | Official cameras | Image size |

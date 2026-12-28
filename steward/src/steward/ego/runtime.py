@@ -1225,7 +1225,9 @@ class EgoRuntime:
     def _cameras(self, frame: dict) -> list[str]:
         """The cameras to perceive with: those of the robot model (or ``RuntimeConfig.cameras``) that
         the world's robot provides, primary first. A camera the world lacks (its scene was built
-        with an older robot model) is reported once as an operator alert."""
+        with an older robot model) is reported once as an operator alert. The estimator takes over the
+        intrinsics the frame reports."""
+        self.estimator.adopt_intrinsics(frame.get("cameras", []))
         if _assembly_enabled():
             wanted = [c for c, (_, sensor) in self.estimator.cameras.items()
                       if not sensor.get("onDemand") and (self.config.cameras is None or c in self.config.cameras)]

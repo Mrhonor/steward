@@ -201,6 +201,7 @@ class BenchmarkConsole:
         with self._lock:
             self._state = dict(self._state, directory=str(out))
         args, env = benchmark._command(root, spec, params, body, port, out, "native")
+        benchmark._select_camera_size(env, entry)
         with (out / "run.log").open("xb") as log:
             proc = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                     stderr=subprocess.STDOUT)

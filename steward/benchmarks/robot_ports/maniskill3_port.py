@@ -19,7 +19,8 @@ Robot routes: as ``libero_port.serve``.
           finger encoders (no ``planar_bridge.py`` needed).
 
 Cameras (``MS3_CAMERAS``, default ``base_camera`` for panda / ``fetch_head,fetch_hand`` for fetch): the env's own
-sensor cameras at ``MS3_IMG`` square (default 128, ManiSkill3's official size; 0 keeps the task default), RGB plus
+sensor cameras at ``MS3_IMG`` (default ``640x480``, as Steward's Cobot cameras; ``128`` is ManiSkill3's official
+size; ``0`` keeps the task default; ``MS3_FETCH_IMG`` applies to fetch when ``MS3_IMG`` is unset), RGB plus
 depth (``obs["sensor_data"][cam]``, int16 mm converted to metres), poses and intrinsics from
 ``obs["sensor_param"][cam]`` (``extrinsic_cv``, ``intrinsic_cv``).
 
@@ -48,6 +49,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import libero_port as lb  # noqa: E402
+import renderer_factory as rf  # noqa: E402
 
 DEFAULT_BODIES = {"panda": "maniskill3-panda", "fetch": "maniskill3-fetch", "unitree_g1": "maniskill3-g1"}
 DEFAULT_CAMERAS = {"panda": ("base_camera",), "fetch": ("fetch_head", "fetch_hand"),
@@ -72,9 +74,9 @@ G1_APPROACH_LEAD_LO = 0.5
 G1_APPROACH_LEAD_MAX_DQ = 0.45
 BODY = os.environ.get("STEWARD_BODY", "maniskill3-panda")
 CAMERAS = tuple(c for c in os.environ.get("MS3_CAMERAS", "base_camera").split(",") if c)
-IMG_ENV = os.environ.get("MS3_IMG", "").strip()
-IMG = int(IMG_ENV) if IMG_ENV else 128
-FETCH_DEFAULT_IMG = int(os.environ.get("MS3_FETCH_IMG", "256"))
+IMG = rf.camera_size("MS3_IMG")
+FETCH_IMG = IMG if os.environ.get("MS3_IMG", "").strip() else rf.camera_size("MS3_FETCH_IMG")
+OFFICIAL_SIZE = (128, 128)  # the envs' _default_sensor_configs
 PLANAR = ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch")
 FETCH_TOOL_OFFSET = 0.0326
 FETCH_LATERAL = 0.0
@@ -370,9 +372,9 @@ class ManiSkill3Port(lb.LiberoPort):
             kw["robot_uids"] = req_robot
         elif req_robot in G1_ROBOT_ALIASES and accepts_robot_uids:
             kw["robot_uids"] = G1_ROBOT_ALIASES[req_robot]
-        img_sz = IMG if IMG_ENV else (FETCH_DEFAULT_IMG if req_robot == "fetch" else IMG)
-        if img_sz > 0:
-            kw["sensor_configs"] = {"width": img_sz, "height": img_sz}
+        img_size = FETCH_IMG if req_robot == "fetch" else IMG
+        if img_size:
+            kw["sensor_configs"] = {"width": img_size[0], "height": img_size[1]}
         req_max_steps = max_episode_steps
         if req_max_steps is None:
             env_ms = os.environ.get("MS3_MAX_EPISODE_STEPS", "").strip()
@@ -1718,7 +1720,9 @@ class ManiSkill3Port(lb.LiberoPort):
                "telemetry_frames": self.telemetry_frames, "body": self.body, "renderer": self.renderer_label,
                "show_hidden_visuals": getattr(self, "show_hidden_visuals", False),
                "hidden_objects_diag": getattr(self, "hidden_objects_diag", []),
-               "official_comparable": official, "cameras": list(self.cameras)}
+               "official_comparable": official, "cameras": list(self.cameras),
+               "camera_size": list(next(iter(self.cameras.values()))),
+               "official_camera_size": set(self.cameras.values()) == {OFFICIAL_SIZE}}
         if self._s3_renderer is not None:
             rec["renderer_runtime"] = dict(self._s3_renderer.runtime)
         self.sink.write(rec)

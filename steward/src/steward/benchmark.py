@@ -555,6 +555,16 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     return command, env
 
 
+def _select_camera_size(env, entry):
+    """Hand the caller's camera size to the port. The LIBERO v2.1 test protocol fixes 128x128, so its episodes ask for
+    that size instead of the port's default; an explicit ``LB_IMG`` still wins, and the port records the size."""
+    if "liberoIndex" in entry:
+        env.setdefault("LB_IMG", "128")
+    for key in ("LB_IMG", "RC_CAMERA_SIZE", "MS_IMG", "MS3_IMG", "MS3_FETCH_IMG", "CV_IMG", "RT_CAMERA_TYPE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+
+
 def check_libero_test(entry, score):
     """Refuse an adapter whose task order or initial state differs from the fixed test list."""
     if "taskName" not in entry:
@@ -591,6 +601,7 @@ def _episode(args, root, spec, out, result):
             raise BenchmarkError(f"RoboDojo backend {backend} cannot provide renderer {requested}")
         result["renderer"] = renderers[backend]
     command, env = _command(root, spec, params, body, port, out, result["renderer"], smoke=mode == "smoke" and not native)
+    _select_camera_size(env, result)
     group = result["scenario"].removeprefix("bench:")
     if mode == "smoke" and body != "robodojo-arx-x5" and requested not in ("auto", "native"):
         raise BenchmarkError("Catalog smoke scripts do not guarantee a renderer. Select serve, ego or agent")

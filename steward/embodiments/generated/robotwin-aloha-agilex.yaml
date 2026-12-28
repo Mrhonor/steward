@@ -3313,8 +3313,9 @@
     ]
    },
    "fovy": 37.0,
-   "width": 320,
-   "height": 240
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 320x240 (D435)"
   },
   {
    "id": "left_camera",
@@ -3335,8 +3336,9 @@
     ]
    },
    "fovy": 37.0,
-   "width": 320,
-   "height": 240
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 320x240 (D435)"
   },
   {
    "id": "right_camera",
@@ -3357,8 +3359,9 @@
     ]
    },
    "fovy": 37.0,
-   "width": 320,
-   "height": 240
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 320x240 (D435)"
   }
  ],
  "kinematics": {

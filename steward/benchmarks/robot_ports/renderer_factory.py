@@ -46,6 +46,22 @@ _ALIASES = {
 }
 
 
+def camera_size(variable: str, default: str = "640x480") -> tuple[int, int] | None:
+    """``(width, height)`` asked for by the environment variable ``variable``: ``N`` for N x N, ``WxH``, or ``0`` for
+    the benchmark's own size (returned as None). Unset means ``default``, the RGB mode of the DaBai DC1 cameras on
+    Steward's Cobot robot. The vertical field of view stays the camera's own, so a wider image also sees wider."""
+    value = os.environ.get(variable, "").strip().lower() or default
+    if value == "0":
+        return None
+    try:
+        sizes = [int(p) for p in value.split("x")]
+    except ValueError:
+        sizes = []
+    if len(sizes) not in (1, 2) or min(sizes, default=0) <= 0:
+        raise SystemExit(f"{variable}={value!r}: expected N, WxH or 0, e.g. 128 or 640x480")
+    return sizes[0], sizes[-1]
+
+
 def record_cpu_recovery(exc: Exception) -> None:
     """Keep a late CPU switch visible even when the simulator exits before its next score dump."""
     marker = os.getenv("STEWARD_RENDER_FAILURE_FILE")
