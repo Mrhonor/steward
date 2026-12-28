@@ -112,6 +112,8 @@ class LiberoPlusPort(lb.LiberoPort):
         self.obs = self.env.set_init_state(states[init])
         for _ in range(lb.WAIT_STEPS):
             self.obs, _r, _done, _info = self.env.step(np.zeros(7))
+        if native and self.noise == 0:  # Sensor Noise tasks corrupt the image inside every env.step
+            self.deferred = rf.DeferredCameras(self.env.env, lb.CAMERAS, self.obs)
         sim = self.env.env.sim
         self.sim, self.m, self.d = sim, sim.model._model, sim.data._data
         m = self.m
