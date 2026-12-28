@@ -6,6 +6,8 @@
 
 ## Changes
 
+<!-- 提交及更新 PR 前，由 agent 核对实际实验参数，按需修改并提交 steward/ci/experiment.yaml，运行 python steward/ci/experiment.py。18 项评测只读取该文件，正文无需重复填写参数。 -->
+
 ## Testing
 
 <!-- 测试设计 -->

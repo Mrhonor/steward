@@ -1,0 +1,17 @@
+# Before every PR push, match the experiment used for the 18 validation cases.
+# Run python steward/ci/experiment.py from the repository root to check this file.
+version: 1
+engine:
+  name: universal  # stock | universal | universal_lite | universal_plus | direct_macro
+model:
+  name: deepseek-flash
+  reasoning_effort: low  # low | medium | high
+tools:
+  mode: native
+assembly:
+  profile: "off"
+perception:
+  handoff_pixels_fix: auto  # auto | on | off
+world_icl: auto  # auto uses the engine default, off disables retrieval
+# Optional plain text for the agent before the task. Never put credentials here.
+guidance: ""

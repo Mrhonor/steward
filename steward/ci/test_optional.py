@@ -118,14 +118,27 @@ class ExtensionsTests(unittest.TestCase):
         self.assertEqual(client.get("/jobs/not-an-id/extensions").status_code, 404)
         self.assertEqual(client.get("/jobs/" + "0" * 64 + "/extensions").status_code, 404)
 
+    def test_invalid_settings_stop_before_running_a_case(self):
+        with patch.object(optional.worker, "download"), \
+                patch.object(optional.experiment, "prepare", side_effect=optional.experiment.Invalid("experiment.yaml: bad engine")), \
+                patch.object(optional, "episode") as episode:
+            optional.execute(jobs.claim_extension(), "placeholder")
+        episode.assert_not_called()
+        check = jobs.extension_result(self.id)
+        self.assertEqual((check["state"], check["summary"]), ("error", "experiment.yaml: bad engine"))
+
     def test_all_cases_run_after_errors_and_report_only_the_latest_sha(self):
         ok = {"deepseek": 1, "sam": 2}
         calls = [OSError("fixture"), (124, ok), (0, dict(ok, sam=0)), (10, ok)] + [(0, ok)] * 14
-        with patch.object(optional.worker, "download"), patch.object(optional, "episode", side_effect=calls), \
+        with patch.object(optional.experiment, "prepare", return_value={
+                "source": "PR", "engine.name": "universal", "model.reasoning_effort": "low",
+                "world_icl": "auto", "perception.handoff_pixels_fix": "on", "guidance": False}), \
+                patch.object(optional.worker, "download"), patch.object(optional, "episode", side_effect=calls), \
                 self.assertLogs(level="ERROR"):
             optional.execute(jobs.claim_extension(), "placeholder")
         check = jobs.extension_result(self.id)
         self.assertEqual(check["state"], "error")
+        self.assertEqual(check["experiment"]["engine.name"], "universal")
         self.assertEqual([r["status"] for r in check["cases"]],
                          ["error", "infrastructure_timeout", "missing_live_response", "agent_done"] + ["passed"] * 14)
         self.assertEqual(jobs.claim()["id"], self.id)

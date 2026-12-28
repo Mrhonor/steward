@@ -9,7 +9,6 @@ test ! -e .env || exit 78
 group=$1
 index=$2
 python -I /opt/ci/cases.py "$group" "$index" validate
-export STEWARD_EGO_ENGINE=universal STEWARD_ASSEMBLY_PROFILE=off
 export STEWARD_SAM_LOCAL_URL=http://127.0.0.1:18650/sam3
 # Pin only the endpoint. Keep the project's segmentation settings.
 sed -i '/^\[services\.sam3\]$/,/^\[services\.sam3\.endpoints\]$/ {

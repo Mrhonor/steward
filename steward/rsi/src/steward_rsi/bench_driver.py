@@ -217,6 +217,7 @@ class DriverConfig:
     baseline_params: dict[str, str] | None = None
     robotwin_seed: int | None = None
     t4_fd: int | None = None
+    agent_guidance: str = ""
 
     def __post_init__(self) -> None:
         if not all(math.isfinite(t) and t > 0 for t in (self.wall_s, self.startup_timeout_s)):
@@ -1050,6 +1051,8 @@ def _run_port_episode(cfg: DriverConfig) -> int:
 
         dsh_bin = resolve_dsh_bin(cfg)
         prompt = build_robot_prompt(cfg, ego_url, instruction)
+        if cfg.agent_guidance:
+            prompt = cfg.agent_guidance + "\n\n" + prompt
         if overlay and bridge is None:
             prompt = overlay + "\n\n" + prompt
         (cfg.out_dir / "driver_prompt.txt").write_text(prompt, encoding="utf-8")

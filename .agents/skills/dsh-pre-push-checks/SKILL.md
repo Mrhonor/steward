@@ -7,6 +7,10 @@ description: Use before pushing, force-pushing, marking ready for review, or cla
 
 Use this skill to run relevant local evidence once before a `deepseek-harness` push. The sole ordering exception is `gh stack sync`, which may publish a cascading rebase before the rewritten layers can be validated; validate them immediately afterward and do not merge until the evidence passes. Git hooks are intentionally narrow: pre-commit fixes staged lint, checks staged whitespace, and guards vendored-source metadata; pre-push runs only the incremental repository typecheck. CI owns exhaustive coverage and the platform matrix.
 
+## Steward experiment settings
+
+Before every PR push, compare the actual launch arguments, environment and DSH settings with [experiment.yaml](../../../steward/ci/experiment.yaml). Update the file yourself to match the intended experiment and include it in the commit. Use the tracked settings unchanged when the PR has no experiment changes. Run `python steward/ci/experiment.py` in the Steward environment from the repository root and check the staged diff. If an option is unsupported or the intended settings are ambiguous, flag the mismatch before claiming reproducibility. CI reads only the committed file. Keep credentials and machine paths out.
+
 ## Inspect the outgoing change
 
 1. Confirm the checkout and branch.

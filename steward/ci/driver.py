@@ -10,9 +10,10 @@ import sys
 # This entry point runs only inside the disposable container.
 sys.path.insert(0, str(Path(__file__).parent))
 import cases
+import experiment
 
 
-def configuration(group, index, checkout, root):
+def configuration(group, index, checkout, root, settings):
     from steward import benchmark
     from steward_rsi.bench_driver import DriverConfig
 
@@ -37,17 +38,21 @@ def configuration(group, index, checkout, root):
         bench=group, task=cases.CASES[group][index],
         seed=int(params.get("seed", params.get("key", params.get("init", 0)))),
         repo_root=checkout.parent, out_dir=Path("/tmp/results/episode"), port=18660,
-        body_override=body, port_env=env, port_cmd_template=shlex.join(argv),
+        body_override=body, port_env=env, ego_engine=settings["engine.name"],
+        port_cmd_template=shlex.join(argv),
+        **({"agent_guidance": settings["guidance"]} if settings["guidance"] else {}),
         seg_config=checkout / "config/segmentation.toml", dsh_template=Path(os.environ["DSH_HOME"]),
     )
 
 
 def run(group, index):
+    settings = json.loads(Path("/experiment.json").read_bytes())
+    experiment.configure(settings, Path(os.environ["DSH_HOME"]))
     checkout = Path("/tmp/steward")
     sys.path.extend([str(checkout / "src"), str(checkout / "rsi/src")])
     from steward_rsi.bench_driver import run_episode
 
-    cfg = configuration(group, index, checkout, Path("/home/steward-benchmarks"))
+    cfg = configuration(group, index, checkout, Path("/home/steward-benchmarks"), settings)
     code = run_episode(cfg)
     result = json.loads((cfg.out_dir / "eval.json").read_bytes())
     reason = result["endReason"]
@@ -60,6 +65,7 @@ def run(group, index):
         return 1
     verdict = cases.verdict(result)
     print("STEWARD_METRICS " + json.dumps({
+        "driver_seed": cfg.seed,
         "steps": result.get("steps", result.get("take_action_cnt")),
         "limit": result.get("horizon_steps", result.get("step_lim")),
     }), flush=True)

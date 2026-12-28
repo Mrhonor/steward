@@ -305,7 +305,7 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
 
     default_engine = "universal_lite" if body == "robodojo-arx-x5" else "stock"
     engine = os.environ.get("STEWARD_EGO_ENGINE", default_engine).strip().lower()
-    assisted = engine == "universal_lite"
+    assisted = engine in {"universal_lite", "universal_plus"}
     if assisted and (body_controls or action_cameras):
         raise ValueError(f"{engine} expects a standard Robot Port")
     universal = assisted or engine in {"universal", "direct_macro"}
@@ -333,6 +333,9 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
             if engine == "universal_lite":
                 from steward.ego.universal_lite import UniversalLiteRuntime
                 runtime_type = UniversalLiteRuntime
+            elif engine == "universal_plus":
+                from steward.ego.universal_plus import UniversalPlusRuntime
+                runtime_type = UniversalPlusRuntime
             runtime = runtime_type(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
             runtime.start()
             try:

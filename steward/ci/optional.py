@@ -9,6 +9,7 @@ import tempfile
 import time
 
 import cases
+import experiment
 import jobs
 import relay
 import worker
@@ -33,7 +34,7 @@ def metrics(output):
                 return {}
             if isinstance(values, dict):
                 return {k: v for k, v in values.items()
-                        if k in {"steps", "limit"} and type(v) is int and 0 <= v < 2**31}
+                        if k in {"steps", "limit", "driver_seed"} and type(v) is int and 0 <= v < 2**31}
     return {}
 
 
@@ -45,7 +46,8 @@ def episode(archive, key, job, group, index):
     with tempfile.TemporaryDirectory(dir=archive.parent) as folder:
         bridge = Path(folder)
         bridge.chmod(0o755)
-        mounts = {archive: "/source.tar.gz", DATA / "inside": "/opt/ci", bridge: "/relay",
+        mounts = {archive: "/source.tar.gz", archive.with_name("experiment.json"): "/experiment.json",
+                  DATA / "inside": "/opt/ci", bridge: "/relay",
                   DATA / "bench": "/home/steward-benchmarks", DATA / "packages": "/packages"}
         with relay.serve(bridge / "api.sock", key) as usage:
             try:
@@ -72,13 +74,13 @@ def classify(code, counts):
     return {0: "passed", 10: "agent_done", 11: "horizon_done", 12: "timeout"}.get(code, "error")
 
 
-def run_matrix(row, key, archive, results):
+def run_matrix(row, key, archive, results, label=""):
     for group, entries in cases.CASES.items():
         for index, task in entries.items():
-            result = {"benchmark": group, "index": index, "task": task}
+            result = {"benchmark": group, "index": index, "task": task, "selector": cases.selector(group, index)}
             if group == "robocasa":
                 result["seed"] = cases.KITCHENS[index]
-            jobs.update_extension(row["id"], "running", f"Running {group}/{index} ({len(results)+1}/{TOTAL})", results)
+            jobs.update_extension(row["id"], "running", f"{label} | Running {group}/{index} ({len(results)+1}/{TOTAL})", results)
             try:
                 code, counts = episode(archive, key, row["id"], group, index)
                 result.update(counts, status=classify(code, counts))
@@ -86,12 +88,12 @@ def run_matrix(row, key, archive, results):
                 logging.exception("Episode failed: %s %s", group, index)
                 result.update(status="error")
             results.append(result)
-            jobs.update_extension(row["id"], "running", f"Completed {len(results)}/{TOTAL}", results)
+            jobs.update_extension(row["id"], "running", f"{label} | Completed {len(results)}/{TOTAL}", results)
     passed = sum(x["status"] == "passed" for x in results)
     incomplete = sum(x["status"] in {"agent_done", "horizon_done", "timeout"} for x in results)
     errors = TOTAL - passed - incomplete
     state = "error" if errors else "failure" if incomplete else "success"
-    return state, f"v2 validation: {passed}/{TOTAL} passed, {incomplete} incomplete, {errors} errors"
+    return state, f"v2 validation: {passed}/{TOTAL} passed, {incomplete} incomplete, {errors} errors | {label}"
 
 
 def execute(row, key):
@@ -102,7 +104,13 @@ def execute(row, key):
         else:
             with tempfile.TemporaryDirectory(dir=worker.WORK) as folder:
                 archive = worker.download(row["sha"], folder)
-                state, summary = run_matrix(row, key, archive, results)
+                settings = experiment.prepare(worker.docker, IMAGE, archive)
+                settings.update(image=IMAGE, renderer="native", lanes=1)
+                jobs.save_experiment(row["id"], settings)
+                label = experiment.describe(settings, settings["source"])
+                state, summary = run_matrix(row, key, archive, results, label)
+    except experiment.Invalid as exc:
+        state, summary = "error", str(exc)
     except Exception:
         logging.exception("Extension infrastructure failure")
         state, summary = "error", "Extension infrastructure error. Inspect the server journal"

@@ -16,6 +16,10 @@ If you enable a merge queue, first configure a [GitHub App webhook](https://docs
 
 For each signed PR delivery, [Steward extensions](optional.py) runs [18 validation cases](cases.py) independently of the required check. Keep `Steward extensions` optional in branch protection.
 
+Before opening or updating a PR, set [experiment.yaml](experiment.yaml) to the settings used for your experiment and run `python steward/ci/experiment.py` from the repository root in the Steward environment. Commit the file with your changes. Keep it unchanged for unrelated work. The worker reads the submitted revision once for all 18 cases. The PR description and changed paths have no effect on selection.
+
+Choose the Ego engine, DeepSeek Flash reasoning effort, camera handoff fix, World ICL retrieval and optional plain text guidance (up to 4,096 characters before the task brief). This runner supports native Ego tools and assembly off. The file lists accepted values. The server owns the validation set, seeds, scoring, renderer, credentials and resource limits. The extension reports invalid or unsupported settings before starting a case. Branches predating both experiment files use the installed baseline marked `legacy`.
+
 Using [Steward’s scene labels](../src/steward/world/scene_taxonomy.json), these cases cover all 11 task types present across the three v2 validation groups. The worker checks the split digest, task identifiers and coverage before each episode. Indices start at zero.
 
 | Benchmark | Validation indices | Coverage |

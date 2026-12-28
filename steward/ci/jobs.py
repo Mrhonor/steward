@@ -40,6 +40,8 @@ def init():
             sha TEXT PRIMARY KEY, job TEXT REFERENCES jobs(id) ON DELETE CASCADE,
             sent TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER DEFAULT 0)""")
 
+        db.execute("""CREATE TABLE IF NOT EXISTS experiment_settings (
+            job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, settings TEXT NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS extensions (
             job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
             state TEXT, summary TEXT, cases TEXT DEFAULT '[]', updated INTEGER DEFAULT 0,
@@ -97,12 +99,23 @@ def finish(job_id, state, summary):
                    (state, summary, job_id))
 
 
+def save_experiment(job_id, settings):
+    """Store the public launch settings for this delivery, independently of subsequent commits."""
+    with transaction() as db:
+        db.execute("INSERT OR REPLACE INTO experiment_settings VALUES (?,?)", (job_id, json.dumps(settings)))
+
+
+def experiment_data(db, job_id):
+    row = db.execute("SELECT settings FROM experiment_settings WHERE job=?", (job_id,)).fetchone()
+    return {"experiment": json.loads(row[0])} if row else {}
+
+
 def extension_result(job_id):
     with transaction() as db:
         row = db.execute("""SELECT j.id,j.sha,e.state,e.summary,e.cases FROM extensions e
                           JOIN jobs j ON e.job=j.id WHERE j.id=?""", (job_id,)).fetchone()
         if row:
-            return {**row, "cases": json.loads(row["cases"])}
+            return {**row, **experiment_data(db, job_id), "cases": json.loads(row["cases"])}
         return None
 
 

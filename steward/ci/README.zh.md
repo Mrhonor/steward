@@ -16,6 +16,10 @@
 
 每次收到带签名的 PR 事件，[Steward extensions](optional.py) 独立运行 [18 个验证样例](cases.py)。在分支保护中将 `Steward extensions` 保持为可选项。
 
+创建或更新 PR 前，按实际实验设置核对 [experiment.yaml](experiment.yaml)，在 Steward 环境中从仓库根目录运行 `python steward/ci/experiment.py`，并随代码提交配置变更。无关改动沿用原配置。18 个样例共用本次提交的配置，PR 正文和变更路径不参与选择。
+
+可设置 Ego 引擎、DeepSeek Flash 推理强度、相机交接修正、World ICL 检索，以及任务说明前的可选纯文本提示（最多 4,096 个字符）。当前环境支持原生 Ego 工具和关闭装配模式，取值见配置文件。服务器管理验证集、种子、评分、渲染、凭据和资源限制。扩展评测在启动样例前报告无效或不支持的配置。缺少两份实验文件的旧分支沿用服务器安装的基准配置，报告标记为 `legacy`。
+
 按 [Steward 场景分类](../src/steward/world/scene_taxonomy.json)，这些样例覆盖三个 v2 验证集中的全部 11 类任务。每次运行前校验划分清单摘要、任务标识和覆盖范围。索引从零计数。
 
 | 数据集 | 验证集索引 | 覆盖范围 |

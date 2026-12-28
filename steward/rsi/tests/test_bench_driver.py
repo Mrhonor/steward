@@ -187,6 +187,8 @@ class EpisodeDriverTest(unittest.TestCase):
         (template / "sessions").mkdir()
         cfg = self.config(dsh_template=template, dsh_bin="dsh", instruction="place the cup")
         cfg.t4_fd = 21
+        cfg.agent_guidance = "Inspect the handle."
+        cfg.ego_engine = "universal_plus"
         groups = [Mock() for _ in range(3)]
         order = []
         for name, group in zip(("port", "ego", "dsh"), groups):
@@ -209,6 +211,8 @@ class EpisodeDriverTest(unittest.TestCase):
         self.assertEqual(order, ["dsh", "ego", "port"])
         self.assertEqual([c.args[2]["action"] for c in http.call_args_list], ["acquire", "release"])
         port = groups[0].spawn.call_args.kwargs
+        self.assertEqual(groups[1].spawn.call_args.kwargs["env"]["STEWARD_EGO_ENGINE"], "universal_plus")
+        self.assertEqual((self.out / "driver_prompt.txt").read_text(), "Inspect the handle.\n\nplace the cup")
         self.assertEqual(port["pass_fds"], (21,))
         self.assertEqual(port["env"]["STEWARD_T4_FD"], "21")
         for group in groups[1:]:
