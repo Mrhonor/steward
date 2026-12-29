@@ -13,7 +13,7 @@ from dojo_tasks import CONFIGS, TASKS as CATALOG
 from port import Port, Rig, layout_file
 
 
-SPECIALIZED = {"stack_blocks", "stack_blocks_by_language", "fold_clothes"}
+SPECIALIZED = {"stack_blocks", "stack_blocks_by_language", "fold_clothes", "fold_clothes_random"}
 HYBRID = sorted(set(CONFIGS) - SPECIALIZED)
 
 
@@ -21,7 +21,7 @@ def test_hybrid_excludes_dedicated_solvers_and_rejects_unknown_tasks():
     pytest.importorskip("mujoco")
     from npu_tasks import NpuTasks, TASKS
 
-    assert sorted(TASKS) == HYBRID and len(TASKS) == 51
+    assert sorted(TASKS) == HYBRID and len(TASKS) == 50
     for task in SPECIALIZED | {"unknown"}:
         with pytest.raises(ValueError, match="Unsupported hybrid"):
             NpuTasks(None, None, task, None)
@@ -43,7 +43,7 @@ def test_task_observation_follows_the_last_solver_tick(tmp_path, monkeypatch):
     profile = Rig("robodojo-arx-x5").profile
     solver, view = Mock(), Mock()
     monkeypatch.setattr(npu_tasks, "_device", lambda index: "host-test")
-    monkeypatch.setitem(sys.modules, "npu_constraints", SimpleNamespace(NpuConstraints=lambda *args: solver))
+    monkeypatch.setitem(sys.modules, "npu_constraints", SimpleNamespace(NpuConstraints=lambda *args, **kwargs: solver))
     monkeypatch.setitem(sys.modules, "npu_scene", SimpleNamespace(NpuScene=lambda *args: view))
     backend = npu_tasks.NpuTasks(profile, assets, task, layout_file(assets, task, 0, 0))
     solver.evidence.return_value = dict(solver="test", host_stages=["test"])

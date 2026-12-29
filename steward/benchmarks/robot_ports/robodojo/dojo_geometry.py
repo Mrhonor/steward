@@ -4,7 +4,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dojo_tasks import COLORS, describe, read_items
+from dojo_contact import GRASP_TASKS, mesh_contact
+from dojo_tasks import COLORS, describe, object_records, read_items
 
 RGB = dict(red=".90 .12 .10", blue=".12 .31 .95", green=".08 .69 .23", yellow=".99 .88 .12",
            violet=".62 .20 .81", orange=".96 .45 .09", turquoise=".04 .79 .78", white=".93 .93 .93",
@@ -169,6 +170,30 @@ def shape(body, item, task):
     elif cat in {"t", "t_cushion"}:
         geom(body, c+[0, h[1]*.65, 0], [h[0], h[1]*.35, h[2]], color)
         geom(body, c+[0, -h[1]*.35, 0], [.010, h[1]*.65, h[2]], color)
+    elif cat == "dustbin" and item.index == 0:
+        # The USD liner starts 212 mm above the foot, inside the outer rim.
+        geom(body, c+[0, 0, -.219], [.180, .185, .106], color)
+        for s in (-1, 1):
+            geom(body, c+[.191*s, 0, .106], [.007, .210, .219], color, angle=(0, .045*s, 0))
+            geom(body, c+[0, .197*s, .106], [.204, .007, .219], color, angle=(-.035*s, 0, 0))
+    elif cat == "pen_holder" and item.index == 0:
+        apothem = h[1]
+        geom(body, c+[0, 0, .002-h[2]], [apothem, .002], color, "cylinder")
+        for a in (np.arange(6)+.5)*np.pi/3:
+            geom(body, c+(apothem-.002)*np.array([np.cos(a), np.sin(a), 0]),
+                 [.002, h[0]/2, h[2]], color, angle=(0, 0, a))
+    elif task == "pour_balls_into_vase" and cat == "sphere":
+        geom(body, c, [min(h)], color, "sphere")
+        body[-1].attrib.update(priority="1", solref=".008 1", solimp=".98 .995 .001")
+    elif task == "pour_balls_into_vase" and cat == "cup" and item.index == 6:
+        # The USD cup has a raised interior floor and a narrower foot than rim.
+        geom(body, [0, 0, -.029], [.027, .007], color, "cylinder")
+        ring(body, [0, 0, 0], .029, .002, .036, color, .125)
+    elif task == "pour_balls_into_vase" and cat == "vase" and item.index == 2:
+        geom(body, c+[0, 0, -.064], [.061, .010], color, "cylinder")
+        ring(body, c+[0, 0, -.037], .084, .004, .031, color)
+        ring(body, c+[0, 0, -.002], .061, .004, .028, color, -1.08)
+        ring(body, c+[0, 0, .041], .035, .0025, .033, color, -.125)
     elif cat in {"basket", "basket_grasp", "box", "dustbin", "pen_holder", "egg_basket", "broom_shovel"}:
         tray(body, c, h, color, open_side=cat == "broom_shovel", bottom=.0008 if cat == "broom_shovel" else .002)
         if cat == "basket_grasp":
@@ -261,7 +286,8 @@ def paint(task, items):
             item.color = COLORS[int(name[-1])]
 
 
-def populate(world, assets, layout, task):
+def populate(world, assets, layout, task, meshes):
+    records = {k: (obj, path) for k, obj, path in object_records(assets, layout)} if task in GRASP_TASKS else {}
     items = read_items(assets, layout)
     limit, instruction = describe(task, items)
     paint(task, items)
@@ -286,10 +312,12 @@ def populate(world, assets, layout, task):
         dynamic = item.mass > 0 and (item.clutter or item.category not in fixed)
         if dynamic:
             ET.SubElement(body, "freejoint")
-            inertia = item.mass*(item.half @ item.half - item.half**2)/3
-            ET.SubElement(body, "inertial", pos=vector(item.center), mass=str(item.mass),
-                          diaginertia=vector(np.maximum(inertia, 1e-6)))
-        shape(body, item, task)
+            if name not in records or item.clutter:
+                inertia = item.mass*(item.half @ item.half - item.half**2)/3
+                ET.SubElement(body, "inertial", pos=vector(item.center), mass=str(item.mass),
+                              diaginertia=vector(np.maximum(inertia, 1e-6)))
+        if name not in records or not mesh_contact(body, meshes, item, records[name], RGB[item.color]+" 1"):
+            shape(body, item, task)
         if task == "pack_objects_into_box" and name in {"car", "electric_toothbrush", "hammer", "shoe"}:
             geom(body, item.center+item.front*item.half, [.008], "white", "sphere", visual=True)
     for entries in layout.get("Fluid", {}).values():

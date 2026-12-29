@@ -1,9 +1,10 @@
 """Hybrid X5 development tasks with MuJoCo scene geometry and Ascend constraints and RGB-D."""
 from cpu import Cpu
+from dojo_contact import GRASP_TASKS
 from dojo_tasks import CONFIGS, object_records
 
 
-TASKS = frozenset(CONFIGS) - {"stack_blocks", "stack_blocks_by_language", "fold_clothes"}
+TASKS = frozenset(CONFIGS) - {"stack_blocks", "stack_blocks_by_language", "fold_clothes", "fold_clothes_random"}
 
 
 def _device(index):
@@ -34,7 +35,9 @@ class NpuTasks(Cpu):
         from npu_scene import NpuScene
 
         super().__init__(profile, assets, task, layout, defer_conveyor=True)
-        self.solver = NpuConstraints(self.model, device)
+        if task == "imitate_sorting_sequence" and not self.goal.recorded_order:
+            raise FileNotFoundError("Install the RoboDojo Traj file for this sorting layout")
+        self.solver = NpuConstraints(self.model, device, pads=self.goal.task in GRASP_TASKS)
         self.conveyor = None
         if "conveyor" in self.goal.items:
             from dojo_conveyor import settle, speeds

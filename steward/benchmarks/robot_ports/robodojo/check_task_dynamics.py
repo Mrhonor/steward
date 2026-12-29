@@ -9,6 +9,7 @@ import numpy as np
 
 from check_dynamics import action_dict
 from cpu import Cpu
+from dojo_contact import GRASP_TASKS
 from npu_constraints import NpuConstraints
 from npu_tasks import TASKS, _device
 from port import Rig, layout_file
@@ -25,7 +26,7 @@ class Trial(Cpu):
 def compare(profile, assets, task, device):
     args = profile, assets, task, layout_file(assets, task, 0, 0)
     backend = Trial(*args)
-    solver = backend.solver = NpuConstraints(backend.model, device)
+    solver = backend.solver = NpuConstraints(backend.model, device, pads=backend.goal.task in GRASP_TASKS)
     reference = Cpu(*args)
     reference.model.opt.cone = mj.mjtCone.mjCONE_PYRAMIDAL
     q = list(backend.state().values())

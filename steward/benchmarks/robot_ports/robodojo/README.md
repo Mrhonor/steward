@@ -9,7 +9,7 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 | `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
 | `cpu-usd` | All 54 CPU configurations | MuJoCo dynamics with OpenUSD meshes, texture sampling and CPU RGB-D rendering. |
 | `physx`, `isaac-cpu` | `stack_blocks`, `stack_blocks_by_language` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
-| `isaac-npu` | All 42 tasks and 12 random variants | Three dedicated X5 scenes and 51 hybrid configurations. T2 renders RGB-D on Ascend in both paths. See build steps, coverage and limits in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
+| `isaac-npu` | All 42 tasks and 12 random variants | Four dedicated X5 scenes and 50 hybrid configurations. T2 renders RGB-D on Ascend in both paths. See build steps, coverage and limits in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start
@@ -24,6 +24,8 @@ python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-ro
 ```
 
 Use the [pinned public assets](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/7289160159f99f9a65d3dc56921b053e14676326/Assets). CPU needs `Robots/x5/meshes/*.STL` and the selected `Eval_Layout/RoboDojo/arx_x5/<seed>/<task>_<layout>.json` under `Assets`. Except for `stack_blocks` and `stack_blocks_by_language`, also mount the matching `Object/RoboDojo/<kind>/<category>/<index>/metadata.json` files, including clutter. The manifest records absolute paths and the interpreter used to register it. Supply `--python` to select another interpreter. Register in a fresh directory after moving the checkout or changing the interpreter.
+
+For the [tabletop grasp tasks](dojo_contact.py), installing `usd-core` and mounting `Robots/x5/ARX.usd` and the matching `object.usdz` files enables authored arm inertias and mesh-based contacts. The lightweight CPU installation uses STL inertia estimates and primitive object colliders. For the recorded sorting order, mount `Traj/RoboDojo/imitate_sorting_sequence/<seed>/<layout>.pkl`. Without it CPU demonstrates left-to-right order, and `isaac-npu` rejects the missing input.
 
 `smoke` checks the three RGB-D streams, idle step count, instruction and measured left shoulder motion. `serve` prints the robot URL. `ego` and `agent` use Universal Lite by default for this body. They retain its existing Python sandbox, segmentation and three callback requirements. Configure the perception worker image and segmentation service for live use. RoboDojo requires a configured segmenter for SAM calls on Windows too. Agent mode also requires a configured robot harness.
 

@@ -6,6 +6,7 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads
 from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
@@ -26,7 +27,7 @@ def scene(profile, assets, layout, ordered, task=None):
         table = layout["Table"]
         ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
                       pos=vector(table["default_pos"]), quat=vector(table["default_ori"]), rgba=".55 .42 .29 1")
-    else:
+    if "Dynamic" in layout or (task in GRASP_TASKS and "Ground" in layout):
         ground = layout["Ground"]
         center = np.array(ground["default_pos"], dtype=float)
         # The Z-up USD floor scales its translation along with the cube.
@@ -34,6 +35,8 @@ def scene(profile, assets, layout, ordered, task=None):
         center[2] = half * (1 + center[2] - half)
         ET.SubElement(world, "geom", name="ground", type="plane", pos=vector(center), size="4 4 .1",
                       rgba=".55 .42 .29 1")
+    robot = assets / "Robots/x5/ARX.usd"
+    inertias = arm_inertias(robot) if task in GRASP_TASKS and USD_AVAILABLE and robot.is_file() else {}
     bodies = {None: world}
     arm = profile["arms"][0]
     for link in profile["links"]:
@@ -42,11 +45,14 @@ def scene(profile, assets, layout, ordered, task=None):
         body = ET.SubElement(bodies[link["parent"]], "body", name=name, pos=vector(origin["p"]),
                              quat=vector(origin["q"]), gravcomp="1")
         bodies[name] = body
+        if name[2:] in inertias:
+            ET.SubElement(body, "inertial", **inertias[name[2:]])
         for j in link["joints"]:
             key = j["name"]
             finger = j["type"] == "prismatic"
             ET.SubElement(body, "joint", name=key, type="slide" if finger else "hinge",
-                          axis=vector(j["axis"]), range=vector(arm["limits"][key]), armature="0.01")
+                          axis=vector(j["axis"]), range=vector(arm["limits"][key]),
+                          armature="0" if finger and inertias else "0.01")
             ET.SubElement(actuators, "position", name=key, joint=key, kp="2300" if finger else "4400",
                           kv="100" if finger else "40", forcerange="-100 100")
         if name == "footprint" or "camera" in name:
@@ -58,6 +64,8 @@ def scene(profile, assets, layout, ordered, task=None):
         # Motors use a convex contact hull. Neither textures nor USD contact materials are reproduced.
         ET.SubElement(body, "geom", type="mesh", mesh=stem, friction="1 .005 .0001",
                       rgba=".18 .22 .26 1" if stem in ("link7","link8") else ".76 .79 .81 1")
+        if task in GRASP_TASKS and stem in ("link7", "link8"):
+            finger_pads(body[-1])
     contact = ET.SubElement(root, "contact")
     for side in "LR":
         # A fixed pedestal overlaps its own rotating hub by 2 mm at the bearing.
@@ -66,8 +74,18 @@ def scene(profile, assets, layout, ordered, task=None):
         ET.SubElement(bodies[tcp["link"]], "site", name=side, pos=vector(tcp["p"]), size=".001")
     if task:
         from dojo_geometry import populate
-        settings = populate(world, assets, layout, task)
-        return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode")), settings
+        settings = populate(world, assets, layout, task, meshes)
+        model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+        if task in GRASP_TASKS:
+            # MuJoCo derives the center and principal moments from collision volumes.
+            # Rescale both mass and moments to the layout's material density.
+            for name, item in settings[0].items():
+                body = model.body(name)
+                if body.dofnum[0] == 6 and not item.clutter:
+                    body.inertia[:] *= item.mass/body.mass[0]
+                    body.mass[:] = item.mass
+            mj.mj_setConst(model, mj.MjData(model))
+        return model, settings
     kind = "cube" if ordered else "block"
     if set(layout["Rigid"]) != {kind}:
         raise ValueError("Expected an uncluttered three-block layout")
@@ -142,7 +160,14 @@ class Cpu:
             from dojo_goal import Goal
             base = task.removesuffix("_random")
             self.model, (items, self.limit, self.instruction) = scene(profile, assets, saved, False, base)
-            self.goal = Goal(base, items)
+            orders = None
+            if base == "imitate_sorting_sequence":
+                from dojo_tasks import sorting_order
+                seed, index = layout.parent.name, layout.stem.rsplit("_", 1)[-1]
+                path = assets / "Traj/RoboDojo" / base / seed / f"{index}.pkl"
+                if path.is_file():
+                    orders = sorting_order(path)
+            self.goal = Goal(base, items, orders=orders, table=saved.get("Table"))
         if self.ordered:
             self.limit, self.instruction = language_stack(colors)
         self.data = mj.MjData(self.model)

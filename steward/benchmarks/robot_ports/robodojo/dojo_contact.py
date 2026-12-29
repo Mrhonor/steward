@@ -1,0 +1,99 @@
+"""Contact geometry for tabletop grasps, using USD vertices when present."""
+from functools import lru_cache
+from importlib.util import find_spec
+import xml.etree.ElementTree as ET
+
+import numpy as np
+from scipy.spatial import ConvexHull
+
+
+USD_AVAILABLE = find_spec("pxr") is not None
+GRASP_TASKS = frozenset({
+    "classify_objects", "classify_objects_by_language", "fill_pen_holder",
+    "general_pickup", "imitate_sorting_sequence", "pour_balls_into_vase",
+    "put_bottles_into_dustbin", "stack_bowls",
+})
+
+
+@lru_cache(maxsize=2)
+def arm_inertias(path):
+    """The X5 USD specifies mass and principal axes independently of STL volume."""
+    from pxr import UsdPhysics
+    from physx_stack import stage_for
+
+    stage = stage_for(path)
+    result = {}
+    for j in range(1, 9):
+        name = f"link{j}"
+        api = UsdPhysics.MassAPI(stage.GetDefaultPrim().GetChild(name))
+        if not api:
+            raise ValueError(f"Missing X5 mass properties on {name}")
+        axis = api.GetPrincipalAxesAttr().Get()
+        result[name] = dict(mass=str(api.GetMassAttr().Get()),
+                            pos=" ".join(map(str, api.GetCenterOfMassAttr().Get())),
+                            quat=" ".join(map(str, [axis.GetReal(), *axis.GetImaginary()])),
+                            diaginertia=" ".join(map(str, api.GetDiagonalInertiaAttr().Get())))
+    return result
+
+
+def finger_pads(geom):
+    """Include finite rolling and torsional resistance at the X5 finger pads."""
+    geom.attrib.update(priority="1", condim="6", friction="1.4 .01 .002",
+                       solref=".008 1", solimp=".98 .995 .001")
+
+
+@lru_cache(maxsize=32)
+def hulls(path, category):
+    """Bound the mesh size while retaining support vertices in each axial direction."""
+    from pxr import Usd, UsdGeom
+
+    stage = Usd.Stage.Open(str(path.resolve(strict=True)))
+    cache = UsdGeom.XformCache()
+    clouds = []
+    for prim in stage.Traverse():
+        if prim.IsA(UsdGeom.Mesh):
+            transform = np.asarray(cache.GetLocalToWorldTransform(prim))
+            vertices = np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get())
+            clouds.append(vertices @ transform[:3, :3] + transform[3, :3])
+    vertices = np.concatenate(clouds)
+    if category == "watch":
+        # Keep the watch band open so the finger can enter the loop.
+        width = np.ptp(vertices, axis=0).argmin()
+        x, y = np.delete(vertices, width, axis=1).T
+        angle = np.arctan2(y, x)
+        parts = [vertices[np.cos(angle-a) >= np.cos(np.pi/8+.04)] for a in np.arange(8)*np.pi/4]
+    elif (category in {"scissor", "wooden_toy", "garage"}
+          or (category == "pen" and np.ptp(vertices, axis=0).argmax() == 2)):
+        # A single hull bridges both handles and the narrow blade, or a toy's extremities.
+        axis = vertices[:, np.ptp(vertices, axis=0).argmax()]
+        cuts = np.linspace(axis.min(), axis.max(), 5)
+        parts = [vertices[(axis >= low) & (axis <= high)] for low, high in zip(cuts, cuts[1:])]
+    else:
+        parts = [vertices]
+    directions = np.mgrid[-2:3, -2:3, -2:3].reshape(3, -1)
+    result = []
+    for part in parts:
+        if len(part) < 4 or np.linalg.matrix_rank(part-part[0]) < 3:
+            continue
+        surface = part[ConvexHull(part).vertices]
+        result.append(surface[np.unique((surface @ directions).argmax(axis=0))])
+    if not result:
+        raise ValueError(f"No volumetric hull for {path}")
+    return result
+
+
+def mesh_contact(body, meshes, item, record, rgba):
+    if item.clutter or item.category not in {"scissor", "pen", "oil_pen", "watch", "car", "toy_car",
+                                             "action_camera", "garage", "wooden_toy", "phone"}:
+        return False
+    obj, folder = record
+    path = folder / "object.usdz"
+    if not USD_AVAILABLE or not path.is_file():
+        # The lightweight CPU distribution contains only bounding-box metadata.
+        return False
+    for i, points in enumerate(hulls(path, item.category)):
+        name = f"contact_{item.name}_{i}"
+        xyz = points * obj["scale"]
+        ET.SubElement(meshes, "mesh", name=name, vertex=" ".join(map(str, xyz.ravel())))
+        ET.SubElement(body, "geom", type="mesh", mesh=name, rgba=rgba)
+    return True
