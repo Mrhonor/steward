@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, camera_case, finger_pads, pad_contacts
+from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads, pad_contacts
 from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
@@ -78,11 +78,7 @@ def scene(profile, assets, layout, ordered, task=None):
         from dojo_geometry import populate
         settings = populate(world, assets, layout, task, meshes)
         if task in GRASP_TASKS:
-            pad_contacts(contact, world, settings[0])
-            if tabletop is not None and any(camera_case(item) for item in settings[0].values()):
-                # MuJoCo takes the larger sliding coefficient at equal priority.
-                # Other objects keep their own higher table friction.
-                tabletop.set("friction", ".4 .005 .0001")
+            pad_contacts(contact, world, settings[0], tabletop)
         model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
         if task in GRASP_TASKS:
             # MuJoCo derives the center and principal moments from collision volumes.

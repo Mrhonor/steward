@@ -62,7 +62,20 @@ The dedicated renderer reports `ascend-t2-isaac-npu`. For other tasks, `ascend-t
 
 Before this update, [the paired dynamics check](isaac-npu-constraints.csv) applied the same 25 gentle bilateral shoulder commands per general layout to the hybrid solver and MuJoCo with the same pyramidal cone. In 12,750 ticks the NPU processed 3,985,057 constraint rows. Of these ticks, 9,030 reached the 256-sweep limit. The median of the per-scene maximum free-body center distances was 0.0635 mm. The largest was 11.63 mm for `deposit_coin`. These motions do not test every manipulation or establish native GPU agreement.
 
-## X5 sorting replay
+## X5 sorting with material contacts
+
+[Both Ascend 910B3 replays](isaac-npu-sorting-materials.csv) completed the tasks that failed in the [previous run](isaac-npu-sorting-replay.csv). Seed 0, layout 0, the 2,505 actions, step limits and scoring were unchanged. Contact calibration used these two third-party [Hybrid episodes](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb). The controller receives neither reference images nor recorded object poses. The results measure open-loop reproduction on these two episodes only. Unseen layouts, policy success and native Isaac Sim parity remain untested.
+
+| Episode | Task | Previous → current | Steps | Replay time (s) | Two-arm tool position RMS error (mm) |
+|---|---|---|---|---|---|
+| 15 | Classify by language | 5/6 → 6/6 in the right baskets | 987 | 109.9 | 1.170 → 1.191 |
+| 46 | Imitate sorting | 3/5 → 5/5 consecutive placements | 1,518 | 276.2 | 1.683 → 1.752 |
+
+The [contact model](dojo_contact.py) separates grip on the sloped roof of car 12 from grip on the lower shell and lets watch band 4 slide against the car. The car overturned, reached its basket by step 410 and left the watch for the later pickup. Figure 15 has separate sliding coefficients for the table and finger pads. The left finger displaced it before the fourth pickup. The camera still reached the basket too early, skipping a regrasp visible in the reference. Both arms returned home in both episodes. All 66 sampled RGB-D pairs had complete depth.
+
+The [shared USD importer](usd_scene.py) reads vertex or face-varying coordinates from `st` or `uv`. The figure, wooden toys and cars use `uv`. Previously they displayed a single average color. Changing only the texture import preserved the motion file and all six initial and final depth images for each episode. For episode 46 this control used the previous contacts and still stopped at three consecutive placements.
+
+## Earlier X5 sorting replay
 
 [Two Ascend 910B3 replays](isaac-npu-sorting-replay.csv) repeat the two unfinished [pad contact runs](isaac-npu-pad-replay.csv) with the same layouts, 2,505 actions, budgets and scoring. Neither completed the task. These third-party [Hybrid episodes](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) informed the contact settings. The controller received no images or recorded object poses. The runs do not establish native Isaac Sim parity or measure policy success.
 

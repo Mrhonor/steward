@@ -27,7 +27,7 @@ Use the [pinned public assets](https://huggingface.co/datasets/RoboDojo-Benchmar
 
 For the [tabletop grasp tasks](dojo_contact.py), installing `usd-core` and mounting `Robots/x5/ARX.usd` and the matching `object.usdz` files enables authored arm inertias and mesh-based contacts. The lightweight CPU installation uses STL inertia estimates and primitive object colliders. For the recorded sorting order, mount `Traj/RoboDojo/imitate_sorting_sequence/<seed>/<layout>.pkl`. Without it CPU demonstrates left-to-right order, and `isaac-npu` rejects the missing input.
 
-Both CPU and hybrid X5 grasp scenes interpolate from the last gripper command, limit finger travel from the measured opening and keep layout fixtures fixed. The [two latest Ascend sorting replays](isaac-npu-sorting-replay.csv) both fell short of the full task goal.
+Both CPU and hybrid X5 grasp scenes interpolate from the last gripper command, limit finger travel from the measured opening and keep layout fixtures fixed. Both [latest Ascend sorting replays](isaac-npu-sorting-materials.csv) completed the tasks on the two calibration episodes. The [USD loader](usd_scene.py) reads both `st` and `uv` texture coordinates for CPU and NPU rendering. This preserves the original face and clothing on the long-eared figure.
 
 `smoke` checks the three RGB-D streams, idle step count, instruction and measured left shoulder motion. `serve` prints the robot URL. `ego` and `agent` use Universal Lite by default for this body. They retain its existing Python sandbox, segmentation and three callback requirements. Configure the perception worker image and segmentation service for live use. RoboDojo requires a configured segmenter for SAM calls on Windows too. Agent mode also requires a configured robot harness.
 

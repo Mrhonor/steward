@@ -111,7 +111,9 @@ def load_parts(path, scale):
         counts = np.asarray(geo.GetFaceVertexCountsAttr().Get())
         corners = triangulate(counts)
         faces = np.asarray(geo.GetFaceVertexIndicesAttr().Get())[corners]
-        st = UsdGeom.PrimvarsAPI(prim).GetPrimvar("st")
+        # RoboDojo's glTF imports use both st and uv for the base-color map.
+        primvars = UsdGeom.PrimvarsAPI(prim)
+        st = primvars.GetPrimvar("st") or primvars.GetPrimvar("uv")
         subsets = UsdShade.MaterialBindingAPI(prim).GetMaterialBindSubsets()
         assignment = np.zeros(len(counts), np.int32)
         for i, subset in enumerate(subsets, 1):
