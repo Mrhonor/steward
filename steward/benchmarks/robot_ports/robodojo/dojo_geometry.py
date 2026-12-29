@@ -159,7 +159,21 @@ def fixtures(body, item):
     return True
 
 
-def shape(body, item, task):
+def cup_walls(body, meshes, color):
+    """Convex sectors share the inner and outer radii measured at the foot and rim of cup 6."""
+    sectors = 12
+    a = np.pi/sectors
+    points = [[r*np.cos(theta), r*np.sin(theta), z]
+              for z, low, high in ((-.0359, .020, .0265), (.0361, .0337, .036))
+              for r in (low, high) for theta in (-a, a)]
+    mesh = body.get("name") + "_sector"
+    ET.SubElement(meshes, "mesh", name=mesh, vertex=vector(np.ravel(points)))
+    for j in range(sectors):
+        ET.SubElement(body, "geom", type="mesh", mesh=mesh,
+                      quat=vector([np.cos(j*a), 0, 0, np.sin(j*a)]), rgba=RGB[color]+" 1")
+
+
+def shape(body, item, task, meshes):
     cat, c, h, color = item.category, item.center, item.half, item.color
     if item.clutter:
         geom(body, c, h*.95, color)
@@ -180,20 +194,22 @@ def shape(body, item, task):
         apothem = h[1]
         geom(body, c+[0, 0, .002-h[2]], [apothem, .002], color, "cylinder")
         for a in (np.arange(6)+.5)*np.pi/3:
-            geom(body, c+(apothem-.002)*np.array([np.cos(a), np.sin(a), 0]),
-                 [.002, h[0]/2, h[2]], color, angle=(0, 0, a))
+            geom(body, c+(apothem-.00075)*np.array([np.cos(a), np.sin(a), 0]),
+                 [.00075, h[0]/2, h[2]], color, angle=(0, 0, a))
     elif task == "pour_balls_into_vase" and cat == "sphere":
         geom(body, c, [min(h)], color, "sphere")
         body[-1].attrib.update(priority="1", solref=".008 1", solimp=".98 .995 .001")
     elif task == "pour_balls_into_vase" and cat == "cup" and item.index == 6:
         # The USD cup has a raised interior floor and a narrower foot than rim.
         geom(body, [0, 0, -.029], [.027, .007], color, "cylinder")
-        ring(body, [0, 0, 0], .029, .002, .036, color, .125)
+        cup_walls(body, meshes, color)
     elif task == "pour_balls_into_vase" and cat == "vase" and item.index == 2:
-        geom(body, c+[0, 0, -.064], [.061, .010], color, "cylinder")
-        ring(body, c+[0, 0, -.037], .084, .004, .031, color)
-        ring(body, c+[0, 0, -.002], .061, .004, .028, color, -1.08)
-        ring(body, c+[0, 0, .041], .035, .0025, .033, color, -.125)
+        # The lower bowl tapers to a solid base. Overlap the shoulder and lower wall.
+        geom(body, c+[0, 0, -.0685], [.055, .0055], color, "cylinder")
+        ring(body, c+[0, 0, -.051], .067, .003, .026, color, .99)
+        ring(body, c+[0, 0, -.032], .088, .002, .008, color)
+        ring(body, c+[0, 0, -.008], .064, .003, .030, color, -1.02)
+        ring(body, c+[0, 0, .041], .035, .0015, .033, color, -.125)
     elif cat in {"basket", "basket_grasp", "box", "dustbin", "pen_holder", "egg_basket", "broom_shovel"}:
         tray(body, c, h, color, open_side=cat == "broom_shovel", bottom=.0008 if cat == "broom_shovel" else .002)
         if cat == "basket_grasp":
@@ -309,7 +325,8 @@ def populate(world, assets, layout, task, meshes):
             geom(world, item.position+[0, -.008, 0], target.half*.035/max(target.half), target.color, visual=True)
             continue
         body = ET.SubElement(world, "body", name=name, pos=vector(item.position), quat=quat(item.rotation))
-        dynamic = item.mass > 0 and (item.clutter or item.category not in fixed)
+        fixture = task in GRASP_TASKS and item.category in layout.get("Geometry", {})
+        dynamic = not fixture and item.mass > 0 and (item.clutter or item.category not in fixed)
         if dynamic:
             ET.SubElement(body, "freejoint")
             if name not in records or item.clutter:
@@ -317,7 +334,7 @@ def populate(world, assets, layout, task, meshes):
                 ET.SubElement(body, "inertial", pos=vector(item.center), mass=str(item.mass),
                               diaginertia=vector(np.maximum(inertia, 1e-6)))
         if name not in records or not mesh_contact(body, meshes, item, records[name], RGB[item.color]+" 1"):
-            shape(body, item, task)
+            shape(body, item, task, meshes)
         if task == "pack_objects_into_box" and name in {"car", "electric_toothbrush", "hammer", "shoe"}:
             geom(body, item.center+item.front*item.half, [.008], "white", "sphere", visual=True)
     for entries in layout.get("Fluid", {}).values():

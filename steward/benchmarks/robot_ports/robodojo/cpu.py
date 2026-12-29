@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads
+from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads, marker_contacts
 from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
@@ -65,7 +65,7 @@ def scene(profile, assets, layout, ordered, task=None):
         ET.SubElement(body, "geom", type="mesh", mesh=stem, friction="1 .005 .0001",
                       rgba=".18 .22 .26 1" if stem in ("link7","link8") else ".76 .79 .81 1")
         if task in GRASP_TASKS and stem in ("link7", "link8"):
-            finger_pads(body[-1])
+            finger_pads(body[-1], pouring=task == "pour_balls_into_vase")
     contact = ET.SubElement(root, "contact")
     for side in "LR":
         # A fixed pedestal overlaps its own rotating hub by 2 mm at the bearing.
@@ -75,6 +75,8 @@ def scene(profile, assets, layout, ordered, task=None):
     if task:
         from dojo_geometry import populate
         settings = populate(world, assets, layout, task, meshes)
+        if task in GRASP_TASKS and any(item.category == "oil_pen" for item in settings[0].values()):
+            marker_contacts(contact, world, settings[0])
         model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
         if task in GRASP_TASKS:
             # MuJoCo derives the center and principal moments from collision volumes.
@@ -219,9 +221,18 @@ class Cpu:
             for key in ("joint7", "joint8"):
                 target[self.model.actuator(side + "_" + key).id] = value
         start = self.data.qpos[:len(target)].copy()
-        # 25 Hz actions, 250 Hz physics. Interpolate for eight ticks, then hold for two.
+        # The X5 grasp controller starts both slides at the last limited command.
+        fingers = (6, 14) if self.goal and self.goal.task in GRASP_TASKS else ()
+        travel = .2 * (self.scale[1] - self.scale[0])
+        for offset in fingers:
+            start[offset:offset+2] = self.data.ctrl[offset]
+        intervals = 9 if fingers else 8
         for tick in range(1, 11):
-            self.data.ctrl[:] = start + (target - start) * min(1, tick / 8)
+            self.data.ctrl[:] = start + (target - start) * min(1, tick / intervals)
+            for offset in fingers:
+                measured = self.data.qpos[offset]
+                request = self.data.ctrl[offset]
+                self.data.ctrl[offset:offset+2] = max(measured-travel, min(measured+travel, request))
             if self.goal:
                 self.goal.drive(self)
             self.physics_tick()

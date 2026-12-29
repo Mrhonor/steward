@@ -91,10 +91,54 @@ def test_pad_rows_require_opposing_pressure_and_release_with_either_finger():
     assert patch[0].shape == (5, model.nv)
     np.testing.assert_allclose(patch[1], [1., 1., .012, .012, .012])
     assert len(pack(model, data, patch)) > len(pack(model, data))
+    # A full pinch uses both surfaces. A small tangential slip persists until separation.
+    body = int(model.geom_bodyid[data.contact.geom[0, 1]])
+    if body not in pads.free:
+        body = int(model.geom_bodyid[data.contact.geom[0, 0]])
+    soft = PadFriction(model, elastic={body}, full_grip={body})
+    data.qvel[4] = .05
+    extra, limits, correction = soft.rows(model, data)
+    np.testing.assert_allclose(limits, 2*patch[1])
+    assert np.linalg.norm(correction) > 0
+    data.qvel[:] = 0.
+    np.testing.assert_allclose(soft.rows(model, data)[2], correction)
     data.ctrl[0] = .01
     mj.mj_forward(model, data)
+    assert soft.rows(model, data) is None and not soft.slip
     assert pads.rows(model, data) is None
     data.ctrl[0] = -.04
     data.qpos[0] = .02
     mj.mj_forward(model, data)
     assert pads.rows(model, data) is None
+
+
+def test_grasp_control_uses_last_opening_and_limits_both_slides_from_joint_seven():
+    pytest.importorskip("mujoco")
+    from port import Rig
+    from cpu import Cpu
+
+    # Start on a loaded grasp. The two measured slides differ from the last command.
+    c = object.__new__(Cpu)
+    c.goal = SimpleNamespace(task="fill_pen_holder", drive=lambda cpu: None,
+                             observe=lambda cpu: None, complete=lambda cpu: False)
+    profile = Rig("robodojo-arx-x5").profile
+    c.arm = profile["arms"][0]
+    ids = {side+"_joint"+str(j): base+j-1 for base, side in ((0, "L"), (8, "R")) for j in range(1, 9)}
+    c.model = SimpleNamespace(actuator=lambda key: SimpleNamespace(id=ids[key]))
+    c.data = SimpleNamespace(qpos=np.zeros(16), ctrl=np.zeros(16), time=.04)
+    c.data.qpos[[6, 7, 14, 15]] = [.020, .025, .030, .018]
+    c.data.ctrl[[6, 7, 14, 15]] = [.019, .019, .032, .032]
+    c.scale = profile["gripper"]["scale"]
+    c.steps = 0
+    trace = []
+    c.physics_tick = lambda: trace.append(c.data.ctrl.copy())
+    c.refresh = lambda: None
+    c.step(dict(left_arm_joint_state=[.09]*6, right_arm_joint_state=[-.09]*6,
+                left_ee_joint_state=[0.], right_ee_joint_state=[1.]))
+    ticks = np.asarray(trace)
+    np.testing.assert_allclose(ticks[:, 0], np.minimum(np.arange(1, 11), 9)*.01)
+    np.testing.assert_allclose(ticks[:, 8], -ticks[:, 0])
+    np.testing.assert_allclose(ticks[0, 6], .019-.029/9)
+    np.testing.assert_allclose(ticks[0, 14], .032+.012/9)
+    np.testing.assert_allclose(ticks[-1, [6, 14]], [.0092, .0408])
+    np.testing.assert_array_equal(ticks[:, [6, 14]], ticks[:, [7, 15]])

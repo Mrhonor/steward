@@ -185,3 +185,38 @@ def test_spring_buttons_rebound_and_register_once_per_press(scene):
                 backend.step(action)
         assert backend.goal.stage == i+1 and not backend.goal.invalid
     assert backend.success
+
+
+def test_geometry_vase_keeps_rolling_balls_inside_the_lower_bowl(scene):
+    import mujoco as mj
+    load, _ = scene
+    backend = load("pour_balls_into_vase")
+    model, data, goal = backend.model, backend.data, backend.goal
+    assert model.body("vase").dofnum[0] == 0
+    assert model.body("cup").dofnum[0] == 6
+    base = goal.items["vase"].position
+    # Roll seven independent balls toward the seam between the floor and wall.
+    for i, key in enumerate(goal.labels("sphere_")):
+        direction = np.array([np.cos(i*2*np.pi/7), np.sin(i*2*np.pi/7), 0.])
+        body = model.body(key)
+        address = model.jnt_qposadr[body.jntadr[0]]
+        data.qpos[address:address+3] = base + .045*direction + [0, 0, -.048]
+        data.qvel[body.dofadr[0]:body.dofadr[0]+3] = .45*direction
+    mj.mj_step(model, data, nstep=500)
+    for k in goal.labels("sphere_"):
+        assert data.body(k).xpos[2] > base[2]-.064
+        assert np.linalg.norm((data.body(k).xpos-base)[:2]) < .087
+
+
+def test_marker_contacts_do_not_thicken_the_pen_holder(scene):
+    load, _ = scene
+    backend = load("fill_pen_holder")
+    model = backend.model
+    holder = model.body("pen_holder")
+    walls = holder.geomadr[0] + np.arange(1, holder.geomnum[0])
+    np.testing.assert_allclose(model.geom_size[walls, 0], .00075)
+    for a, b in zip(model.pair_geom1, model.pair_geom2):
+        names = {model.body(model.geom_bodyid[g]).name for g in (a, b)}
+        assert "pen_holder" not in names
+        assert any(name.endswith(("_link7", "_link8")) for name in names)
+    assert model.npair >= 8

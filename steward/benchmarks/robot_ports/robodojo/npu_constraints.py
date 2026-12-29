@@ -47,8 +47,11 @@ def drive_damping(model, data):
 class PadFriction:
     """Static friction across an opposed pair of finite X5 pads, in the same solve as contact."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, elastic=(), full_grip=()):
+        self.elastic = set(elastic)
+        self.full_grip = set(full_grip)
         self.pads = {}
+        self.slip = {}
         for side in "LR":
             for j in "78":
                 body = model.body(side+"_link"+j)
@@ -78,7 +81,8 @@ class PadFriction:
             load = -data.actuator_force[actuator]
             if load > 0:
                 hits.setdefault((side, b), {})[j] = (a, contact.pos, load)
-        rows, bounds = [], []
+        rows, bounds, correction = [], [], []
+        old, self.slip = self.slip, {}
         for (side, body), pair in hits.items():
             if len(pair) != 2:
                 continue
@@ -94,12 +98,22 @@ class PadFriction:
                 mj.mj_jac(model, data, dl, da, point, finger)
                 linear -= .5*dl
                 angular -= .5*da
-            rows.extend(tangent @ linear)
-            rows.extend(angular)
-            # Coulomb bounds use the weaker finger and a 12 mm effective patch radius.
-            bounds.extend(min(left, right) * np.array([1., 1., .012, .012, .012]))
+            patch = np.vstack((tangent @ linear, angular))
+            rows.extend(patch)
+            # Count both opposed surfaces for a full-width pinch on a narrow shaft.
+            pressure = min(left, right) * (2 if body in self.full_grip else 1)
+            bounds.extend(pressure * np.array([1., 1., .012, .012, .012]))
+            if body not in self.elastic:
+                correction.extend(np.zeros(5))
+                continue
+            # Stick over a bounded elastic displacement. Losing either contact clears it.
+            drift = old.get((side, body), 0.) + patch @ data.qvel * model.opt.timestep
+            limit = np.array([.001, .001, .06, .06, .06])
+            slip = np.clip(drift, -limit, limit)
+            self.slip[side, body] = slip
+            correction.extend(slip*.4/model.opt.timestep)
         if rows:
-            return np.array(rows), np.array(bounds)
+            return np.array(rows), np.array(bounds), np.array(correction)
         return None
 
 
@@ -119,10 +133,10 @@ def pack(model, data, patch=None):
     if patch is None:
         rows = _constraints(jac, inverse, data.efc_aref, data.efc_R, data.efc_frictionloss, data.nf)
     else:
-        extra, limits = patch
-        # Arrest relative velocity over one tick, subject to finite force and torque.
+        extra, limits, correction = patch
+        # The slip correction shares the same finite force and torque bounds.
         rows = _constraints(np.vstack([extra, jac]), inverse,
-                            np.r_[-(extra @ data.qvel)/dt, data.efc_aref],
+                            np.r_[-(extra @ data.qvel + correction)/dt, data.efc_aref],
                             np.r_[np.full(len(limits), .002), data.efc_R],
                             np.r_[limits, data.efc_frictionloss], data.nf+len(limits))
     # advance_contacts_v1 takes separate contact and integration matrix slots.
@@ -135,7 +149,7 @@ def pack(model, data, patch=None):
 class NpuConstraints:
     """Advance one 4 ms tick with pyramidal friction and implicit drive damping."""
 
-    def __init__(self, model, device, *, pads=False):
+    def __init__(self, model, device, *, pads=False, elastic=(), full_grip=()):
         import torch
 
         if device != torch.device("npu:0") or not torch.npu.is_available():
@@ -154,7 +168,7 @@ class NpuConstraints:
         self.device, self.model = device, model
         model.opt.cone = mj.mjtCone.mjCONE_PYRAMIDAL
         model.opt.jacobian = mj.mjtJacobian.mjJAC_DENSE
-        self.pads = PadFriction(model) if pads else None
+        self.pads = PadFriction(model, elastic=elastic, full_grip=full_grip) if pads else None
         self.patch_rows = 0
         self.ticks = self.rows = self.sweeps = self.capped = 0
 

@@ -37,7 +37,11 @@ class NpuTasks(Cpu):
         super().__init__(profile, assets, task, layout, defer_conveyor=True)
         if task == "imitate_sorting_sequence" and not self.goal.recorded_order:
             raise FileNotFoundError("Install the RoboDojo Traj file for this sorting layout")
-        self.solver = NpuConstraints(self.model, device, pads=self.goal.task in GRASP_TASKS)
+        pens = {self.model.body(k).id for k, item in self.goal.items.items() if item.category == "pen"}
+        elastic = {self.model.body(k).id for k, item in self.goal.items.items()
+                   if item.category in {"oil_pen", "cup"}}
+        self.solver = NpuConstraints(self.model, device, pads=self.goal.task in GRASP_TASKS,
+                                     elastic=elastic, full_grip=pens)
         self.conveyor = None
         if "conveyor" in self.goal.items:
             from dojo_conveyor import settle, speeds

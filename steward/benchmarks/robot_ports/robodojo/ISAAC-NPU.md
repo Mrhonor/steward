@@ -62,7 +62,22 @@ The dedicated renderer reports `ascend-t2-isaac-npu`. For other tasks, `ascend-t
 
 Before this update, [the paired dynamics check](isaac-npu-constraints.csv) applied the same 25 gentle bilateral shoulder commands per general layout to the hybrid solver and MuJoCo with the same pyramidal cone. In 12,750 ticks the NPU processed 3,985,057 constraint rows. Of these ticks, 9,030 reached the 256-sweep limit. The median of the per-scene maximum free-body center distances was 0.0635 mm. The largest was 11.63 mm for `deposit_coin`. These motions do not test every manipulation or establish native GPU agreement.
 
-## Replay of the nine prior failures
+## X5 grasp replay
+
+[Eight rigid-body replays](isaac-npu-grasp-replay.csv) compare the grasp solver with the [previous contact results](isaac-npu-contact-replay.csv) on an Ascend 910B3. The four previous successes still passed. None of the four failures passed the complete task. The runs use the original [Hybrid](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) actions at seed 0 and layout 0. The controller receives no recorded body poses or image feedback. The four difficult episodes informed the contact settings. They do not measure performance on unseen tasks or establish agreement with native Isaac Sim.
+
+| Episode | Previous result | Current result | Two-arm TCP position RMS in mm, previous → current |
+|---|---|---|---|
+| 15 | 5/6 sorted, watch in the car basket | 5/6 sorted, both watches correct, green car on the table | 1.443 → 1.325 |
+| 29 | 2/4 pens inserted | 3/4 pens inserted, black pen missed on regrasp, holder upright | 1.330 → 0.946 |
+| 46 | 1/5 stages in order | 3/5 stages in order, doll missed, four objects in the basket | 1.841 → 1.673 |
+| 87 | 0/7 balls retained, cup on its side | 1/7 retained, cup upright | 2.039 → 0.486 |
+
+Over the 3,803 controls in these four episodes, pooled TCP position RMS fell from 1.646 to 1.349 mm. Each final motion archive matched a separate replay with the same contact settings byte for byte. The CSV compares the shared prefix of each pair. Across all eight episodes the runs shared 5,550 controls. The 81 RGB-D pairs had 2,552 missing depth pixels, all on the left wrist at control 177 of episode 29. The separate cloth solver did not change.
+
+The [grasp layouts](dojo_contact.py) use the X5 interpolation and finger travel limit described below. Baskets and the vase stay fixed. The collider for the cup uses tapered sectors. Overlapping wall segments close the gap at the vase floor. The pen holder has 1.5 mm walls. A 0.45 mm contact margin applies only between markers and pads. On Ascend, pen shafts use both pad loads limited by the weaker finger. The cup and markers accumulate at most 1 mm of shear and 0.06 rad of rotation per axis under opposing pressure. Losing either contact clears that history.
+
+## Earlier replay of the nine failures
 
 [Per-episode results](isaac-npu-contact-replay.csv) cover the nine failures in the 13-sequence comparison below. Five now reach the development goal on a 910B3. All nine use seed 0, layout 0 and the unmodified action streams from [Hybrid](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb). The bottle and bowl checks terminate one control before the recording ends. The pooled two-arm TCP position RMS over 5,859 matched controls fell from 2.337 to 1.556 mm. The prior per-task column retains the full recording lengths. The 93 RGB-D pairs include 2,563 missing depth pixels on the left wrist at control 177 in `fill_pen_holder`. No images feed back into the replay.
 

@@ -36,10 +36,32 @@ def arm_inertias(path):
     return result
 
 
-def finger_pads(geom):
+def finger_pads(geom, *, pouring=False):
     """Include finite rolling and torsional resistance at the X5 finger pads."""
-    geom.attrib.update(priority="1", condim="6", friction="1.4 .01 .002",
+    friction = "1.15 .01 .002" if pouring else "1.4 .01 .002"
+    geom.attrib.update(priority="1", condim="6", friction=friction,
                        solref=".008 1", solimp=".98 .995 .001")
+
+
+def marker_contacts(contact, world, items):
+    """Add the marker's thin contact skin only at the four finger surfaces."""
+    fingers = []
+    for geom in world.iter("geom"):
+        if geom.get("mesh") in ("link7", "link8"):
+            name = f"pad{len(fingers)}"
+            geom.set("name", name)
+            fingers.append(name)
+    for body in world.iter("body"):
+        name = body.get("name")
+        if name not in items or items[name].category != "oil_pen":
+            continue
+        for index, geom in enumerate(body.findall("geom")):
+            surface = f"{name}_surface_{index}"
+            geom.set("name", surface)
+            for pad in fingers:
+                ET.SubElement(contact, "pair", geom1=pad, geom2=surface, margin=".00045",
+                              condim="6", friction="1.4 1.4 .01 .002 .002",
+                              solref=".008 1", solimp=".98 .995 .001")
 
 
 @lru_cache(maxsize=32)
@@ -62,11 +84,11 @@ def hulls(path, category):
         x, y = np.delete(vertices, width, axis=1).T
         angle = np.arctan2(y, x)
         parts = [vertices[np.cos(angle-a) >= np.cos(np.pi/8+.04)] for a in np.arange(8)*np.pi/4]
-    elif (category in {"scissor", "wooden_toy", "garage"}
-          or (category == "pen" and np.ptp(vertices, axis=0).argmax() == 2)):
-        # A single hull bridges both handles and the narrow blade, or a toy's extremities.
-        axis = vertices[:, np.ptp(vertices, axis=0).argmax()]
-        cuts = np.linspace(axis.min(), axis.max(), 5)
+    elif category in {"scissor", "wooden_toy", "action_camera", "car"}:
+        # Separate wheels, chassis and roof by height. Split the other shapes lengthwise.
+        dimension = 2 if category == "car" else np.ptp(vertices, axis=0).argmax()
+        axis = vertices[:, dimension]
+        cuts = np.linspace(axis.min(), axis.max(), 6 if category == "car" else 5)
         parts = [vertices[(axis >= low) & (axis <= high)] for low, high in zip(cuts, cuts[1:])]
     else:
         parts = [vertices]
