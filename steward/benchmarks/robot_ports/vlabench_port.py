@@ -1,8 +1,10 @@
 """VLABench robot port: one official VLABench evaluation episode behind Steward's HTTP robot port.
 
-The episode is built exactly as VLABench's evaluator builds it (``VLABench/evaluation/evaluator/base.py``
+By default the port follows VLABench's evaluator (``VLABench/evaluation/evaluator/base.py``
 ``evaluate_single_episode``): ``load_env(task, episode_config=track[task][index], random_init=False, eval=False,
-run_mode="eval")``, ``env.reset()``. One official step is the evaluator's ee-control step with ``max_substeps`` 1:
+run_mode="eval")``, ``env.reset()``. If insert_flower reports mjWARN_BADQACC during reset, retry both resets with RK4.
+The recovered run restores the configured integrator before control and is marked non-comparable.
+One official step is the evaluator's ee-control step with ``max_substeps`` 1:
 the commanded grip-site pose -> ``robot.get_qpos_from_ee_pos`` (dm_control IK, the evaluator's call) -> the 7 arm
 joint targets plus the two finger targets -> one ``env.step``. Horizon: the task's ``evaluation.max_episode_length``
 in ``configs/task_config.json`` (``<task>_series``), else the evaluator's default 200. Success: ``timestep.last()``
@@ -26,6 +28,7 @@ import json
 import os
 import sys
 import time
+from functools import partial
 
 import numpy as np
 
@@ -40,7 +43,87 @@ IMG = int(os.environ.get("VB_IMG", "480"))
 OPEN_Q = 0.04
 
 
+def _settle_flowers(cfg):
+    """Rebuild the configured task and use RK4 only during the two full resets."""
+    import mujoco
+    from VLABench.envs import LM4ManipDMEnv, ROBOT_CONFIG, TASK_CONFIG, register
+
+    # load_env applies the task defaults before constructing the robot, then
+    # resets immediately. Construct the same environment to install a reset hook.
+    robot_cfg = dict(ROBOT_CONFIG["franka"])
+    robot_cfg.update(TASK_CONFIG["default"].get("robot", {}))
+    robot = register.load_robot("franka")(**robot_cfg)
+    task = register.load_task("insert_flower")("insert_flower", robot, episode_config=cfg,
+                                                random_init=False, eval=False, run_mode="eval")
+    env = LM4ManipDMEnv(task=task, time_limit=float("inf"), reset_wait_step=10)
+    original = None
+    settling = True
+
+    def prepare(physics, random_state):
+        nonlocal original
+        if settling:
+            original = physics.model.ptr.opt.integrator
+            physics.model.ptr.opt.integrator = mujoco.mjtIntegrator.mjINT_RK4
+
+    try:
+        env.add_extra_hook("initialize_episode", prepare)
+        env.reset()
+        env.reset()
+        settling = False
+        if original is None:
+            raise RuntimeError("VLABench reset omitted the integrator hook")
+        model, data = env.physics.model.ptr, env.physics.data.ptr
+        model.opt.integrator = original
+        mujoco.mj_forward(model, data)
+        if data.warning.number.any() or not all(np.isfinite(x).all() for x in (data.qpos, data.qvel, data.qacc)):
+            raise RuntimeError("Unstable VLABench state after RK4 settling")
+        return env
+    except BaseException:
+        env.close()
+        raise
+
+
+def _load_episode(load_env, task, cfg):
+    """Retry only an unstable insert_flower initialization, never a policy step."""
+    from copy import deepcopy
+
+    from dm_control.rl.control import PhysicsError
+
+    recovery_cfg = deepcopy(cfg) if task == "insert_flower" else None
+    env = None
+    try:
+        env = load_env(task, episode_config=cfg, random_init=False, eval=False, run_mode="eval")
+        env.reset()
+        return env, False
+    except PhysicsError as exc:
+        if env is not None:
+            env.close()
+        if recovery_cfg is None or str(exc).split("Warning(s) raised: ")[-1] != "mjWARN_BADQACC":
+            raise
+        print("VLABench insert_flower hit mjWARN_BADQACC during reset. Retrying full warmup with RK4.",
+              file=sys.stderr, flush=True)
+    return _settle_flowers(recovery_cfg), True
+
+
 class VLABenchPort(lb.LiberoPort):
+    def t4_camera_sampling(self):
+        """Limit extra edge sampling to the fixed forward view of high-frequency scenes."""
+        samples = {
+            "select_painting": 3,
+            "select_mahjong": 4,
+            "select_unique_type_mahjong": 4,
+            "insert_flower": 4,
+            "select_chemistry_tube": 1,
+            "select_toy": 1,
+        }.get(self.task_key)
+        return {"forward": samples} if samples else {}
+
+    def configure_t4_camera(self, renderer):
+        """Match the UV texture binding of the benchmark's MuJoCo 3.2.2 renderer."""
+        import mujoco
+
+        renderer.legacy_uv_binding = mujoco.__version__ == "3.2.2"
+
     def __init__(self, track: str, task: str, episode: int, out: str, frame_dt: float):  # noqa: D107
         from VLABench.envs import load_env
         import VLABench.robots  # noqa: F401
@@ -56,8 +139,7 @@ class VLABenchPort(lb.LiberoPort):
             tc = json.load(f)
         self.max_steps = int((tc.get(f"{task}_series") or tc.get(task) or {}).get("evaluation", {})
                              .get("max_episode_length", 200))
-        self.env = load_env(task, episode_config=cfg, random_init=False, eval=False, run_mode="eval")
-        self.env.reset()
+        self.env, self.warmup_recovered = _load_episode(load_env, task, cfg)
         self.instruction = self.env.task.get_instruction()
         self.ph, self.robot = self.env.physics, self.env.robot
         self.m, self.d = self.ph.model.ptr, self.ph.data.ptr
@@ -78,7 +160,9 @@ class VLABenchPort(lb.LiberoPort):
         self.ik_fail = 0
         self.n_frames, self.next_frame = 0, 0.0
         self.native = rf.is_native()
-        self.renderer = rf.load_mujoco_renderer(self, hide_groups=(), hide_sites=False)
+        self.renderer = rf.load_mujoco_renderer(
+            self, hide_groups=(), hide_sites=False, native_render=partial(rf.dm_control_rgbd, self.ph),
+        )
         if frame_dt > 0:
             os.makedirs(os.path.join(out, "frames"), exist_ok=True)
             self._frame()
@@ -158,10 +242,7 @@ class VLABenchPort(lb.LiberoPort):
         if not self.native:
             rgb, metres = self.renderer.render(CAMERA_MODELS[cam], w, h)
             return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
-        cid = self.cam_ids[cam]
-        rgb = np.asarray(self.ph.render(camera_id=cid, height=h, width=w, depth=False))
-        depth = np.asarray(self.ph.render(camera_id=cid, height=h, width=w, depth=True), dtype=np.float64)
-        return np.ascontiguousarray(rgb, dtype=np.uint8), depth
+        return rf.dm_control_rgbd(self.ph, self.cam_ids[cam], w, h)
 
     # ---- commands ------------------------------------------------------------------------------------------------
     def command(self, cmd: dict) -> dict:
@@ -223,8 +304,10 @@ class VLABenchPort(lb.LiberoPort):
                "horizon_steps": self.max_steps, "steps": self.steps, "sim_t": round(float(self.ph.data.time), 3),
                "success_now": self.success_now, "success": self.success_step is not None,
                "success_step": self.success_step, "ik_fail": self.ik_fail, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": lb.renderer_choice(),
-               "official_comparable": rf.is_native(),
+               "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": rf.effective_renderer(self),
+               "renderer_runtime": getattr(self.renderer, "info", None),
+               "official_comparable": rf.is_native() and not self.warmup_recovered,
+               "warmup_recovered": self.warmup_recovered,
                "cameras": list(self.cameras), "image": IMG}
         tmp = os.path.join(self.out, "eval.json.tmp")
         with open(tmp, "w") as f:

@@ -613,7 +613,7 @@ def _episode(args, root, spec, out, result):
                 local = repo / "steward" / arg.removeprefix("adapters/")
                 if local.is_file():
                     command[i] = str(local)
-    result.update(renderer_requested=requested, renderer=name)
+    result.update(renderer_requested=requested, renderer=name, renderer_pipeline=env.get("STEWARD_RENDER_PIPELINE", name))
     timeout = args.bench_timeout if args.bench_timeout is not None else 900
     if timeout <= 0:
         raise BenchmarkError("--bench-timeout must be positive")

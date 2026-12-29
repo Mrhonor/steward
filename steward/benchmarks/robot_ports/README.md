@@ -24,11 +24,15 @@ Success is the benchmark's own check after every step, written to `$STEWARD_EVAL
 
 ## Running
 
-Direct port scripts and `planar_bridge.py` default to `STEWARD_BENCH_RENDERER=auto`. With one `NPU_DEVICE`, LIBERO (including Plus and PRO), RoboCasa, MetaWorld and RoboTwin prefer T4. A handled T4 failure emits a warning and switches to CPU rendering. Other groups stay native in auto mode. Set `STEWARD_BENCH_RENDERER=t4` to request fused Ascend C PBR on RoboTwin, ManiSkill3 or a port using the MuJoCo factory. CALVIN, ManiSkill2 and SimplerEnv reject T4. The [benchmark and RSI launchers](../../npu/validation/T4-GL8.md), the three eight-card profiles and `launch_npu_8card.sh` share the default. Pin a version to disallow CPU recovery. On RoboTwin, `t3` selects the pre-#93 shader and `tex_lit` keeps legacy shader selection.
+Direct port scripts and `planar_bridge.py` default to `STEWARD_BENCH_RENDERER=auto`. With one `NPU_DEVICE`, LIBERO (including Plus and PRO), RoboCasa, MetaWorld, ALOHA, VLABench, MolmoSpaces and RoboTwin prefer T5. A handled T5 failure emits a warning and switches to CPU rendering. Other groups stay native in auto mode. Set `STEWARD_BENCH_RENDERER=t4` to request fused Ascend C PBR on RoboTwin, ManiSkill3 or a port using the MuJoCo factory. CALVIN, ManiSkill2 and SimplerEnv reject T4. The [benchmark and RSI launchers](../../npu/validation/T4-GL8.md), the three eight-card profiles and `launch_npu_8card.sh` share the default. Pin a version to disallow CPU recovery. On RoboTwin, `t3` selects the pre-#93 shader and `tex_lit` keeps legacy shader selection.
 
-LIBERO (including Plus and PRO) and RoboCasa reuse each T4 camera's RGB and depth at the same simulation step, time and resolution. RoboCasa counts idle simulation steps here. The ports rebuild sensor headers on every request and apply LIBERO-Plus noise after the cache. In renderer diagnostics, `captures` counts renders and `cache_hits` counts reused frames.
+Use `STEWARD_BENCH_RENDERER=t5` for strict rendering. The selected pipeline is recorded in `STEWARD_RENDER_PIPELINE`. T5 uses the T4 Ascend C transport and the same SAPIEN 3 renderer on RoboTwin. Use `t4` for the previous MuJoCo sampling policy.
+
+LIBERO (including Plus and PRO) and RoboCasa reuse each T4 camera's RGB and depth at the same simulation step, time and resolution. RoboCasa counts idle simulation steps here. The ports rebuild sensor headers on every request and apply LIBERO-Plus noise to raw sensor rows before converting back to top-row-first RGB. In renderer diagnostics, `captures` counts renders and `cache_hits` counts reused frames.
 
 For these ports, `STEWARD_T4_RGB_SSAA=2` adds a T4 render at twice the width and height on a cache miss. Each 2×2 block averages to one RGB pixel. The original resolution supplies depth, so object edges keep their center-ray distances. The default `1` uses one render per camera. Both modes return the requested dimensions.
+
+For VLABench auto prefers the in-process model even if a LIBERO interpreter is configured. A newer sidecar may reject meshes accepted by the simulator. An explicit `STEWARD_RENDER_SIDECAR` takes precedence. ALOHA and VLABench recover through dm_control. MolmoSpaces recovers through its own camera registry. Check `renderer_runtime` for partial T5 runs.
 
 MuJoCo T4 accepts external camera poses from ALOHA and MolmoSpaces both in process and through the sidecar. MolmoSpaces keeps the default free camera headlight when the port changes the view. T4Run can reuse one worker across sequential LIBERO, LIBERO-Plus, LIBERO-PRO, RoboCasa, MetaWorld, ALOHA, VLABench and MolmoSpaces episodes with matching worker settings. The RSI validation list remains limited to LIBERO, RoboCasa and RoboTwin.
 
@@ -77,3 +81,19 @@ The profiles in `steward/embodiments/generated/` are generated from each benchma
 - `metaworld-sawyer`: MetaWorld moves the hand by translation only (mocap). `tools/metaworld_planar_profile.py` gives the planar arm a pivot at the centre of the hand's box, a reach out to the largest circle inside the box, the box's lifts, and wrist angles 0 only; the root body and the cameras on it move with the pivot (the root sits at `-pivot` in the pivot frame).
 
 `MEASURED.md` lists what the smoke checks and episodes with Steward reported.
+
+T5 selects in-process MolmoSpaces rendering with `MS_T4_RGB=adaptive`. Translucent coverage on center rays selects three or four samples. The three-sample path reuses center geometry. The four-sample path uses the `msaa4` foreground pattern. Both retain center depth and shade one opaque background sample behind glass. Sample counts can vary across frames as the scene changes. Update the client and worker together.
+
+T5 Gouraud selects RGB sampling per camera and retains the original depth and geometry ID samples. LIBERO and LIBERO-Pro object suites use two samples for agentview. LIBERO-Plus retains its existing path. VLABench adjusts only forward. Painting uses three samples including the center, mahjong and flower insertion use four rotated samples, and chemistry tube and toy selection use a light four-neighbor filter at native resolution. RoboCasa msaa4 evaluates lighting and texture at pixel centers. Close views of overlapping translucent surfaces use separate back and front composites. Color remains approximate. Update the client and worker together.
+
+MetaWorld and ALOHA limit T5 shadow maps to 2048 pixels per side. Other ports keep the 4096 limit. Cameras without shadow passes submit paired geometry for three or four RGB samples. RoboCasa reuses the first color sample for depth only when the offsets match and no visible surface disables depth writes. Update the client, worker and rasterizer together.
+
+The RoboCasa and MolmoSpaces GL8 paths can reuse transformed vertices in a batch with matching poses and camera extrinsics. Each sample still runs projection and depth testing. MolmoSpaces uses separate shadow and color sample buffers. Deploy the worker and rasterizer together.
+
+MolmoSpaces registry cameras request room shadows with T5 Gouraud. Deploy the port and worker together. Directional shadows start at the light and use both faces. The additive pass counts opaque triangles with matching ordered local vertices, material and current transform across meshes. Triangles without a material stay grouped by geom. Transparent shells approximate two blends per coincident draw and receive light once. Shadow sampling and bias approximate OpenGL. These color adjustments preserve depth and instance IDs.
+
+MetaWorld T5 with GL8 exports a planar texture for wide mesh triangles spanning opposite cube faces when all six faces share an image. This approximates per-pixel cube projection at 1024². Use matching port, sidecar and worker versions. Other ports retain their existing projection.
+
+VLABench first uses standard initialization. Only insert_flower with an isolated mjWARN_BADQACC during initialization retries both resets with RK4. The configured integrator resumes before control. Report these episodes separately using warmup_recovered=true and official_comparable=false, including native runs. Further failures propagate.
+
+For VLABench, select `t5` and `STEWARD_RENDER_SIDECAR=0` to render the live model. With MuJoCo 3.2.2 the in-process T5 exporter keeps the previous opaque 2D binding for cube-textured meshes with explicit UVs. A missing or ambiguous binding leaves the material unchanged. Only the export copy is edited.

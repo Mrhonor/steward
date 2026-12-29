@@ -165,3 +165,65 @@ def _plane_axis(model, g, axis, size):
         half = 6.0  # mj_dump.geom_mesh plane_half
     lines = lines[np.abs(lines) < half * (1 - 1e-12)]
     return np.r_[0., .5 + .5 * lines / half, 1.]
+
+
+def _bake_cross_faces(tex, resolution=1024):
+    """Flatten broad mesh triangles spanning opposite cube faces without changing geometry."""
+    ids = np.flatnonzero(tex["tri_mode"] == 2)
+    if not len(ids):
+        return
+    directions = tex["tri_dir"][ids]
+    normals = np.cross(directions[:, 1] - directions[:, 0], directions[:, 2] - directions[:, 0])
+    axes = np.argmax(np.abs(normals), axis=1)
+    meta = json.loads(str(tex["tex_meta"]))
+    groups = meta["textures"]
+    for axis in range(3):
+        other = [i for i in range(3) if i != axis]
+        span = directions[:, :, other]
+        radius = np.max(np.abs(directions[:, :, axis]), axis=1)[:, None]
+        crosses = (span.min(1) < -radius).all(1) & (span.max(1) > radius).all(1)
+        planes = {}
+        for i in np.flatnonzero(crosses & (axes == axis) & (normals[:, axis] != 0)):
+            source = int(tex["tri_tex"][ids[i]])
+            if source < 0 or len(set(groups[source]["slots"])) != 1:
+                continue
+            normal = normals[i].astype(float) / normals[i, axis]
+            offset = normal @ directions[i, 0]
+            key = (source, *np.round(normal[other], 6), round(offset, 7))
+            planes.setdefault(key, []).append(i)
+        for (source, a, b, c), rows in planes.items():
+            uv = span[rows]
+            lo, hi = uv.min((0, 1)), uv.max((0, 1))
+            scale = (hi - lo) * 1.02
+            origin = (lo + hi - scale) / 2
+            slot = groups[source]["slots"][0]
+            pixels = tex[f"tex_{slot}"]
+            image = _cube_plane(pixels, axis, other, origin, scale, (a, b, c), resolution)
+            target = ids[rows]
+            tex["tri_mode"][target] = 1
+            tex["tri_uv"][target] = (uv - origin) / scale
+            tex["tri_tex"][target] = len(groups)
+            tex[f"tex_{meta['n_images']}"] = image
+            groups.append(dict(type="2d", slots=[meta["n_images"]], h=resolution, w=resolution))
+            meta["n_images"] += 1
+    tex["tex_meta"] = np.asarray(json.dumps(meta))
+
+
+def _cube_plane(pixels, axis, other, origin, scale, plane, size):
+    """Evaluate the OpenGL cube face and coordinates at planar texel centers."""
+    a, b, c = plane
+    grid = (np.arange(size, dtype=np.float32) + .5) / size
+    x = origin[0] + grid[None, :] * scale[0]
+    y = origin[1] + grid[:, None] * scale[1]
+    v = [None] * 3
+    v[axis], v[other[0]], v[other[1]] = c - a*x - b*y, x, y
+    x, y, z = v
+    ax, ay, az = np.abs(x), np.abs(y), np.abs(z)
+    major = np.maximum(np.maximum(ax, ay), az)
+    u = np.where(ax == major, np.where(x >= 0, -z, z),
+                 np.where(ay == major, x, np.where(z >= 0, x, -x)))
+    v = np.where((ay == major) & (ax != major), np.where(y >= 0, z, -z), -y)
+    factor = .5 / np.maximum(major, 1.e-12)
+    sx = np.clip((.5 + u * factor) * pixels.shape[1], 0, pixels.shape[1] - 1).astype(np.int32)
+    sy = np.clip((.5 + v * factor) * pixels.shape[0], 0, pixels.shape[0] - 1).astype(np.int32)
+    return pixels[sy, sx]

@@ -16,7 +16,8 @@ PORTS = ROOT / "benchmarks/robot_ports"
 
 @pytest.mark.parametrize(("group", "expected"), [
     ("libero", "t4"), ("libero-plus", "t4"), ("libero_pro", "t4"), ("robocasa", "t4"),
-    ("metaworld", "t4"), ("robotwin", "t4"), ("calvin", "native"),
+    ("metaworld", "t4"), ("aloha", "t4"), ("vlabench", "t4"), ("molmospaces", "t4"),
+    ("robotwin", "t4"), ("calvin", "native"),
 ])
 def test_port_auto_matches_launcher(monkeypatch, tmp_path, group, expected):
     monkeypatch.syspath_prepend(str(PORTS))
@@ -39,7 +40,7 @@ def test_port_auto_matches_launcher(monkeypatch, tmp_path, group, expected):
 
 
 @pytest.mark.parametrize(("version", "expected"), [
-    ("t2", "npu_tex"), ("t3", "t3_pre93"), ("t4", "t4"), ("tex_lit", "tex_lit"), ("native", "native"),
+    ("t2", "npu_tex"), ("t3", "t3_pre93"), ("t4", "t4"), ("t5", "t4"), ("tex_lit", "tex_lit"), ("native", "native"),
 ])
 def test_direct_pins_clear_inherited_recovery(monkeypatch, version, expected):
     monkeypatch.syspath_prepend(str(PORTS))
@@ -50,6 +51,7 @@ def test_direct_pins_clear_inherited_recovery(monkeypatch, version, expected):
         rf.configure_port("robotwin")
         assert os.environ["STEWARD_BENCH_RENDERER"] == expected
         assert "STEWARD_RENDER_FALLBACK" not in os.environ
+        assert os.environ["STEWARD_RENDER_PIPELINE"] == version
 
 
 def test_direct_missing_device_warns_and_uses_native(monkeypatch):

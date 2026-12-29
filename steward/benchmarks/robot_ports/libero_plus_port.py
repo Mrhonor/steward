@@ -77,6 +77,10 @@ def _task_meta(benchmark_mod, suite: str, task_name: str) -> dict:
 class LiberoPlusPort(lb.LiberoPort):
     """Reuses ``LiberoPort``'s sensor, imaging, OSC_POSE command translation and clock stepping on LIBERO-Plus."""
 
+    def t4_camera_sampling(self):
+        """Retain the original LIBERO-Plus image before visual perturbations."""
+        return {}
+
     def __init__(self, suite: str, task_id: int, init: int, out: str, max_steps: int, frame_dt: float):  # noqa: D107
         import mujoco
         from libero.libero import benchmark, get_libero_path
@@ -173,7 +177,11 @@ class LiberoPlusPort(lb.LiberoPort):
         if self.renderer is not None and self.noise != 0 and cam == "agentview":
             from PIL import Image
             from libero.libero.envs import env_wrapper as ew
-            pil_image = Image.fromarray(rgb)
+            from robosuite import macros
+
+            # The official wrapper corrupts the raw sensor image before conversion to top-row-first RGB.
+            flip = rf.t5_enabled() and macros.IMAGE_CONVENTION == "opengl"
+            pil_image = Image.fromarray(rgb[::-1] if flip else rgb)
             n = self.noise
             if n <= 10:
                 corrupted = ew.motion_blur(pil_image, severity=n)
@@ -186,8 +194,9 @@ class LiberoPlusPort(lb.LiberoPort):
             elif n <= 50:
                 corrupted = ew.glass_blur(pil_image, severity=n - 40)
             else:
-                corrupted = rgb
-            rgb = np.ascontiguousarray(np.asarray(corrupted, dtype=np.uint8))
+                return rgb, depth
+            pixels = np.asarray(corrupted, dtype=np.uint8)
+            rgb = np.ascontiguousarray(pixels[::-1] if flip else pixels)
         return rgb, depth
 
     def _dump(self) -> None:

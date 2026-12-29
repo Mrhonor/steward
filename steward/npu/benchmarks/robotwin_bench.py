@@ -554,7 +554,7 @@ def summarize_concurrency(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Cross-machine RoboTwin 2.0 simulation & rendering benchmark")
     parser.add_argument("--robotwin-root", required=True, help="Path to RoboTwin 2.0 checkout")
-    parser.add_argument("--renderer", required=True, choices=["native", "t2", "t3", "t4", "native_rt", "native_raster", "npu_tex", "tex_lit"])
+    parser.add_argument("--renderer", required=True, choices=["native", "t2", "t3", "t4", "t5", "native_rt", "native_raster", "npu_tex", "tex_lit"])
     parser.add_argument("--tasks", nargs="+", default=["place_empty_cup", "handover_block", "blocks_ranking_rgb"])
     parser.add_argument("--seed", type=int, default=100000)
     parser.add_argument("--task-config", default="demo_clean")
@@ -574,8 +574,8 @@ def main() -> None:
     parser.add_argument("--out", required=True, help="Output JSON report path")
     args = parser.parse_args()
     requested = args.renderer
-    args.renderer = {"native": "native_raster", "t2": "npu_tex", "t3": "t3_pre93"}.get(requested, requested)
-    if requested in ("native", "t2", "t3", "t4"):
+    args.renderer = {"native": "native_raster", "t2": "npu_tex", "t3": "t3_pre93", "t5": "t4"}.get(requested, requested)
+    if requested in ("native", "t2", "t3", "t4", "t5"):
         args.no_shadows = True
 
     # Resolve user paths BEFORE any chdir(robotwin_root)

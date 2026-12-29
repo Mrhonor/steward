@@ -8,8 +8,11 @@ import sys
 import warnings
 from pathlib import Path
 
-VERSIONS = ("auto", "native", "cpu", "t2", "t3", "t4")
-AUTO_PORTS = frozenset({"libero", "libero_plus", "libero_pro", "robocasa", "metaworld", "robotwin"})
+VERSIONS = ("auto", "native", "cpu", "t2", "t3", "t4", "t5")
+MUJOCO_PORTS = frozenset({
+    "aloha", "libero", "libero_plus", "libero_pro", "metaworld", "molmospaces", "robocasa", "vlabench",
+})
+AUTO_PORTS = MUJOCO_PORTS | {"robotwin"}
 WORLD = "steward_bot"
 
 
@@ -22,15 +25,17 @@ def configure(group: str, requested: str, env: dict[str, str], repo: Path) -> st
     if mode == "auto":
         if group not in AUTO_PORTS and group != WORLD:
             if card:
-                warnings.warn(f"{group}: no automatic T4 path, using native rendering", RuntimeWarning)
+                warnings.warn(f"{group}: no automatic NPU path, using native rendering", RuntimeWarning)
             mode = "native"
         elif card.isdecimal():
-            mode = "t4"
+            mode = "t4" if group == WORLD else "t5"
             env["STEWARD_RENDER_FALLBACK"] = "cpu"
         else:
-            warnings.warn(f"{group}: T4 needs NPU_DEVICE, using native rendering", RuntimeWarning)
+            warnings.warn(f"{group}: NPU rendering needs NPU_DEVICE, using native rendering", RuntimeWarning)
             mode = "native"
-    if mode in ("t2", "t3", "t4"):
+    if mode == "t5" and group not in AUTO_PORTS:
+        raise ValueError(f"No T5 renderer for {group}")
+    if mode in ("t2", "t3", "t4", "t5"):
         if not card.isdecimal():
             raise ValueError(f"{mode} requires NPU_DEVICE set to one physical card")
         env.update(NPU_DEVICE=card, ASCEND_RT_VISIBLE_DEVICES=card)
@@ -42,7 +47,15 @@ def configure(group: str, requested: str, env: dict[str, str], repo: Path) -> st
                 env[key] = os.pathsep.join(dict.fromkeys([src, *filter(None, previous.split(os.pathsep))]))
         if mode == "t3" and group != "robotwin":
             env["STEWARD_TEX_LIT_DEVICE"] = "npu:0"
-        if mode == "t4":
+        if mode == "t5":
+            # T5 shares the Ascend C transport with T4. Only the port owns camera policy.
+            if group in {"vlabench", "molmospaces", "robocasa"}:
+                env.setdefault("STEWARD_RENDER_SIDECAR", "0")
+            if group == "robocasa":
+                env.update(RC_T4_RGB="msaa4", RC_T4_DEPTH_SAMPLE="mesa4")
+            elif group == "molmospaces":
+                env["MS_T4_RGB"] = "adaptive"
+        if mode in ("t4", "t5"):
             env["STEWARD_NPU_PBR_BACKEND"] = "ascendc"
     if mode == "cpu" or env.get("STEWARD_RENDER_FALLBACK"):
         if group == "robotwin":
@@ -57,8 +70,8 @@ def configure(group: str, requested: str, env: dict[str, str], repo: Path) -> st
             env.update(MUJOCO_GL="osmesa", PYOPENGL_PLATFORM="osmesa", LIBGL_ALWAYS_SOFTWARE="1")
         else:
             raise ValueError(f"No verified CPU renderer for {group}")
-    name = {"cpu": "native", "t2": "npu_tex", "t3": "t3_pre93" if group == "robotwin" else "tex_lit"}.get(mode, mode)
-    env.update(STEWARD_BENCH_RENDERER=name, STEWARD_RENDER_REQUESTED=requested)
+    name = {"t5": "t4", "cpu": "native", "t2": "npu_tex", "t3": "t3_pre93" if group == "robotwin" else "tex_lit"}.get(mode, mode)
+    env.update(STEWARD_RENDER_PIPELINE=mode, STEWARD_BENCH_RENDERER=name, STEWARD_RENDER_REQUESTED=requested)
     if group == WORLD:
         if mode == "t3":
             raise ValueError("World needs instance IDs. T3 supports RGB-D replay only")

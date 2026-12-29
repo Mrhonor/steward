@@ -133,6 +133,13 @@ class LiberoPort:
             self._frame()
         self._dump()
 
+    def t4_camera_sampling(self):
+        """Use two color samples for the object suite's external camera."""
+        suite = getattr(self, "suite", "")
+        if suite == "libero_object" or suite.startswith("libero_object_"):
+            return {"agentview": 2}
+        return {}
+
     def _check_profile_cameras(self) -> None:
         """The body profile ($STEWARD_PROFILE_PATH) fixes the world camera ``agentview`` to the root at its pose in one
         LIBERO arena; refuse an episode whose arena puts it elsewhere (> 1 mm) instead of serving wrong extrinsics."""

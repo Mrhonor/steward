@@ -37,6 +37,89 @@ def _attach(name, cache):
     return block
 
 
+def _color_view(view, message, *, room_msaa4=False):
+    """Keep the depth sample on the output grid when supersampling color."""
+    if not message.get("supersample_rgb"):
+        return view, message
+    if message.get("rgb_depth_sample") is None and not room_msaa4:
+        raise ValueError("RGB supersampling requires independent depth")
+    from dataclasses import replace
+
+    high = replace(view, intrinsics=tuple(2 * x for x in view.intrinsics),
+                   height=2 * view.height, width=2 * view.width)
+    return high, dict(message, height=high.height, width=high.width, intrinsics=high.intrinsics)
+
+
+def _resolve_rgb(colors, high):
+    """Average four RGB samples using integer round-to-nearest without overflow."""
+    total = high[::2, ::2].astype(np.uint16)
+    total += high[1::2, ::2]
+    total += high[::2, 1::2]
+    total += high[1::2, 1::2]
+    colors[:] = (total + 2) // 4
+
+
+def _sample_view(view, sample):
+    """Move the principal point to evaluate one sample in top-down pixel coordinates."""
+    from dataclasses import replace
+
+    fx, fy, cx, cy = view.intrinsics
+    sx, sy = sample
+    if not (0 <= sx < 1 and 0 <= sy < 1):
+        raise ValueError("Sample must lie inside the pixel")
+    return replace(view, intrinsics=(fx, fy, cx + .5 - sx, cy + .5 - sy))
+
+
+def _mesa_views(view):
+    """Mesa four-sample pattern, ordered by sample ID."""
+    return tuple(_sample_view(view, p) for p in ((.375, .875), (.875, .625), (.125, .375), (.625, .125)))
+
+
+def _room_views(view, triangles, alpha):
+    """Use all four GL samples when the center image contains substantial translucent coverage."""
+    if alpha is not None:
+        hit = (triangles >= 0) & (triangles < len(alpha))
+        opacity = alpha[triangles.long().clamp(0, len(alpha) - 1)]
+        glass = hit & (opacity < .995)
+        # A tinted foreground is more sensitive to resampling than clear window glass.
+        tinted = glass & (opacity >= .15)
+        if bool((tinted.sum() * 64 >= hit.numel()) | (glass.sum() * 4 >= hit.numel())):
+            return _mesa_views(view)
+    return view, _sample_view(view, (1 / 6, 5 / 6)), _sample_view(view, (5 / 6, 1 / 6))
+
+
+def _opaque_sample(triangles, alpha):
+    """The first color sample also gives opaque depth if no hit disables depth writes."""
+    if alpha is None:
+        return True
+    hit = (triangles >= 0) & (triangles < len(alpha))
+    opacity = alpha[triangles.long().clamp(0, len(alpha) - 1)]
+    return not bool((hit & (opacity < .995)).any())
+
+
+def _opaque_depth(renderer, shader, poses, view, sample):
+    """Rasterize a separate RGB-pass depth sample, without shading a second time."""
+    from proxy2real_render.scene import Frame
+
+    camera = _sample_view(view, sample)
+    batch = renderer.prepare_views(Frame(0, poses, (camera,)))
+    alpha = shader.layers.alpha if shader.layers is not None else None
+    if alpha is None:
+        return renderer.render(batch, skip_color=True)[0]
+    # MuJoCo disables depth writes when blending transparent geoms.
+    faces = renderer.scene["Fg"]
+    try:
+        if renderer.reuse_vertices is True:
+            if shader.opaque_faces is None:
+                shader.opaque_faces = shader.shader.F.masked_fill((alpha < .995)[:, None], 0)
+            faces.copy_(shader.opaque_faces)
+        else:
+            faces.copy_(shader.shader.F.masked_fill((alpha < .995)[:, None], 0))
+        return renderer.render(batch, skip_color=True)[0]
+    finally:
+        faces.copy_(shader.shader.F)
+
+
 def memory_fraction():
     """Card memory fraction for the worker: ``STEWARD_NPU_TEX_MEMORY_FRACTION``, default 0.4."""
     fraction = float(os.environ.get("STEWARD_NPU_TEX_MEMORY_FRACTION", "0.4"))
@@ -161,7 +244,10 @@ def _serve(stdin, stdout, blocks, scenes, clear_scenes, vendor, budget, imported
                         from steward_npu.renderer_tex.mujoco_pbr import MujocoPBR
 
                         os.environ["STEWARD_NPU_PBR_BACKEND"] = "ascendc"
-                        shader = MujocoPBR(shim.geometry, shim.scene, vendor, message["shading"])
+                        shader = MujocoPBR(shim.geometry, shim.scene, vendor, message["shading"],
+                                           shadow_limit=message.get("shadow_limit", 4096),
+                                           room_shadows=message.get("room_shadows", False),
+                                           room_msaa4=message.get("room_msaa4", False))
                     gl8 = bool(message.get("gl8"))
                     if gl8 and (shader is None or message["shading"] != "gouraud"):
                         raise ValueError("GL8 requires T4 Gouraud shading")
@@ -179,7 +265,10 @@ def _serve(stdin, stdout, blocks, scenes, clear_scenes, vendor, budget, imported
                     torch.npu.synchronize()
                     scenes[message["key"]] = (renderer, code, shader, sites)
                 reply = {"ok": True, "timing": {"load_s": time.perf_counter() - begin, "worker_import_s": imported,
-                                               "worker_pid": os.getpid(), "resident_hit": resident}}
+                                               "worker_pid": os.getpid(), "resident_hit": resident},
+                         "shadow_limit": message.get("shadow_limit", 4096),
+                         "room_shadows": message.get("room_shadows", False),
+                         "room_msaa4": message.get("room_msaa4", False)}
             elif message["op"] == "render":
                 renderer, code, shader, sites = scenes[message["key"]]
                 height, width = int(message["height"]), int(message["width"])
@@ -188,9 +277,72 @@ def _serve(stdin, stdout, blocks, scenes, clear_scenes, vendor, budget, imported
                                   cull=float(message.get("cull", 1.0)), near=float(message["near"]))
                 poses = pose7_to_mat(np.asarray(message["poses"], np.float64), normalize=True)
                 with torch.no_grad():
-                    image = renderer.render(renderer.prepare_views(Frame(0, poses, (view,))),
-                                            skip_color=shader is not None)[0]
-                    rgb = shader.shade(renderer, image, poses, message) if shader is not None else image.rgb
+                    renderer.reuse_vertices = False
+                    renderer.vertex_hits = 0
+                    room_msaa4 = shader is not None and shader.room_msaa4
+                    center_msaa = message.get("center_msaa", False)
+                    if center_msaa and (center_msaa not in (2, 3, 4) or not message.get("msaa4") or
+                                        message.get("rgb_depth_sample") is not None or room_msaa4):
+                        raise ValueError("Camera sampling requires center depth without a room override")
+                    center_depth = room_msaa4 or bool(center_msaa)
+                    color_view, color_request = _color_view(view, message, room_msaa4=center_depth)
+                    sample = message.get("rgb_depth_sample")
+                    sky_mask = None
+                    msaa4 = message.get("msaa4", False)
+                    adaptive = message.get("adaptive_room", False)
+                    if adaptive and (not room_msaa4 or msaa4 or sample is not None):
+                        raise ValueError("Adaptive RGB requires center depth and a room shader")
+                    if room_msaa4 and not adaptive:
+                        shader.shadows.split = None
+                    multisample = msaa4 or adaptive
+                    if multisample:
+                        if shader is None or shader.layers is None or (sample is None and not center_depth) or color_view is view:
+                            raise ValueError("MSAA4 requires T4 Gouraud, supersampling and separate RGB depth")
+                        views = _mesa_views(view)
+                        if center_msaa == 2:
+                            views = (_sample_view(view, (.25, .75)), _sample_view(view, (.75, .25)))
+                        elif center_msaa == 3:
+                            views = (view, _sample_view(view, (1 / 6, 5 / 6)), _sample_view(view, (5 / 6, 1 / 6)))
+                        front_images = None
+                        if center_depth:
+                            renderer.reuse_vertices = bool(adaptive and renderer.gl8)
+                            # Preserve the center ray including translucent geometry, as in single-sample T4.
+                            if adaptive and renderer.gl8:
+                                from .mujoco_shadows import _RoomRaster
+
+                                if shader.shadows.split is None:
+                                    shader.shadows.split = _RoomRaster(renderer, poses)
+                                shader.shadows.split.update(renderer, poses)
+                                image = shader.shadows.split.render(renderer, poses, (view,))[0]
+                            else:
+                                image = renderer.render(renderer.prepare_views(Frame(0, poses, (view,))), skip_color=True)[0]
+                            if adaptive:
+                                views = _room_views(view, image.triangle_raw, shader.layers.alpha)
+                            opaque = None
+                        else:
+                            if tuple(sample) == (.375, .875) and not shader.shadows.casters:
+                                renderer.reuse_vertices = renderer.gl8
+                                front_images = shader.sample_images(renderer, poses, views)
+                            if front_images and _opaque_sample(front_images[0].triangle_raw, shader.layers.alpha):
+                                image = front_images[0]
+                            else:
+                                image = _opaque_depth(renderer, shader, poses, view, sample)
+                            opaque = (image, _sample_view(view, sample))
+                        center = (view, image) if adaptive or center_msaa == 3 else None
+                        rgb, triangles = shader.shade_samples(
+                            renderer, poses, views, message, opaque, center=center, front_images=front_images)
+                        if shader.skybox is not None:
+                            sky_mask = (triangles < 0) | (triangles >= shader.shader.num_tris)
+                    else:
+                        image = renderer.render(renderer.prepare_views(Frame(0, poses, (color_view,))),
+                                                skip_color=shader is not None)[0]
+                        rgb = shader.shade(renderer, image, poses, color_request) if shader is not None else image.rgb
+                    if sample is not None and not multisample:
+                        if shader is None or shader.layers is None:
+                            raise ValueError("RGB-pass depth requires T4 Gouraud")
+                        if shader.skybox is not None:
+                            sky_mask = (image.triangle_raw < 0) | (image.triangle_raw >= shader.shader.num_tris)
+                        image = _opaque_depth(renderer, shader, poses, view, sample)
                     triangle = image.triangle_raw.reshape(height, width).long()
                     index = torch.clamp(triangle, max=code.shape[0] - 1)
                     ids = code[index]  # (H, W, 2) objid, objtype
@@ -198,11 +350,10 @@ def _serve(stdin, stdout, blocks, scenes, clear_scenes, vendor, budget, imported
                     far = float(message["far"])
                     background = clear_depth(message["near"], far) if shader is not None else far
                     depth = torch.where(ids[..., 1] == -1, torch.full_like(depth, background), depth)
-                    sky_mask = None
                     if (sites is None) != (message.get("site_poses") is None):
                         raise ValueError("MuJoCo depth site pack and poses must be supplied together")
-                    if sites is not None:
-                        if shader.skybox is not None:
+                    if sites is not None and sample is None:
+                        if shader.skybox is not None and not multisample:
                             sky_mask = ids[..., 1] == -1
                         depth, ids = sites.apply(view, message["site_poses"], depth, ids, far)
                     renderer.synchronize()
@@ -210,14 +361,29 @@ def _serve(stdin, stdout, blocks, scenes, clear_scenes, vendor, budget, imported
                     block = _attach(message["shm"], blocks)
                     pixels = height * width
                     colors = np.ndarray((height, width, 3), np.uint8, block.buf, 0)
-                    torch.from_numpy(colors).copy_(rgb.reshape(height, width, 3))
+                    output = colors
+                    if color_view is not view:
+                        shape = (len(views), height, width, 3) if multisample else (
+                            color_view.height, color_view.width, 3)
+                        colors = np.empty(shape, np.uint8)
+                    torch.from_numpy(colors).copy_(rgb.reshape(colors.shape))
                     torch.from_numpy(np.ndarray((height, width), np.float32, block.buf, pixels * 3)).copy_(depth)
                     segmentation = np.ndarray((height, width, 2), np.int32, block.buf, pixels * 7)
                     torch.from_numpy(segmentation).copy_(ids)
-                    if shader is not None and shader.skybox is not None:
-                        misses = segmentation[..., 1] == -1 if sky_mask is None else sky_mask.cpu().numpy()
+                    if multisample:
+                        samples = colors
+                        if sky_mask is not None:
+                            for frame, mask, eye in zip(samples, sky_mask.cpu().numpy(), views, strict=True):
+                                paint_sky(frame, mask, shader.skybox, eye.intrinsics, message["world_from_camera"])
+                        count = len(samples)
+                        output[:] = (samples.sum(axis=0, dtype=np.uint16) + count // 2) // count
+                    elif shader is not None and shader.skybox is not None:
+                        misses = (segmentation[..., 1] == -1 if sky_mask is None
+                                  else sky_mask.reshape(colors.shape[:2]).cpu().numpy())
                         paint_sky(colors, misses, shader.skybox,
-                                  message["intrinsics"], message["world_from_camera"])
+                                  color_view.intrinsics, message["world_from_camera"])
+                    if output is not colors and not multisample:
+                        _resolve_rgb(output, colors)
                 readback_s = time.perf_counter() - begin - device_s
                 timing = dict(device_s=device_s, readback_s=readback_s, worker_s=time.perf_counter() - begin)
                 reply = {"ok": True, "timing": timing}
@@ -230,8 +396,14 @@ def _serve(stdin, stdout, blocks, scenes, clear_scenes, vendor, budget, imported
                                   coverage="gl8" if renderer.gl8 else "legacy",
                                   projection_retries=renderer.projection_retries + (
                                       sites.raster.projection_retries if sites is not None else 0),
-                                  color_passes=shader.passes, depth_site_pass=sites is not None,
+                                  color_passes=shader.passes, depth_site_pass=sites is not None and sample is None,
+                                  rgb_depth_sample=sample, supersample_rgb=color_view is not view, msaa4=msaa4,
+                                  adaptive_room=adaptive, rgb_samples=len(views) if multisample else 1,
                                   ascendc_batches=shader.shader.ascendc_batches)
+                    if renderer.reuse_vertices is True:
+                        timing["reuse"] = ["vertices_hit"] * renderer.vertex_hits
+                        if adaptive and shader.shadows.split is not None:
+                            timing["reuse"].extend(shader.shadows.split.hits)
                     reply.update(using_ascendc=True, mujoco_modulate=bool(flags & MUJOCO_MODULATE))
             else:
                 raise ValueError(f"Unknown request {message.get('op')!r}")

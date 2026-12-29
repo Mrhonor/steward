@@ -29,7 +29,7 @@ Environment variables (defaults in brackets):
   RT_CPU_SHADOWS         with RT_CPU_SHADER: 0 disables light shadow maps for faster CPU raster [1]
   RT_WARMUP_CAPTURE      1 = warm up one initial camera capture before serving HTTP [1]
   RT_SEED_INSTRUCTION    1 = seed Python random with task:key for reproducible instruction selection [1]
-  STEWARD_BENCH_RENDERER auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | t3_pre93 | torch_render | module:factory [auto]
+  STEWARD_BENCH_RENDERER auto | native | cpu | t2 | t3 | t4 | t5 | npu_tex | tex_lit | t3_pre93 | torch_render | module:factory [auto]
   RT_POST_NET_CKPT       optional RoboTwin post-net checkpoint for tex_lit (with ASCENDSIM_ROOT) [unset]
 
 Usage:
@@ -443,7 +443,7 @@ def _historical_renderer(scene, camera, *, mode, **kwargs):
 
 
 class Sapien3Cameras:
-    """Live SAPIEN 3 export for T2, historical T3, strict T4 and legacy tex_lit."""
+    """Live SAPIEN 3 export for T2, historical T3, strict T4/T5 and legacy tex_lit."""
 
     def __init__(self, env, ids: list[str], task: str, name: str, workdir: str, *, mode: str = "npu_tex"):
         rp_dir = os.path.dirname(os.path.abspath(__file__))
@@ -467,6 +467,7 @@ class Sapien3Cameras:
         self.captures = 0
         self.info = {
             "renderer": mode,
+            "pipeline": os.getenv("STEWARD_RENDER_PIPELINE", mode),
             "cameras": self.ids,
             "runtime": self._r.runtime,
             "entities": len(self._r.export.entities),
@@ -790,7 +791,7 @@ class RoboTwinPort(CalibratedCameras):
         self.cams = OfficialCameras(self.env, list(self.camera_ids))
         self.renderer_mode = "cpu"
         self.renderer_info = self.cams.info
-        self.renderer_info.update(requested="t4", fallback=type(exc).__name__, t4_captures=previous)
+        self.renderer_info.update(requested=os.getenv("STEWARD_RENDER_PIPELINE", "t4"), fallback=type(exc).__name__, t4_captures=previous)
         with open(os.path.join(self.out, "renderer.json"), "w", encoding="utf-8") as f:
             json.dump(self.renderer_info, f, indent=1, default=str)
 

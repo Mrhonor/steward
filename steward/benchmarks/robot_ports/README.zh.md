@@ -24,7 +24,11 @@
 
 ## 运行方式
 
-直接启动端口脚本和 `planar_bridge.py` 时默认使用 `STEWARD_BENCH_RENDERER=auto`。分配单张 `NPU_DEVICE` 后，LIBERO（含 Plus 和 PRO）、RoboCasa、MetaWorld 和 RoboTwin 优先 T4。遇到可恢复的渲染错误时告警并切换到 CPU。其余基准在自动模式下使用原生渲染。在 RoboTwin、ManiSkill3 或使用 MuJoCo 公共工厂的端口进程中设置 `STEWARD_BENCH_RENDERER=t4` 可请求 Ascend C 融合 PBR。CALVIN、ManiSkill2 和 SimplerEnv 会拒绝 T4。[评测与自进化入口](../../npu/validation/T4-GL8.md)、三个八卡配置与 `launch_npu_8card.sh` 使用同一默认策略。显式指定版本时禁止自动切换到 CPU。RoboTwin 的 `t3` 固定使用 #93 前的着色器，`tex_lit` 沿用历史选择逻辑。
+直接启动端口脚本和 `planar_bridge.py` 时默认使用 `STEWARD_BENCH_RENDERER=auto`。分配单张 `NPU_DEVICE` 后，LIBERO（含 Plus 和 PRO）、RoboCasa、MetaWorld、ALOHA、VLABench、MolmoSpaces 和 RoboTwin 优先 T5。遇到可恢复的渲染错误时告警并切换到 CPU。其余基准在自动模式下使用原生渲染。在 RoboTwin、ManiSkill3 或使用 MuJoCo 公共工厂的端口进程中设置 `STEWARD_BENCH_RENDERER=t4` 可请求 Ascend C 融合 PBR。CALVIN、ManiSkill2 和 SimplerEnv 会拒绝 T4。[评测与自进化入口](../../npu/validation/T4-GL8.md)、三个八卡配置与 `launch_npu_8card.sh` 使用同一默认策略。显式指定版本时禁止自动切换到 CPU。RoboTwin 的 `t3` 固定使用 #93 前的着色器，`tex_lit` 沿用历史选择逻辑。
+
+显式 `STEWARD_BENCH_RENDERER=t5` 禁止自动回退。`STEWARD_RENDER_PIPELINE` 记录所选管线。T5 使用 T4 的 Ascend C 通信协议，并在 RoboTwin 上沿用 SAPIEN 3 渲染实现。显式 `t4` 保留旧版 MuJoCo 采样策略。
+
+T5 在 LIBERO-Plus 的原始传感器方向施加噪声，再转换回顶行在前的图像。VLABench 自动模式优先直接使用进程内的 MuJoCo 模型，显式设置的独立渲染选项仍然有效。较新的独立渲染进程可能拒绝原生模拟器接受的网格。固定 T4 并继承了 `LB_SIDE_PY` 时可设置 `STEWARD_RENDER_SIDECAR=0`。ALOHA 和 VLABench 通过 dm_control 回退，MolmoSpaces 通过自身相机注册表回退。检查 `renderer_runtime` 可识别部分使用 T4 的局次。
 
 MuJoCo T4 在进程内和子进程中均支持 ALOHA 和 MolmoSpaces 的外部相机位姿。MolmoSpaces 切换视角后沿用默认自由相机的头灯方向。工作进程配置一致时，T4Run 可在串行运行的 LIBERO、LIBERO-Plus、LIBERO-PRO、RoboCasa、MetaWorld、ALOHA、VLABench 和 MolmoSpaces 任务间复用进程。RSI 验证清单仍只包含 LIBERO、RoboCasa 和 RoboTwin。
 
@@ -73,3 +77,19 @@ MLSPACES_ASSETS_DIR=/path/to/assets NLTK_DATA=/path/to/nltk_data \
 - `metaworld-sawyer`：MetaWorld 仅支持末端平移（mocap）。`tools/metaworld_planar_profile.py` 将平面枢轴设在工作盒中心，半径取盒内最大内切圆，高度取工作盒范围，腕角仅保留 0；根节点及其上的相机随枢轴一起平移（在枢轴坐标系中根节点位于 `-pivot`）。
 
 全部连通检查结果与 Steward 实测记录见 `MEASURED.md`。
+
+T5 以进程内方式运行 MolmoSpaces，自动将 `MS_T4_RGB` 设为 `adaptive`。该模式根据中心光线可见的半透明材质覆盖率选择三点或四点采样。三点路径复用中心几何，四点路径沿用 `msaa4` 的前景采样。两条路径都保留中心深度，在玻璃后只渲染一次不透明背景。场景变化可能使相邻帧采用不同的采样数。请同步更新客户端和工作进程。
+
+T5 Gouraud 按相机选择颜色采样，深度和几何 ID 保持原采样。LIBERO 和 LIBERO-Pro 的 object 系列仅对 agentview 采用双采样，LIBERO-Plus 保留原路径。VLABench 只对 forward 增强采样。绘画任务使用含中心点的三点采样，麻将和插花使用旋转四点采样，试管和玩具选择任务在原分辨率上进行轻量四邻域滤波。RoboCasa 的 msaa4 以像素中心计算光照和纹理，在多层半透明几何覆盖较大时，分别合成背面与正面。颜色仍为近似结果。请同时更新渲染客户端和工作进程。
+
+MetaWorld 和 ALOHA 的 T5 阴影贴图边长上限为 2048，其余端口保持 4096。无阴影的三点或四点颜色采样成对提交几何计算。RoboCasa 在首个颜色采样点与深度采样点重合且未命中禁用深度写入的透明面时复用深度。请同步更新客户端、工作进程和光栅化模块。
+
+RoboCasa 与 MolmoSpaces 的 GL8 路径在刚体姿态和相机外参一致时可复用同一批次的顶点变换，逐采样点重新投影和测试深度。MolmoSpaces 分开保留阴影和颜色采样的缓冲区。部署时请同时更新工作进程和光栅化模块。
+
+MolmoSpaces 注册相机使用 T5 Gouraud 时，请同步部署端口和工作进程。平行光阴影从光源近裁面开始，双面投射。对局部顶点及顺序、材质和当前位姿相同的不透明面，光照按跨网格重复次数累加。无材质的面只在同一几何体内计数。透明壳体按每次绘制混合两面近似计算，只计一次光照。阴影采样和偏移仍近似 OpenGL。颜色处理保留原有深度和对象编号。
+
+MetaWorld 的 T5 GL8 路径对横跨立方体相对面且六面共用一张图的宽三角形，导出 1024² 平面纹理，近似逐像素立方体投影。请同步部署端口、渲染子进程与工作进程。其他端口沿用原投影。
+
+VLABench 先按原流程初始化。仅当 insert_flower 在初始化阶段单独触发 mjWARN_BADQACC 时，才使用 RK4 重新执行两次完整重置。控制开始前恢复原积分器。恢复的场景（含原生渲染）标记为 warmup_recovered=true 和 official_comparable=false，须单列统计。再次失败时直接报错。
+
+VLABench 可指定 `t5` 和 `STEWARD_RENDER_SIDECAR=0` 来渲染当前模型。在 MuJoCo 3.2.2 上，进程内 T5 导出器为具有显式 UV 和立方体纹理的网格沿用此前不透明物体绑定的二维纹理。找不到绑定或同一材质对应多个绑定时保留原材质。改动只作用于导出副本。

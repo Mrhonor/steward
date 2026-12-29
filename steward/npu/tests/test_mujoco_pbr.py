@@ -139,7 +139,7 @@ def test_shadow_light_isolation_and_restoration_after_draw_failure():
                              mat_f=torch.ones(1, 24), num_tris=1)
     lamp = _spot(castshadow=True, directional=True, ambient=[.25] * 3)
     settings = dict(quality=dict(shadowsize=8), stat=dict(extent=1.), headlight=dict(active=True),
-                    lights=[lamp, lamp], map=dict(shadowclip=1.))
+                    lights=[lamp, lamp], map=dict(shadowclip=1., znear=.01))
     effect = ShadowPasses(shader, settings)
     effect.maps = [torch.ones(8, 8) * 100, torch.ones(8, 8)]
     image = SimpleNamespace(depth_raw_bits=torch.ones(1, 1).view(torch.int32),
@@ -188,3 +188,252 @@ def test_shadow_cache_tracks_pose_changes_and_owns_each_light_map(monkeypatch):
     poses[0, 0, 3] += .01
     effect.update(renderer, poses)
     assert [d[0, 0].item() for d in effect.maps] == [3, 4]
+
+
+def test_repeated_faces_require_identical_winding_and_geom():
+    from steward_npu.renderer_tex.mujoco_shadows import _face_counts
+
+    vertices = np.array([[0, 1, 2], [0, 2, 1], [0, 1, 2], [0, 1, 2]])
+    np.testing.assert_array_equal(_face_counts(vertices, np.array([3, 3, 3, 4])), [2, 1, 2, 1])
+
+
+def test_directional_frustum_starts_at_light_and_bias_only_covers_nearby_depth():
+    from steward_npu.renderer_tex.mujoco_shadows import shadow_camera, visible
+
+    settings = dict(stat=dict(extent=2.), map=dict(znear=.01, shadowclip=1.))
+    matrix, _, near = shadow_camera(_spot(directional=True), settings, 64)
+    assert near == pytest.approx(100.02)
+    assert np.isfinite(matrix).all()
+    surface = torch.ones(8, 8)
+    depths = torch.tensor([[.9, 1.002, 1.1]])
+    rays = (1., 1., 1.5, .5)
+    mask = visible(depths, np.eye(4), rays, np.eye(4), 1., surface, 1., near=.95, bias=.005)
+    assert mask.tolist() == [[True, True, False]]
+
+
+def test_directional_shadow_clips_occluders_and_receivers_without_room_bias(monkeypatch):
+    import sys
+    from steward_npu.renderer_tex.mujoco_shadows import ShadowPasses
+
+    monkeypatch.setitem(sys.modules, "proxy2real_render.scene",
+                        SimpleNamespace(CameraView=lambda *a, **kw: kw, Frame=lambda *args: args))
+    lamp = _spot(castshadow=True, directional=True)
+    settings = dict(quality=dict(shadowsize=8), stat=dict(extent=2.), headlight=dict(active=False),
+                    lights=[lamp], map=dict(shadowclip=1., znear=.01))
+    shader = SimpleNamespace(dev="cpu", lights_tensor=torch.ones(1, 24), ambient4=torch.ones(4),
+                             mat_f=torch.ones(1, 24), num_tris=1)
+    effect = ShadowPasses(shader, settings)
+
+    def shadow(frame):
+        assert frame[2][0]["near"] == pytest.approx(100.02)
+        return SimpleNamespace(depth_raw_bits=torch.full((8, 8), 99.).view(torch.int32))
+
+    renderer = SimpleNamespace(prepare_views=lambda frame: frame, render_shadow=shadow)
+    effect.update(renderer, np.eye(4)[None])
+    image = SimpleNamespace(depth_raw_bits=torch.tensor([[100., 100.03]]).view(torch.int32),
+                            triangle_raw=torch.zeros((1, 2), dtype=torch.int32))
+    view = effect.casters[0][2]
+    rgb = effect.apply(image, view, (500., 500., 1., .5), lambda: torch.full((1, 2, 3), 10), [])
+    assert rgb.tolist() == [[[20, 20, 20], [10, 10, 10]]]
+
+
+def test_room_counts_affect_only_the_additive_pass(tmp_path):
+    from steward_npu.renderer_tex.mujoco_shadows import ShadowPasses
+
+    shader = SimpleNamespace(dev="cpu", lights_tensor=torch.ones(2, 24), ambient4=torch.ones(4),
+                             mat_f=torch.ones(3, 24), num_tris=3)
+    lamp = _spot(castshadow=True, directional=True)
+    settings = dict(quality=dict(shadowsize=64), stat=dict(extent=1.), headlight=dict(active=True),
+                    lights=[lamp], map=dict(shadowclip=1., znear=.001))
+    pack = tmp_path / "faces.npz"
+    np.savez(pack, F=[[0, 1, 2], [0, 1, 2], [0, 1, 3]], tri_geom=[0, 0, 0])
+    effect = ShadowPasses(shader, settings, room_geometry=pack)
+    effect.maps = [torch.zeros(64, 64)]
+    image = SimpleNamespace(depth_raw_bits=torch.ones(1, 2).view(torch.int32),
+                            triangle_raw=torch.tensor([[0, 2]]))
+    rgb = effect.apply(image, np.eye(4), (1., 1., 1., .5), lambda: torch.full((1, 2, 3), 10), [])
+    assert rgb.tolist() == [[[30, 30, 30], [20, 20, 20]]]
+
+
+def _room_triangles(material, alpha):
+    from steward_npu.renderer_tex.mujoco_shadows import _RoomDraws
+
+    n = len(material)
+    vertices = np.tile(np.eye(3), (n, 1))
+    vertices[3, 1] = -2e-10
+    pack = dict(V=vertices, F=np.arange(3 * n).reshape(n, 3),
+                tri_geom=np.arange(n), tri_obj=np.arange(n))
+    if n > 2:
+        pack["F"][2] = pack["F"][2, ::-1]
+    return _RoomDraws(pack, np.array(material), np.array(alpha, np.float32))
+
+
+def test_room_light_counts_track_pose_material_and_winding():
+    draws = _room_triangles([8, 8, 8, 9, -1, -1], [1.] * 6)
+    poses = np.tile(np.eye(4), (6, 1, 1))
+    poses[1, 1, 3] = -0.
+    light, opacity = draws.weights(poses)
+    np.testing.assert_array_equal(light, [2, 2, 1, 1, 1, 1])
+    np.testing.assert_array_equal(opacity, np.ones(6))
+    poses[:, 0, 3] += .5
+    assert draws.weights(poses) is None
+    poses[1, 0, 3] += .001
+    np.testing.assert_array_equal(draws.weights(poses)[0], np.ones(6))
+    poses[1] = poses[0]
+    np.testing.assert_array_equal(draws.weights(poses)[0], light)
+
+
+def test_room_shells_blend_both_sides_without_multiplying_light():
+    draws = _room_triangles([2, 2, 3], [.1, .1, .5])
+    light, opacity = draws.weights(np.tile(np.eye(4), (3, 1, 1)))
+    np.testing.assert_array_equal(light, np.ones(3))
+    np.testing.assert_allclose(opacity, [1 - .9 ** 4, 1 - .9 ** 4, .75], atol=1e-6)
+
+
+def test_room_blend_changes_only_foreground_opacity():
+    from steward_npu.renderer_tex.mujoco_layers import MujocoLayers
+
+    layer = SimpleNamespace(alpha=torch.tensor([.5, 1.]), reflector=None, shader=SimpleNamespace(num_tris=2))
+    rgb = torch.full((1, 3, 3), 100, dtype=torch.uint8)
+    triangle = torch.tensor([[0, 1, -1]])
+    masks = []
+
+    def draw(camera, drop, reflected):
+        masks.append(drop.tolist())
+        return torch.zeros_like(rgb)
+
+    args = (layer, rgb, triangle, None, None, draw)
+    weighted = MujocoLayers.compose(*args, opacity_override=torch.tensor([.75, 1.]))
+    regular = MujocoLayers.compose(*args)
+    assert weighted[0, :, 0].tolist() == [75, 100, 100]
+    assert regular[0, :, 0].tolist() == [50, 100, 100]
+    assert masks == [[True, False]] * 2
+
+
+def test_coplanar_cube_triangles_share_a_projection_without_changing_other_faces():
+    from steward_npu.renderer_tex.mujoco_gl import _bake_cross_faces
+
+    a, b, c, d = [[x, y, .25] for x, y in [(-1, -1), (-1, 1), (1, 1), (1, -1)]]
+    cross = [a, b, c]
+    directions = np.array([cross, [a, c, d], cross, cross, [a, b, [0, 0, .25]], [a, a, a]])
+    groups = [{"slots": [0]*6}, {"slots": list(range(6))}]
+    tex = dict(tri_dir=directions.copy(), tri_mode=np.full(6, 2), tri_tex=np.array([0, 0, -1, 1, 0, 0]),
+               tri_uv=np.zeros((6, 3, 2)), tex_0=np.arange(16).reshape(4, 4),
+               tex_meta=json.dumps(dict(textures=groups, n_images=6)))
+    _bake_cross_faces(tex, resolution=16)
+    np.testing.assert_array_equal(tex["tri_mode"], [1, 1, 2, 2, 2, 2])
+    np.testing.assert_array_equal(tex["tri_tex"], [2, 2, -1, 1, 0, 0])
+    np.testing.assert_array_equal(tex["tri_dir"], directions)
+    np.testing.assert_array_equal(tex["tri_uv"][0, [0, 2]], tex["tri_uv"][1, :2])
+    assert json.loads(str(tex["tex_meta"]))["n_images"] == 7
+    assert tex["tex_6"].shape == (16, 16)
+    _bake_cross_faces(tex, resolution=16)
+    assert "tex_7" not in tex
+
+
+def test_cube_plane_samples_the_dominant_face_per_pixel():
+    from steward_npu.renderer_tex.mujoco_gl import _cube_plane
+
+    pixels = np.arange(16).reshape(4, 4)
+    result = _cube_plane(pixels, 2, [0, 1], [-1.5]*2, [3.]*2, (0., 0., .75), 3)
+    np.testing.assert_array_equal(result[1], [11, 10, 8])
+    np.testing.assert_array_equal(result[:, 1], [2, 10, 14])
+
+
+def test_shell_opacity_matches_two_blends_and_leaves_source_unchanged():
+    from steward_npu.renderer_tex.mujoco_pbr import _shell_opacity
+
+    alpha = torch.tensor([0., .5, .75, .8, 1.])
+    before = alpha.clone()
+    blended = torch.lerp(torch.lerp(torch.ones_like(alpha), torch.zeros_like(alpha), alpha),
+                         torch.zeros_like(alpha), alpha)
+    torch.testing.assert_close(1. - _shell_opacity(alpha), blended)
+    torch.testing.assert_close(alpha, before)
+
+
+def test_room_msaa_keeps_directional_clip_plane_and_footprint():
+    from steward_npu.renderer_tex.mujoco_shadows import shadow_camera
+
+    settings = dict(stat=dict(extent=2.), map=dict(znear=.01, shadowclip=1.))
+    light = _spot(directional=True)
+    before, f0, z0 = shadow_camera(light, settings, 64)
+    after, f1, z1 = shadow_camera(light, settings, 64, room_msaa4=True)
+    assert f1 > f0
+    assert f1 / (z1 - .02) == pytest.approx(f0 / (z0 - .02))
+    np.testing.assert_allclose(before[:3, 3] + z0 * before[:3, 2],
+                               after[:3, 3] + z1 * after[:3, 2], atol=1e-6)
+
+
+def test_shadow_batch_projects_each_sample_from_its_own_principal_point():
+    from steward_npu.renderer_tex.mujoco_shadows import visible
+
+    z = torch.ones(4, 3, 5)
+    rays = tuple((1., 1., 2.5 + a, 1.5 + b) for a, b in ((.125, -.375), (-.375, -.125),
+                                                         (.375, .125), (-.125, .375)))
+    shadow = torch.ones(10, 10)
+    shadow[::2, 1::2] = .2
+    args = (np.eye(4), 1., shadow, 1.)
+    actual = visible(z, np.eye(4), rays, *args)
+    expected = torch.stack([visible(d, np.eye(4), r, *args) for d, r in zip(z, rays, strict=True)])
+    assert torch.equal(actual, expected)
+    assert not torch.equal(expected[0], expected[1])
+
+
+def test_room_glass_fill_only_affects_clear_panes_facing_the_exterior():
+    from steward_npu.renderer_tex.mujoco_layers import MujocoLayers
+
+    layer = SimpleNamespace(alpha=torch.tensor([.1, .5]), reflector=None, shader=SimpleNamespace(num_tris=2))
+    rgb = torch.full((1, 4, 3), 100, dtype=torch.uint8)
+    ids = torch.tensor([[0, 0, 1, -1]])
+
+    def draw(camera, drop, reflected):
+        return torch.zeros_like(rgb), torch.tensor([[True, False, True, True]])
+
+    out = MujocoLayers.compose(layer, rgb, ids, None, None, draw, room_msaa4=True)
+    assert out[0, :, 0].tolist() == [21, 10, 50, 100]
+
+
+def test_adaptive_room_reuses_center_except_for_translucent_coverage():
+    from dataclasses import dataclass
+    from steward_npu.renderer_tex.worker import _mesa_views, _room_views
+
+    @dataclass(frozen=True)
+    class View:
+        intrinsics: tuple = (110., 140., 13., 11.)
+
+    view = View()
+    alpha = torch.tensor([.1, .5, 1.])
+    ids = torch.full((20, 20), -1)
+    ids[0] = 3
+    for material in (None, alpha):
+        taps = _room_views(view, ids, material)
+        assert len(taps) == 3 and taps[0] is view
+        np.testing.assert_allclose(np.mean([v.intrinsics for v in taps], axis=0), view.intrinsics)
+    ids[1, 0] = 1
+    assert len(_room_views(view, ids, alpha)) == 3
+    ids[1, :7] = 1
+    assert _room_views(view, ids, alpha) == _mesa_views(view)
+    ids[1] = 0
+    assert len(_room_views(view, ids, alpha)) == 3
+    ids[2:6] = 0
+    assert _room_views(view, ids, alpha) == _mesa_views(view)
+
+
+def test_room_background_shades_union_of_translucent_samples():
+    from steward_npu.renderer_tex.mujoco_layers import MujocoLayers
+
+    layer = SimpleNamespace(shader=SimpleNamespace(num_tris=2), alpha=torch.tensor([.3, 1.]), reflector=None)
+    ids = torch.tensor([[[0, 1, 1, 9]], [[1, 0, 1, 9]], [[1, 1, 1, 9]]])
+    rgb = torch.full((*ids.shape, 3), 30, dtype=torch.uint8)
+
+    def draw(camera, drop, mirror, mask=None):
+        background = torch.full((1, 1, 4, 3), 180, dtype=torch.uint8)
+        if mask is not None:
+            assert mask.tolist() == [[[True, True, False, False]]]
+            background[~mask] = 0
+        return background, torch.zeros((1, 1, 4), dtype=torch.bool)
+
+    args = layer, rgb, ids, None, None, draw
+    original = MujocoLayers.compose(*args, room_msaa4=True)
+    masked = MujocoLayers.compose(*args, room_msaa4=True, mask_background=True)
+    assert torch.equal(original, masked)

@@ -143,3 +143,148 @@ class RendererTests(unittest.TestCase):
         rough, metal = s3._gltf_scalar_maps(r, m)
         np.testing.assert_array_equal(rough[0], packed)
         np.testing.assert_array_equal(metal[0], packed + 1)
+
+
+class PortRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, "path", [str(BENCHMARKS / "robot_ports"), *sys.path]))
+
+    def test_only_selected_object_suites_request_extra_external_camera_samples(self):
+        from libero_port import LiberoPort
+        from libero_plus_port import LiberoPlusPort
+        from libero_pro_port import LiberoProPort
+        from metaworld_port import MetaWorldPort
+        from renderer_factory import _camera_sampling
+
+        for cls, suite, expected in (
+            (LiberoPort, "libero_object", {"agentview": 2}),
+            (LiberoPort, "libero_spatial", {}),
+            (LiberoProPort, "libero_object_swap", {"agentview": 2}),
+            (LiberoPlusPort, "libero_object", {}),
+        ):
+            port = cls.__new__(cls)
+            port.suite = suite
+            self.assertEqual(_camera_sampling(port), expected)
+        self.assertEqual(_camera_sampling(MetaWorldPort.__new__(MetaWorldPort)), {})
+
+    def test_vlabench_sampling_leaves_side_cameras_unchanged(self):
+        from vlabench_port import VLABenchPort
+
+        port = VLABenchPort.__new__(VLABenchPort)
+        for name, count in (("select_painting", 3), ("select_mahjong", 4), ("select_toy", 1)):
+            port.task_key = name
+            self.assertEqual(port.t4_camera_sampling(), {"forward": count})
+        port.task_key = "select_book"
+        self.assertEqual(port.t4_camera_sampling(), {})
+
+    def test_metaworld_enables_cube_projection_only_on_its_renderer(self):
+        import libero_port
+        from metaworld_port import MetaWorldPort
+
+        renderer = SimpleNamespace(project_cubes=False)
+        MetaWorldPort.__new__(MetaWorldPort).configure_t4_camera(renderer)
+        self.assertTrue(renderer.project_cubes)
+        self.assertFalse(getattr(libero_port.LiberoPort, "project_cubes", False))
+
+    def test_only_flower_acceleration_failure_retries_with_original_configuration(self):
+        import vlabench_port as vb
+
+        class PhysicsError(Exception):
+            pass
+
+        self.enterContext(patch.dict(sys.modules, {"dm_control.rl.control": SimpleNamespace(PhysicsError=PhysicsError)}))
+        recover = self.enterContext(patch.object(vb, "_settle_flowers"))
+        load = Mock()
+        cfg = {"trial": [31]}
+        self.assertEqual(vb._load_episode(load, "insert_flower", cfg), (load.return_value, False))
+        load.side_effect = PhysicsError("Warning(s) raised: mjWARN_BADQACC")
+        with self.assertRaises(PhysicsError):
+            vb._load_episode(load, "other", cfg)
+        load.side_effect = PhysicsError("Warning(s) raised: mjWARN_BADQACC, mjWARN_BADQVEL")
+        with self.assertRaises(PhysicsError):
+            vb._load_episode(load, "insert_flower", cfg)
+        recover.assert_not_called()
+        load.side_effect = None
+
+        def fail():
+            cfg["trial"].clear()
+            raise PhysicsError("Warning(s) raised: mjWARN_BADQACC")
+
+        load.return_value.reset.side_effect = fail
+        self.assertEqual(vb._load_episode(load, "insert_flower", cfg), (recover.return_value, True))
+        recover.assert_called_once_with({"trial": [31]})
+        load.return_value.close.assert_called_once()
+
+    def test_flower_recovery_restores_solver_and_rejects_unstable_states(self):
+        import vlabench_port as vb
+
+        model = SimpleNamespace(opt=SimpleNamespace(integrator=3))
+        state = np.zeros(3)
+        data = SimpleNamespace(qpos=state, qvel=state, qacc=state, warning=SimpleNamespace(number=np.zeros(8)))
+        env = Mock()
+        env.physics.model.ptr, env.physics.data.ptr = model, data
+        api = SimpleNamespace(ROBOT_CONFIG={"franka": {}}, TASK_CONFIG={"default": {}},
+                              register=Mock(), LM4ManipDMEnv=Mock(return_value=env))
+        mj = SimpleNamespace(mjtIntegrator=SimpleNamespace(mjINT_RK4=1), mj_forward=Mock())
+        self.enterContext(patch.dict(sys.modules, {"VLABench.envs": api, "mujoco": mj}))
+
+        def reset():
+            model.opt.integrator = 3
+            env.add_extra_hook.call_args.args[1](env.physics, None)
+            self.assertEqual(model.opt.integrator, 1)
+
+        env.reset.side_effect = reset
+        self.assertIs(vb._settle_flowers({}), env)
+        self.assertEqual(env.reset.call_count, 2)
+        self.assertEqual(model.opt.integrator, 3)
+        mj.mj_forward.assert_called_once_with(model, data)
+        env.add_extra_hook.call_args.args[1](env.physics, None)
+        self.assertEqual(model.opt.integrator, 3)
+        data.warning.number[0] = 1
+        with self.assertRaisesRegex(RuntimeError, "Unstable"):
+            vb._settle_flowers({})
+        env.close.assert_called_once()
+
+
+class RoboCasaSampleTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, "path", [str(BENCHMARKS / "robocasa"),
+                                                     str(BENCHMARKS / "robot_ports"), *sys.path]))
+
+    @patch.dict(os.environ, STEWARD_MUJOCO_SHADING="gouraud", STEWARD_T4_RGB_SSAA="1",
+                RC_T4_DEPTH_SAMPLE="mesa4", RC_T4_RGB="msaa4")
+    def test_msaa4_is_opt_in_and_does_not_change_the_depth_sample(self):
+        import robocasa_port
+
+        camera = SimpleNamespace()
+        port = SimpleNamespace(m=SimpleNamespace(mat_shininess=np.array([-.1, 0.])))
+        configure = robocasa_port.RoboCasaPort.configure_t4_camera
+        configure(port, camera)
+        self.assertTrue(camera.msaa4 and camera.supersample_rgb and camera.resolve_shininess)
+        self.assertEqual(camera.rgb_depth_sample, (.375, .875))
+        with patch.dict(os.environ, RC_T4_RGB="quality"):
+            configure(port, camera)
+            self.assertTrue(camera.supersample_rgb)
+            self.assertFalse(camera.msaa4)
+            self.assertEqual(camera.rgb_depth_sample, (.375, .875))
+        with patch.dict(os.environ, RC_T4_DEPTH_SAMPLE="legacy"):
+            with self.assertRaisesRegex(ValueError, "independent"):
+                configure(port, camera)
+        with patch.dict(os.environ, STEWARD_T4_RGB_SSAA="2"):
+            with self.assertRaisesRegex(ValueError, "already supersamples"):
+                configure(port, camera)
+        with patch.dict(os.environ):
+            del os.environ["RC_T4_RGB"], os.environ["RC_T4_DEPTH_SAMPLE"]
+            configure(port, camera)
+            self.assertFalse(camera.msaa4 or camera.supersample_rgb or camera.resolve_shininess)
+            self.assertIsNone(camera.rgb_depth_sample)
+
+    @patch.dict(os.environ, STEWARD_BENCH_RENDERER="t4", RC_T4_RGB="msaa4")
+    def test_unconfigured_sidecar_cannot_return_legacy_pixels_for_msaa4(self):
+        import robocasa_port as rc
+
+        sidecar = Mock(spec=rc.rf.SidecarCameras)
+        with patch.object(rc.rf, "load_mujoco_renderer", return_value=sidecar):
+            with self.assertRaisesRegex(ValueError, "in-process"):
+                rc.load_renderer(Mock())
+        sidecar.close.assert_called_once()

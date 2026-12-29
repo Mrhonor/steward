@@ -661,6 +661,12 @@ def main():
                     r = renderers.get(key)
                     if r is None:
                         r = renderers[key] = renderer_cls(m, height=h, width=w)
+                        if args.mode == "t4" and msg.get("camera_sampling"):
+                            r.camera_sampling = msg["camera_sampling"]
+                        if args.mode == "t4" and "shadow_limit" in msg:
+                            r.shadow_limit = msg["shadow_limit"]
+                        if args.mode == "t4" and msg.get("project_cubes", False):
+                            r.project_cubes = True
                     if cam_pose is not None and args.mode == "t4":
                         r.update_from_pose(d, cam_pose, scene_option=option)
                     elif cam_pose is not None:

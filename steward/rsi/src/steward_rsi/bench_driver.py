@@ -808,7 +808,8 @@ def _run_steward_up_episode(cfg: DriverConfig) -> int:
         "benchmark": cfg.bench,
         "task": cfg.task,
         "seed": cfg.seed,
-        "renderer_requested": requested,
+        "renderer_requested": cfg.port_env.get("STEWARD_RENDER_REQUESTED", requested),
+        "renderer_pipeline": cfg.port_env.get("STEWARD_RENDER_PIPELINE", effective),
         "renderer": "mixed" if failure.exists() else effective,
         "status": status,
         "goal_satisfied": goal.get("satisfied"),
@@ -955,7 +956,7 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         p_env = _base_child_env(port_extra_env)
         if "STEWARD_RENDER_REQUESTED" not in port_extra_env and not cfg.port_cmd_template:
             requested = p_env.get("STEWARD_BENCH_RENDERER", "auto")
-            if requested in ("auto", "cpu", "t2", "t3", "t4"):
+            if requested in ("auto", "cpu", "t2", "t3", "t4", "t5"):
                 # The standalone RSI wheel runs adapters from the selected checkout.
                 policy = cfg.repo_root / "steward/src/steward/render_policy.py"
                 if policy.is_file():
@@ -963,6 +964,8 @@ def _run_port_episode(cfg: DriverConfig) -> int:
                 else:
                     from steward.render_policy import configure
                 configure(cfg.bench, requested, p_env, cfg.repo_root)
+                selection = {k: p_env[k] for k in ("STEWARD_RENDER_PIPELINE", "STEWARD_BENCH_RENDERER", "STEWARD_RENDER_REQUESTED")}
+                cfg = dataclasses.replace(cfg, port_env={**cfg.port_env, **selection})
         if cfg.baseline_params is not None:
             for key in ("DEEPSEEK_API_KEY", "STEWARD_VLM_API_KEY", "OPENAI_API_KEY", CONTROLLER_KEY_ENV):
                 p_env.pop(key, None)
@@ -1145,6 +1148,8 @@ def _run_port_episode(cfg: DriverConfig) -> int:
     marked["endReason"] = end_reason
     if "STEWARD_RENDER_REQUESTED" in cfg.port_env:
         marked["renderer_requested"] = cfg.port_env["STEWARD_RENDER_REQUESTED"]
+    if "STEWARD_RENDER_PIPELINE" in cfg.port_env:
+        marked["renderer_pipeline"] = cfg.port_env["STEWARD_RENDER_PIPELINE"]
     if "STEWARD_RENDER_FAILURE" in cfg.port_env:
         marked.update(renderer="cpu", official_comparable=False,
                       renderer_runtime={"fallback": cfg.port_env["STEWARD_RENDER_FAILURE"], "t4_captures": 0})

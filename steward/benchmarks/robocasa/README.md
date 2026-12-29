@@ -3,6 +3,8 @@
 `robocasa_port.py` serves Steward's HTTP robot port on one official RoboCasa episode. It only translates between
 Steward and the benchmark; scene, robot, physics, controller, cameras, tasks, seeds and success check are RoboCasa's.
 
+When a task such as DrinkwareConsolidation finishes reset without returning an observation, the port updates kinematics and reads fresh observations without advancing the simulation clock.
+
 | Port endpoint | Benchmark side |
 |---|---|
 | `/identity` | the real robot: generated profile `robocasa-panda-omron` of RoboCasa's PandaOmron |
@@ -80,3 +82,5 @@ a RoboCasa episode with it on one NPU at 84.47 s (fixed-action replay, whole epi
 wrist-pitch and one base command through the official action, check each moved, close the gripper on nothing and check
 `holding` is false, check that an untranslatable command gets HTTP 400.
 Installation: `setup.md`.
+
+T5 uses in-process Gouraud shading with four rotated RGB samples and Mesa's first depth sample at (0.375, 0.875) from the pixel's top left. Skybox misses intersect the sky cylinder. The RGB pass excludes transparent surfaces and depth-only sites from depth writes. Instance IDs use a separate lazy center-ray pass that includes sites. Use the same checkout for the port and worker. Explicit T4 retains the legacy camera policy.

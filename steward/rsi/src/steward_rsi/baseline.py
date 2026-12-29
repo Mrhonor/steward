@@ -33,7 +33,7 @@ _PORTS = {
 
 def _renderer(group, mode):
     return {"native": "native", "t2": "npu_tex", "t3": "t3_pre93" if group == "robotwin" else "tex_lit",
-            "t4": "t4"}[mode]
+            "t4": "t4", "t5": "t4"}[mode]
 
 
 def _comparison_port(repo, group, mode, command, env):
@@ -65,13 +65,17 @@ def _check_renderer(group, mode, report):
             raise ValueError("Missing RoboTwin renderer report")
         runtime = actual.get("runtime") or {}
         actual = actual.get("renderer")
+        if mode == "t5" and report["renderer"].get("pipeline") != "t5":
+            raise ValueError("Missing RoboTwin T5 pipeline evidence")
         if mode == "t3" and not runtime.get("t3_blob"):
             raise ValueError("Missing pre-fusion T3 source identifier")
-        if mode == "t4" and (runtime.get("using_ascendc") is not True or runtime.get("other_captures")
+        if mode in ("t4", "t5") and (runtime.get("using_ascendc") is not True or runtime.get("other_captures")
                              or runtime.get("ascendc_captures", 0) < 1):
             raise ValueError("Missing continuous T4 Ascend C capture evidence")
     elif mode != "native":
         runtime = report.get("renderer_runtime") or {}
+        if mode == "t5" and runtime.get("pipeline") != "t5":
+            raise ValueError("Missing MuJoCo T5 pipeline evidence")
         if runtime.get("captures", 0) < 1 or runtime.get("mode") != expected:
             raise ValueError(f"Missing {mode} camera observations")
         if mode == "t3" and runtime.get("device") != "npu:0":
@@ -156,7 +160,7 @@ def main() -> int:
     parser.add_argument("--dsh-bin", default="")
     parser.add_argument("--train-index", type=int, help="Use one v2 LIBERO train index inside a configured RSI run")
     parser.add_argument("--init", type=int, help="LIBERO train initial state")
-    parser.add_argument("--renderer", choices=("auto", "cpu", "native", "t2", "t3", "t4"),
+    parser.add_argument("--renderer", choices=("auto", "cpu", "native", "t2", "t3", "t4", "t5"),
                         default=os.getenv("STEWARD_BENCH_RENDERER", "auto"),
                         help="Select training or validation renderer. Pin a version for strict comparisons")
     parser.add_argument("--benchmark", choices=tuple(VALIDATION), help="Run only six cases from one benchmark")
@@ -166,18 +170,19 @@ def main() -> int:
         parser.error("--train-index and --init must be supplied together")
     if args.train_index is not None and args.benchmark:
         parser.error("--benchmark applies to validation only")
-    if args.renderer in ("t2", "t3", "t4") and not os.environ.get("NPU_DEVICE", "").isdecimal():
+    if args.renderer in ("t2", "t3", "t4", "t5") and not os.environ.get("NPU_DEVICE", "").isdecimal():
         parser.error("Set NPU_DEVICE to one physical card for renderer comparisons")
     args.out = args.out.resolve()
     configs = plan(args)
     for cfg in configs:
-        print(cfg.bench, cfg.task, cfg.seed, cfg.body_override, cfg.port_env.get("STEWARD_BENCH_RENDERER", "native"))
+        print(cfg.bench, cfg.task, cfg.seed, cfg.body_override,
+              cfg.port_env.get("STEWARD_RENDER_PIPELINE", cfg.port_env.get("STEWARD_BENCH_RENDERER", "native")))
     if args.dry_run:
         return 0
     if args.train_index is not None:
         cfg = configs[0]
         rc = run_episode(cfg)
-        if not rc and args.renderer in ("native", "cpu", "t2", "t3", "t4"):
+        if not rc and args.renderer in ("native", "cpu", "t2", "t3", "t4", "t5"):
             report = json.loads((cfg.out_dir / "eval.json").read_bytes())
             _check_renderer(cfg.bench, "native" if args.renderer == "cpu" else args.renderer, report)
         return rc
@@ -203,7 +208,7 @@ def _validate(args, configs, session):
                 or reason not in {"success", "agent_done", "horizon_done", "timeout"}
                 or report["success"] != (reason == "success")):
             raise ValueError(f"Invalid verdict in {cfg.out_dir}")
-        if args.renderer in ("native", "cpu", "t2", "t3", "t4"):
+        if args.renderer in ("native", "cpu", "t2", "t3", "t4", "t5"):
             _check_renderer(cfg.bench, "native" if args.renderer == "cpu" else args.renderer, report)
         results.append(dict(case=cfg.out_dir.name, task=cfg.task, params=cfg.baseline_params,
                             success=report["success"], reason=reason, renderer=report.get("renderer"),

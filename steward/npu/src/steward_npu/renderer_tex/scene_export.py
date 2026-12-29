@@ -121,12 +121,61 @@ class SceneExport:
         return self.directory / "texpack.npz"
 
 
-def export_model(model, option, cache_root=None, *, static_key=None, gouraud=False, deferred=False, gl8=False) -> SceneExport:
+def inherited_shininess(scene):
+    """Resolve invalid exponents from the preceding opaque draw on the export copy."""
+    last = None
+    values = {}
+    for geom in scene.geoms[:scene.ngeom]:
+        if geom.rgba[3] < .995:
+            continue
+        shininess = float(geom.shininess)
+        if 0 <= shininess <= 1:
+            last = shininess
+        elif shininess < 0 and geom.matid >= 0:
+            values.setdefault(int(geom.matid), set()).add(last)
+    return tuple(sorted((mat, next(iter(ids))) for mat, ids in values.items()
+                        if len(ids) == 1 and None not in ids))
+
+
+def legacy_uv_bindings(model, scene):
+    """Resolve opaque UV meshes on MuJoCo 3.2.2 without editing the simulation.
+
+    For explicit mesh UVs that renderer binds a 2D target even for a cube texture.
+    GL leaves the last 2D binding active. Skip ambiguous uses of a shared material.
+    """
+    previous = None
+    uses = {}
+    for geom in scene.geoms[:scene.ngeom]:
+        mat = int(geom.matid)
+        if mat < 0:
+            continue
+        texture = int(model.mat_texid[mat, int(mujoco.mjtTextureRole.mjTEXROLE_RGB)])
+        if texture < 0:
+            continue
+        kind = model.tex_type[texture]
+        if kind == mujoco.mjtTexture.mjTEXTURE_2D:
+            if geom.rgba[3] >= .995:
+                previous = texture
+        elif kind == mujoco.mjtTexture.mjTEXTURE_CUBE:
+            explicit = geom.texcoord and geom.type == mujoco.mjtGeom.mjGEOM_MESH and geom.rgba[3] >= .995
+            uses.setdefault(mat, set()).add(previous if explicit else None)
+    return tuple(sorted((mat, next(iter(ids))) for mat, ids in uses.items()
+                        if len(ids) == 1 and None not in ids))
+
+
+def export_model(model, option, cache_root=None, *, static_key=None, gouraud=False, deferred=False, gl8=False,
+                 bindings=(), shininess=(), project_cubes=False) -> SceneExport:
     """Export ``model`` as seen with ``option``; reuse an existing cache entry with the same key."""
     mjx_dump, mujoco_export, exporter_hash = _load_exporter()
     if gl8 and not gouraud:
         raise ValueError("GL8 export requires Gouraud shading")
     variant = "gl12-gl8" if gl8 else "gl12" if gouraud else "ggx" if deferred else "base"
+    if project_cubes and gl8:
+        variant += ":cube-plane-1024-v2"
+    if shininess:
+        variant += ":shine:" + repr(shininess)
+    if bindings:
+        variant += ":uv:" + repr(bindings)
     key = hashlib.sha256("|".join((FORMAT_VERSION, variant, mujoco.__version__, exporter_hash,
                                    static_key or static_signature(model),
                                    dynamic_signature(model, option))).encode()).hexdigest()[:24]
@@ -140,6 +189,10 @@ def export_model(model, option, cache_root=None, *, static_key=None, gouraud=Fal
                                meta["triangles"], 0.0, True, tuple(meta.get("depth_sites", ())))
         started = time.perf_counter()
         work = copy.deepcopy(model)  # hide_invisible edits geom groups; keep the live model untouched
+        for mat, value in shininess:
+            work.mat_shininess[mat] = value
+        for mat, texture in bindings:
+            work.mat_texid[mat, int(mujoco.mjtTextureRole.mjTEXROLE_RGB)] = texture
         vopt = mujoco.MjvOption()
         vopt.geomgroup[:] = option.geomgroup
         vopt.sitegroup[:] = option.sitegroup
@@ -156,6 +209,10 @@ def export_model(model, option, cache_root=None, *, static_key=None, gouraud=Fal
 
             sites, site_pack = depth_site_pack(model, option, mjx_dump, pack["near"], gl8=gl8)
             prepare_display_lists(work, pack, texpack)
+            if project_cubes and gl8:
+                from .mujoco_gl import _bake_cross_faces
+
+                _bake_cross_faces(texpack)
         tmp = root / f".tmp_{key}_{os.getpid()}_{threading.get_ident()}"
         tmp.mkdir(parents=True, exist_ok=True)
         np.savez(tmp / "pack.npz", **pack)

@@ -383,11 +383,16 @@ class DeviceBatchFrame(_AclBindings):
         )
         return shade, texture
 
-    def launch(self):
+    def launch(self, *, vertex_key=None):
         if not self._descriptors:
             raise RuntimeError("The batch binding is closed")
-        for op in self._ops:
+        # Vertices have a dedicated allocation owned by this batch. Only skip
+        # transform, never culling, projection or the per-sample depth test.
+        self.reused_vertices = vertex_key is not None and vertex_key == getattr(self, "_vertex_key", None)
+        self._vertex_key = None
+        for op in self._ops[1:] if self.reused_vertices else self._ops:
             op.launch()
+        self._vertex_key = vertex_key
         if self.gl8:
             # Reduce the spare group status word before the existing CPU synchronization.
             self.summary[:, 0, 6].copy_(self._projection_status.float().amin(dim=1))

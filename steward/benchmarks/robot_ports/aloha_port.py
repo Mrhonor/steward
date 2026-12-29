@@ -36,6 +36,7 @@ import os
 import signal
 import sys
 import time
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -204,6 +205,8 @@ def _subtree_bodies(m, root_name: str) -> set[int]:
 class AlohaPort(lb.LiberoPort):
     """Official gym-aloha dual-arm ViperX environment behind Steward's HTTP robot port."""
 
+    t4_shadow_limit = 2048
+
     def __init__(self, task: str, seed: int, out: str, max_steps: int, frame_dt: float):  # noqa: D107
         import mujoco
         from gym_aloha.env import AlohaEnv
@@ -303,7 +306,9 @@ class AlohaPort(lb.LiberoPort):
         self.sink = EvalSink(out)
 
         self.native = rf.is_native()
-        self.renderer = rf.load_mujoco_renderer(self, hide_groups=(), hide_sites=False)
+        self.renderer = rf.load_mujoco_renderer(
+            self, hide_groups=(), hide_sites=False, native_render=partial(rf.dm_control_rgbd, self.ph),
+        )
         atexit.register(self.close)
 
         np.save(os.path.join(out, "state0.npy"), np.asarray(self.ph.data.qpos, dtype=np.float64).copy())
@@ -554,10 +559,7 @@ class AlohaPort(lb.LiberoPort):
         if not self.native:
             rgb, metres = self.renderer.render(self.mj_cam_names[cam], w, h)
             return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
-        cid = self.cam_ids[cam]
-        rgb = np.asarray(self.ph.render(camera_id=cid, height=h, width=w, depth=False), dtype=np.uint8)
-        depth = np.asarray(self.ph.render(camera_id=cid, height=h, width=w, depth=True), dtype=np.float64)
-        return np.ascontiguousarray(rgb), np.ascontiguousarray(depth)
+        return rf.dm_control_rgbd(self.ph, self.cam_ids[cam], w, h)
 
     def rgbd(self, cam) -> bytes:
         cam = cam or next(iter(self.cameras))
@@ -936,7 +938,8 @@ class AlohaPort(lb.LiberoPort):
             "n_frames": self.n_frames,
             "telemetry_frames": self.telemetry_frames,
             "body": BODY,
-            "renderer": lb.renderer_choice(),
+            "renderer": rf.effective_renderer(self),
+            "renderer_runtime": getattr(self.renderer, "info", None),
             "official_comparable": lb.renderer_choice() == "native",
             "cameras": list(self.cameras),
             "image": [IMG_W, IMG_H],
