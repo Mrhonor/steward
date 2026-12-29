@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads, marker_contacts
+from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads, round_barrel, writing_contacts
 from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
@@ -75,8 +75,9 @@ def scene(profile, assets, layout, ordered, task=None):
     if task:
         from dojo_geometry import populate
         settings = populate(world, assets, layout, task, meshes)
-        if task in GRASP_TASKS and any(item.category == "oil_pen" for item in settings[0].values()):
-            marker_contacts(contact, world, settings[0])
+        if task in GRASP_TASKS and any(item.category == "oil_pen" or round_barrel(item)
+                                        for item in settings[0].values()):
+            writing_contacts(contact, world, settings[0])
         model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
         if task in GRASP_TASKS:
             # MuJoCo derives the center and principal moments from collision volumes.

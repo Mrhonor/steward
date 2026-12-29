@@ -47,9 +47,10 @@ def drive_damping(model, data):
 class PadFriction:
     """Static friction across an opposed pair of finite X5 pads, in the same solve as contact."""
 
-    def __init__(self, model, *, elastic=(), full_grip=()):
+    def __init__(self, model, *, elastic=(), full_grip=(), thin_walls=()):
         self.elastic = set(elastic)
         self.full_grip = set(full_grip)
+        self.thin_walls = set(thin_walls)
         self.pads = {}
         self.slip = {}
         for side in "LR":
@@ -102,7 +103,11 @@ class PadFriction:
             rows.extend(patch)
             # Count both opposed surfaces for a full-width pinch on a narrow shaft.
             pressure = min(left, right) * (2 if body in self.full_grip else 1)
-            bounds.extend(pressure * np.array([1., 1., .012, .012, .012]))
+            radius = .012
+            if body in self.thin_walls:
+                # A pinch across one lip supports less torque than opposing cup walls.
+                radius = .0015 if np.linalg.norm(first-second) < .020 else .003
+            bounds.extend(pressure * np.array([1., 1., radius, radius, radius]))
             if body not in self.elastic:
                 correction.extend(np.zeros(5))
                 continue
@@ -149,7 +154,7 @@ def pack(model, data, patch=None):
 class NpuConstraints:
     """Advance one 4 ms tick with pyramidal friction and implicit drive damping."""
 
-    def __init__(self, model, device, *, pads=False, elastic=(), full_grip=()):
+    def __init__(self, model, device, *, pads=False, elastic=(), full_grip=(), thin_walls=()):
         import torch
 
         if device != torch.device("npu:0") or not torch.npu.is_available():
@@ -168,7 +173,8 @@ class NpuConstraints:
         self.device, self.model = device, model
         model.opt.cone = mj.mjtCone.mjCONE_PYRAMIDAL
         model.opt.jacobian = mj.mjtJacobian.mjJAC_DENSE
-        self.pads = PadFriction(model, elastic=elastic, full_grip=full_grip) if pads else None
+        self.pads = (PadFriction(model, elastic=elastic, full_grip=full_grip, thin_walls=thin_walls)
+                     if pads else None)
         self.patch_rows = 0
         self.ticks = self.rows = self.sweeps = self.capped = 0
 

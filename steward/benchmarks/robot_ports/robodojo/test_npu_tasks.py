@@ -29,6 +29,27 @@ def test_hybrid_excludes_dedicated_solvers_and_rejects_unknown_tasks():
         NpuTasks(None, None, HYBRID[0], None, device=1)
 
 
+@pytest.mark.parametrize(("task", "full_grip", "thin_walls"), [
+    ("fill_pen_holder", {"target1"}, set()),
+    ("pour_balls_into_vase", set(), {"cup"}),
+])
+def test_pad_profiles_follow_the_loaded_assets(monkeypatch, task, full_grip, thin_walls):
+    pytest.importorskip("mujoco")
+    import npu_tasks
+
+    assets = Path(os.environ.get("ROBODOJO_ASSETS", ""))
+    if not (assets / "Object/RoboDojo").is_dir():
+        pytest.skip("Requires task object metadata")
+    make_solver = Mock()
+    monkeypatch.setattr(npu_tasks, "_device", lambda index: "host-test")
+    monkeypatch.setitem(sys.modules, "npu_constraints", SimpleNamespace(NpuConstraints=make_solver))
+    monkeypatch.setitem(sys.modules, "npu_scene", SimpleNamespace(NpuScene=Mock()))
+    backend = npu_tasks.NpuTasks(Rig("robodojo-arx-x5").profile, assets, task, layout_file(assets, task, 0, 0))
+    config = make_solver.call_args.kwargs
+    assert config["full_grip"] == {backend.model.body(k).id for k in full_grip}
+    assert config["thin_walls"] == {backend.model.body(k).id for k in thin_walls}
+
+
 def test_task_observation_follows_the_last_solver_tick(tmp_path, monkeypatch):
     """Move a target at the last tick and require a refreshed body pose for scoring and capture."""
     if not os.getenv("ROBODOJO_ASSETS"):

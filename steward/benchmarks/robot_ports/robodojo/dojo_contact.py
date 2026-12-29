@@ -43,8 +43,13 @@ def finger_pads(geom, *, pouring=False):
                        solref=".008 1", solimp=".98 .995 .001")
 
 
-def marker_contacts(contact, world, items):
-    """Add the marker's thin contact skin only at the four finger surfaces."""
+def round_barrel(item):
+    """Pen 4 has a tapered round barrel that can roll between the pads."""
+    return item.category == "pen" and item.index == 4
+
+
+def writing_contacts(contact, world, items):
+    """Keep the marker skin and barrel rolling resistance local to pad contacts."""
     fingers = []
     for geom in world.iter("geom"):
         if geom.get("mesh") in ("link7", "link8"):
@@ -53,14 +58,21 @@ def marker_contacts(contact, world, items):
             fingers.append(name)
     for body in world.iter("body"):
         name = body.get("name")
-        if name not in items or items[name].category != "oil_pen":
+        item = items.get(name)
+        if item is None:
+            continue
+        if round_barrel(item):
+            margin, friction = "0", "1.4 1.4 .001 .0002 .0002"
+        elif item.category == "oil_pen":
+            margin, friction = ".00045", "1.4 1.4 .01 .002 .002"
+        else:
             continue
         for index, geom in enumerate(body.findall("geom")):
             surface = f"{name}_surface_{index}"
             geom.set("name", surface)
             for pad in fingers:
-                ET.SubElement(contact, "pair", geom1=pad, geom2=surface, margin=".00045",
-                              condim="6", friction="1.4 1.4 .01 .002 .002",
+                ET.SubElement(contact, "pair", geom1=pad, geom2=surface, margin=margin,
+                              condim="6", friction=friction,
                               solref=".008 1", solimp=".98 .995 .001")
 
 

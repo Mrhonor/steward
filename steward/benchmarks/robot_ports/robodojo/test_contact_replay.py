@@ -91,10 +91,18 @@ def test_pad_rows_require_opposing_pressure_and_release_with_either_finger():
     assert patch[0].shape == (5, model.nv)
     np.testing.assert_allclose(patch[1], [1., 1., .012, .012, .012])
     assert len(pack(model, data, patch)) > len(pack(model, data))
-    # A full pinch uses both surfaces. A small tangential slip persists until separation.
     body = int(model.geom_bodyid[data.contact.geom[0, 1]])
     if body not in pads.free:
         body = int(model.geom_bodyid[data.contact.geom[0, 0]])
+    thin = PadFriction(model, thin_walls={body})
+    np.testing.assert_allclose(thin.rows(model, data)[1], [1., 1., .0015, .0015, .0015])
+    wide = mj.MjData(model)
+    wide.ctrl[:2] = [-.02, -.01]
+    model.geom_size[model.body_geomadr[body], 1] = .012
+    mj.mj_forward(model, wide)
+    np.testing.assert_allclose(thin.rows(model, wide)[1], [1., 1., .003, .003, .003])
+    model.geom_size[model.body_geomadr[body], 1] = .01
+    # A full pinch uses both surfaces. A small tangential slip persists until separation.
     soft = PadFriction(model, elastic={body}, full_grip={body})
     data.qvel[4] = .05
     extra, limits, correction = soft.rows(model, data)

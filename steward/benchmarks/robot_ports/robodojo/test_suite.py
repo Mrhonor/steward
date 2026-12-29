@@ -215,8 +215,16 @@ def test_marker_contacts_do_not_thicken_the_pen_holder(scene):
     holder = model.body("pen_holder")
     walls = holder.geomadr[0] + np.arange(1, holder.geomnum[0])
     np.testing.assert_allclose(model.geom_size[walls, 0], .00075)
-    for a, b in zip(model.pair_geom1, model.pair_geom2):
+    touched = set()
+    for i, (a, b) in enumerate(zip(model.pair_geom1, model.pair_geom2)):
         names = {model.body(model.geom_bodyid[g]).name for g in (a, b)}
-        assert "pen_holder" not in names
         assert any(name.endswith(("_link7", "_link8")) for name in names)
-    assert model.npair >= 8
+        name, = names.intersection(backend.goal.items)
+        touched.add(name)
+        if name == "target0":
+            assert model.pair_margin[i] == 0
+            np.testing.assert_allclose(model.pair_friction[i], [1.4, 1.4, .001, .0002, .0002])
+        else:
+            assert model.pair_margin[i] == .00045
+            np.testing.assert_allclose(model.pair_friction[i], [1.4, 1.4, .01, .002, .002])
+    assert touched == {"target0", "target2", "target3"}
