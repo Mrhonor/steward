@@ -94,6 +94,14 @@ def test_pad_rows_require_opposing_pressure_and_release_with_either_finger():
     body = int(model.geom_bodyid[data.contact.geom[0, 1]])
     if body not in pads.free:
         body = int(model.geom_bodyid[data.contact.geom[0, 0]])
+    assert PadFriction(model, cone_only={body}).rows(model, data) is None
+    shell = PadFriction(model, smooth_shells={body})
+    np.testing.assert_allclose(shell.rows(model, data)[1], patch[1] / 2500)
+    data.ctrl[:2] = [-.70, -.65]
+    mj.mj_forward(model, data)
+    np.testing.assert_allclose(shell.rows(model, data)[1], pads.rows(model, data)[1])
+    data.ctrl[:2] = [-.02, -.01]
+    mj.mj_forward(model, data)
     thin = PadFriction(model, thin_walls={body})
     np.testing.assert_allclose(thin.rows(model, data)[1], [1., 1., .0015, .0015, .0015])
     wide = mj.MjData(model)

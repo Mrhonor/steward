@@ -228,3 +228,27 @@ def test_marker_contacts_do_not_thicken_the_pen_holder(scene):
             assert model.pair_margin[i] == .00045
             np.testing.assert_allclose(model.pair_friction[i], [1.4, 1.4, .01, .002, .002])
     assert touched == {"target0", "target2", "target3"}
+
+
+def test_sorting_contacts_keep_the_camera_upright_and_isolate_the_car_surface(scene):
+    load, _ = scene
+    camera = load("imitate_sorting_sequence")
+    model = camera.model
+    for label in ("t1", "aim1"):
+        body = model.body(label)
+        assert body.geomnum[0] == 3
+        base = body.geomadr[0] + 1
+        np.testing.assert_allclose(model.geom_size[base], [.0258, .01075, .00055])
+        assert model.geom_pos[base, 2] - model.geom_size[base, 2] == pytest.approx(-.00116)
+    assert model.npair == 24
+    np.testing.assert_allclose(model.pair_friction[:, 0], .4)
+    assert model.geom_friction[model.body("t4").geomadr[0], 0] == 1.
+    import mujoco as mj
+    mj.mj_step(model, camera.data, nstep=250)
+    assert camera.data.body("t1").xmat[8] > .99
+    sorting = load("classify_objects_by_language").model
+    assert sorting.npair == 4 * sorting.body("cat0_1").geomnum[0]
+    for i, (a, b) in enumerate(zip(sorting.pair_geom1, sorting.pair_geom2)):
+        names = {sorting.body(sorting.geom_bodyid[g]).name for g in (a, b)}
+        assert "cat0_1" in names and any(k.endswith(("_link7", "_link8")) for k in names)
+        np.testing.assert_allclose(sorting.pair_friction[i], [.25, .25, .0005, .0001, .0001])

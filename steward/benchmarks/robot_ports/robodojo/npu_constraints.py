@@ -47,7 +47,8 @@ def drive_damping(model, data):
 class PadFriction:
     """Static friction across an opposed pair of finite X5 pads, in the same solve as contact."""
 
-    def __init__(self, model, *, elastic=(), full_grip=(), thin_walls=()):
+    def __init__(self, model, *, elastic=(), full_grip=(), thin_walls=(), cone_only=(), smooth_shells=()):
+        self.smooth_shells = set(smooth_shells)
         self.elastic = set(elastic)
         self.full_grip = set(full_grip)
         self.thin_walls = set(thin_walls)
@@ -66,6 +67,7 @@ class PadFriction:
             if model.body_geomnum[body] == 1 and int(model.geom_type[model.body_geomadr[body]]) in round_types:
                 continue
             self.free.add(body)
+        self.free.difference_update(cone_only)
 
     def rows(self, model, data):
         # A patch exists only while both finger surfaces are loaded by the same body.
@@ -101,8 +103,12 @@ class PadFriction:
                 angular -= .5*da
             patch = np.vstack((tangent @ linear, angular))
             rows.extend(patch)
-            # Count both opposed surfaces for a full-width pinch on a narrow shaft.
+            # A narrow shaft or band can load both finger surfaces fully.
             pressure = min(left, right) * (2 if body in self.full_grip else 1)
+            if body in self.smooth_shells:
+                # On a shallow shell, the effective contact area grows with load.
+                # The extra patch can never use more than the weaker pad supplies.
+                pressure *= min(pressure / 50., 1.)**2
             radius = .012
             if body in self.thin_walls:
                 # A pinch across one lip supports less torque than opposing cup walls.
@@ -154,7 +160,8 @@ def pack(model, data, patch=None):
 class NpuConstraints:
     """Advance one 4 ms tick with pyramidal friction and implicit drive damping."""
 
-    def __init__(self, model, device, *, pads=False, elastic=(), full_grip=(), thin_walls=()):
+    def __init__(self, model, device, *, pads=False, elastic=(), full_grip=(), thin_walls=(),
+                 cone_only=(), smooth_shells=()):
         import torch
 
         if device != torch.device("npu:0") or not torch.npu.is_available():
@@ -173,8 +180,8 @@ class NpuConstraints:
         self.device, self.model = device, model
         model.opt.cone = mj.mjtCone.mjCONE_PYRAMIDAL
         model.opt.jacobian = mj.mjtJacobian.mjJAC_DENSE
-        self.pads = (PadFriction(model, elastic=elastic, full_grip=full_grip, thin_walls=thin_walls)
-                     if pads else None)
+        self.pads = (PadFriction(model, elastic=elastic, full_grip=full_grip, thin_walls=thin_walls,
+                                 cone_only=cone_only, smooth_shells=smooth_shells) if pads else None)
         self.patch_rows = 0
         self.ticks = self.rows = self.sweeps = self.capped = 0
 

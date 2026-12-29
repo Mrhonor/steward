@@ -1,6 +1,6 @@
 """Hybrid X5 development tasks with MuJoCo scene geometry and Ascend constraints and RGB-D."""
 from cpu import Cpu
-from dojo_contact import GRASP_TASKS, round_barrel
+from dojo_contact import GRASP_TASKS, camera_case, round_barrel, smooth_shell
 from dojo_tasks import CONFIGS, object_records
 
 
@@ -38,14 +38,18 @@ class NpuTasks(Cpu):
         if task == "imitate_sorting_sequence" and not self.goal.recorded_order:
             raise FileNotFoundError("Install the RoboDojo Traj file for this sorting layout")
         # The round barrel uses the ordinary pressure limit, even on a full pinch.
-        pens = {self.model.body(k).id for k, item in self.goal.items.items()
-                if item.category == "pen" and not round_barrel(item)}
+        full_grip = {self.model.body(k).id for k, item in self.goal.items.items()
+                     if (item.category == "pen" and not round_barrel(item))
+                     or (item.category == "watch" and item.index == 2)}
         elastic = {self.model.body(k).id for k, item in self.goal.items.items()
                    if item.category in {"oil_pen", "cup"}}
         cups = {self.model.body(k).id for k, item in self.goal.items.items()
                 if item.category == "cup" and item.index == 6}
+        cases = {self.model.body(k).id for k, item in self.goal.items.items() if camera_case(item)}
+        shells = {self.model.body(k).id for k, item in self.goal.items.items() if smooth_shell(item)}
         self.solver = NpuConstraints(self.model, device, pads=self.goal.task in GRASP_TASKS,
-                                     elastic=elastic, full_grip=pens, thin_walls=cups)
+                                     elastic=elastic, full_grip=full_grip, thin_walls=cups,
+                                     cone_only=cases, smooth_shells=shells)
         self.conveyor = None
         if "conveyor" in self.goal.items:
             from dojo_conveyor import settle, speeds

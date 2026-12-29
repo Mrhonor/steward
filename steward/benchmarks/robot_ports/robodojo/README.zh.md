@@ -27,7 +27,7 @@ python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-ro
 
 对于[桌面抓取任务](dojo_contact.py)，安装 `usd-core` 并挂载 `Robots/x5/ARX.usd` 和相应的 `object.usdz`，即可读取机械臂的惯性参数并从网格生成碰撞体。轻量 CPU 安装按 STL 估算惯性，使用基础几何体。模仿分拣的录制顺序来自 `Traj/RoboDojo/imitate_sorting_sequence/<seed>/<layout>.pkl`。缺少此文件时，CPU 按从左到右的顺序演示，`isaac-npu` 会报错。
 
-CPU 和昇腾混合求解器的 X5 抓取场景均从上次夹爪指令开始插值，按实测开度限制夹指行程，并固定布局中的静态物体。最近四项昇腾实测见[指垫接触复测](isaac-npu-pad-replay.csv)。
+CPU 和昇腾混合求解器的 X5 抓取场景均从上次夹爪指令开始插值，按实测开度限制夹指行程，并固定布局中的静态物体。[最新两局昇腾分拣回放](isaac-npu-sorting-replay.csv)均未整局通过。
 
 `smoke` 检查三路 RGB-D、空等步数、任务指令和左肩实际运动。`serve` 打印端口地址。`ego` 和 `agent` 模式默认使用 Universal Lite，并保留在线 Python 沙箱、分割和三插件的动作门控。正式使用前请配置隔离镜像与分割服务。在 Windows 上调用 SAM 同样需要配置分割服务。`agent` 还需配置机器人智能体。
 

@@ -48,8 +48,33 @@ def round_barrel(item):
     return item.category == "pen" and item.index == 4
 
 
-def writing_contacts(contact, world, items):
-    """Keep the marker skin and barrel rolling resistance local to pad contacts."""
+def camera_case(item):
+    """The flat foot and protruding lens are specific to action camera 1."""
+    return item.category == "action_camera" and item.index == 1 and not item.clutter
+
+
+def smooth_shell(item):
+    """Car 12 has a shallow, sloping shell above its wheels."""
+    return item.category == "car" and item.index == 12 and not item.clutter
+
+
+def _pad_surface(item):
+    if round_barrel(item):
+        return "0", "1.4 1.4 .001 .0002 .0002"
+    if item.category == "oil_pen":
+        return ".00045", "1.4 1.4 .01 .002 .002"
+    if camera_case(item):
+        return "0", ".4 .4 .001 .0002 .0002"
+    if smooth_shell(item):
+        return "0", ".25 .25 .0005 .0001 .0001"
+    return None
+
+
+def pad_contacts(contact, world, items):
+    """Set surface properties only on object and finger pairs."""
+    surfaces = {k: surface for k, item in items.items() if (surface := _pad_surface(item))}
+    if not surfaces:
+        return
     fingers = []
     for geom in world.iter("geom"):
         if geom.get("mesh") in ("link7", "link8"):
@@ -58,15 +83,9 @@ def writing_contacts(contact, world, items):
             fingers.append(name)
     for body in world.iter("body"):
         name = body.get("name")
-        item = items.get(name)
-        if item is None:
+        if name not in surfaces:
             continue
-        if round_barrel(item):
-            margin, friction = "0", "1.4 1.4 .001 .0002 .0002"
-        elif item.category == "oil_pen":
-            margin, friction = ".00045", "1.4 1.4 .01 .002 .002"
-        else:
-            continue
+        margin, friction = surfaces[name]
         for index, geom in enumerate(body.findall("geom")):
             surface = f"{name}_surface_{index}"
             geom.set("name", surface)
@@ -121,6 +140,18 @@ def mesh_contact(body, meshes, item, record, rgba):
                                              "action_camera", "garage", "wooden_toy", "phone"}:
         return False
     obj, folder = record
+    if camera_case(item):
+        # The USD bottom rests on a 51.6 x 21.5 mm foot. Adjacent lengthwise
+        # hulls create several rocking edges under what should be one flat base.
+        scale = np.asarray(obj["scale"])
+        for center, half in (
+            ((0, .0014, .0225), (.03175, .0138, .0226)),
+            ((0, .0014, -.00061), (.0258, .01075, .00055)),
+            ((.0166, -.01455, .0296), (.01515, .00215, .0151)),
+        ):
+            ET.SubElement(body, "geom", type="box", pos=" ".join(map(str, center*scale)),
+                          size=" ".join(map(str, half*scale)), friction=".4 .005 .0001", rgba=rgba)
+        return True
     path = folder / "object.usdz"
     if not USD_AVAILABLE or not path.is_file():
         # The lightweight CPU distribution contains only bounding-box metadata.

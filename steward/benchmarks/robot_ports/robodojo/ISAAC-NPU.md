@@ -62,6 +62,19 @@ The dedicated renderer reports `ascend-t2-isaac-npu`. For other tasks, `ascend-t
 
 Before this update, [the paired dynamics check](isaac-npu-constraints.csv) applied the same 25 gentle bilateral shoulder commands per general layout to the hybrid solver and MuJoCo with the same pyramidal cone. In 12,750 ticks the NPU processed 3,985,057 constraint rows. Of these ticks, 9,030 reached the 256-sweep limit. The median of the per-scene maximum free-body center distances was 0.0635 mm. The largest was 11.63 mm for `deposit_coin`. These motions do not test every manipulation or establish native GPU agreement.
 
+## X5 sorting replay
+
+[Two Ascend 910B3 replays](isaac-npu-sorting-replay.csv) repeat the two unfinished [pad contact runs](isaac-npu-pad-replay.csv) with the same layouts, 2,505 actions, budgets and scoring. Neither completed the task. These third-party [Hybrid episodes](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) informed the contact settings. The controller received no images or recorded object poses. The runs do not establish native Isaac Sim parity or measure policy success.
+
+| Episode | Task | Previous → current | Two-arm tool position RMS error (mm) | Replay time (s) |
+|---|---|---|---|---|
+| 15 | Classify by language | 5/6 → 5/6 in the right baskets | 1.325 → 1.170 | 91.8 |
+| 46 | Imitate sorting | 3/5 → 3/5 consecutive placements, four objects in the basket | 1.673 → 1.683 | 268.9 |
+
+The [finger contacts](dojo_contact.py) use less sliding friction on car 12. The [extra friction limit](npu_constraints.py) increases with the weaker finger load and never exceeds it. The car stays on the table at frame 176. Its projected center is about 13 pixels from the green region in the reference head view, down from 134. This single-frame estimate uses the centroid of the largest connected green area in the 640 × 480 image. At frame 288 the reference shows the underside, while the simulated car remains upright and misses the later pickup.
+
+Camera 1 uses separate housing, foot and lens contacts. It uses the ordinary friction cone. Watch 2 uses both loaded finger surfaces. At steps 985–1115 the camera stays within 15° of vertical in 129 of 131 samples, up from zero. It reaches the basket too early, before the reference regrasp that displaces the doll. The gripper misses the doll. Each motion file matched an independent run byte for byte. All 12 initial and final RGB-D pairs had complete depth.
+
 ## X5 pad contact replay
 
 [Four replays on an Ascend 910B3](isaac-npu-pad-replay.csv) use the same 3,803 actions, layouts, budgets and task checks as the [previous grasp comparison](isaac-npu-grasp-replay.csv). These are open-loop [Hybrid recordings](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) at seed 0 and layout 0. They informed the contact settings. The two complete successes measure reproduction of these episodes. Generalization and agreement with native Isaac Sim remain untested.

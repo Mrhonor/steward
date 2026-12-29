@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads, round_barrel, writing_contacts
+from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, camera_case, finger_pads, pad_contacts
 from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
@@ -23,10 +23,12 @@ def scene(profile, assets, layout, ordered, task=None):
     meshes = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
     actuators = ET.SubElement(root, "actuator")
+    tabletop = None
     if "Dynamic" not in layout:
         table = layout["Table"]
-        ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
-                      pos=vector(table["default_pos"]), quat=vector(table["default_ori"]), rgba=".55 .42 .29 1")
+        tabletop = ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
+                                 pos=vector(table["default_pos"]), quat=vector(table["default_ori"]),
+                                 rgba=".55 .42 .29 1")
     if "Dynamic" in layout or (task in GRASP_TASKS and "Ground" in layout):
         ground = layout["Ground"]
         center = np.array(ground["default_pos"], dtype=float)
@@ -75,9 +77,12 @@ def scene(profile, assets, layout, ordered, task=None):
     if task:
         from dojo_geometry import populate
         settings = populate(world, assets, layout, task, meshes)
-        if task in GRASP_TASKS and any(item.category == "oil_pen" or round_barrel(item)
-                                        for item in settings[0].values()):
-            writing_contacts(contact, world, settings[0])
+        if task in GRASP_TASKS:
+            pad_contacts(contact, world, settings[0])
+            if tabletop is not None and any(camera_case(item) for item in settings[0].values()):
+                # MuJoCo takes the larger sliding coefficient at equal priority.
+                # Other objects keep their own higher table friction.
+                tabletop.set("friction", ".4 .005 .0001")
         model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
         if task in GRASP_TASKS:
             # MuJoCo derives the center and principal moments from collision volumes.
