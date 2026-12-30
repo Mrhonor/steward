@@ -1,7 +1,8 @@
 # Each deployment owns its credentials, builds, runtime data and queues.
 agentic.local.sh
 .env*
-/profile/
+/profile/*
+!/profile/tools.yml
 /runs/
 /venvs/
 /preflight/

@@ -4,7 +4,7 @@
 
 ## 准备
 
-1. 按 [DSH 工具安装说明](TOOLS.md) 编译并注册工具。执行一次 `bash prepare_profile.sh`。它只在新建的 `profile/` 内生成模板，启用原生工具，关闭文件、命令、网页及额外代理等能力。启动器每局再创建独立的 DSH 配置。
+1. 按 [DSH 工具安装说明](TOOLS.md) 编译并注册工具。仓库中的 [profile/tools.yml](profile/tools.yml) 启用原生工具，关闭文件、命令、网页及额外代理等能力。首次部署实验时执行一次 `bash prepare_profile.sh`，在 `profile/` 中创建两个空的本机 Cordis 配置文件。启动器每局再创建独立的 DSH 配置。
 2. 在允许使用 Docker 的运行主机执行 `docker build -t steward-perception-python:1 ../../docker/perception-python`。准备基准适配器与素材、三个虚拟环境、CANN、与设备匹配的 PyTorch 和 torch_npu、SAM 3 源码与权重。LIBERO 需要额外的 MuJoCo 3+ 相机进程。
 3. 使用与当前源码匹配、包含 GL8 和融合着色的算子，或在匹配的构建机运行下面的脚本。输出目录须为新目录，目标芯片可选 `ascend910b` 或 `ascend910_93`。构建依赖包括 CMake、C++ 编译器、decorator、attrs、protobuf、psutil 与 NumPy。将输出目录下的 `build/custom_op/vendors/customize` 作为 `STEWARD_NPU_TEX_VENDOR`。跨机部署可解压生成的芯片压缩包并指向解压后的 `customize`。
 
