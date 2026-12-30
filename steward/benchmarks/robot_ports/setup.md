@@ -4,17 +4,19 @@ Each port runs in its benchmark's own Python environment; Steward runs in its ow
 
 | Port | Packages | Environment variables the port reads |
 |---|---|---|
-| `calvin_port.py` | calvin_env (`task_D_D`), pybullet (API 202010061), hydra 1.3.2, numpy 1.26.4 | `CALVIN_ENV_ROOT` (the calvin_env checkout), `--base` / `CALVIN_BASE` (directory with `task_D_D` `merged_config.yaml`), `--jobs` (JSON of validation start states per job), `CV_IMG` [200], `CV_CAMERAS` [static] |
-| `libero_port.py` | LIBERO, robosuite 1.4.1, mujoco 2.3.7, numpy 1.26.4 | `LB_IMG` [128], `MUJOCO_GL` (`egl` on GPU hosts, `osmesa` on CPU hosts) |
-| `libero_plus_port.py` | LIBERO-Plus, robosuite 1.4.1, mujoco 2.3.7, numpy 1.26.4 (ImageMagick for Sensor Noise tasks) | `LIBERO_CONFIG_PATH`, `LB_IMG` [128], `LB_FRAME_DT` [0.5], `MUJOCO_GL` |
-| `libero_pro_port.py` | LIBERO-PRO (the shared catalog uses stock LIBERO with `adapter.libero.pro` for task order and `liberopro.liberopro.envs` for objects), robosuite 1.4.1, mujoco 2.3.7, numpy 1.26.4 | `LIBERO_CONFIG_PATH`, `LB_IMG` [128], `LB_FRAME_DT` [0.5], `MUJOCO_GL` |
+| `calvin_port.py` | calvin_env (`task_D_D`), pybullet (API 202010061), hydra 1.3.2, numpy 1.26.4 | `CALVIN_ENV_ROOT` (the calvin_env checkout), `--base` / `CALVIN_BASE` (directory with `task_D_D` `merged_config.yaml`), `--jobs` (JSON of validation start states per job), `CV_IMG` [640x480], `CV_CAMERAS` [static] |
+| `libero_port.py` | LIBERO, robosuite 1.4.1, mujoco 2.3.7, numpy 1.26.4 | `LB_IMG` [640x480], `MUJOCO_GL` (`egl` on GPU hosts, `osmesa` on CPU hosts) |
+| `libero_plus_port.py` | LIBERO-Plus, robosuite 1.4.1, mujoco 2.3.7, numpy 1.26.4 (ImageMagick for Sensor Noise tasks) | `LIBERO_CONFIG_PATH`, `LB_IMG` [640x480; Sensor Noise tasks: 128], `LB_FRAME_DT` [0.5], `MUJOCO_GL` |
+| `libero_pro_port.py` | LIBERO-PRO (the shared catalog uses stock LIBERO with `adapter.libero.pro` for task order and `liberopro.liberopro.envs` for objects), robosuite 1.4.1, mujoco 2.3.7, numpy 1.26.4 | `LIBERO_CONFIG_PATH`, `LB_IMG` [640x480], `LB_FRAME_DT` [0.5], `MUJOCO_GL` |
 | `vlabench_port.py` | VLABench, dm_control 1.0.22, mujoco 3.2.2 | `VLABENCH_ROOT`, `VB_IMG` [480], `VB_CAMERAS` [forward,left], `MUJOCO_GL` |
-| `maniskill2_port.py` | ManiSkill2 0.5, SAPIEN 2.2.2, numpy 1.26.4 | `MS_IMG` [128] |
-| `maniskill3_port.py` | mani_skill 3.0.1, SAPIEN 3.0.3, gymnasium 0.29.1, numpy 1.26.4 | `MS3_IMG` [128], `MS3_CAMERAS` [base_camera], `MS3_SIM_BACKEND` [cpu], `MS3_RENDER_BACKEND` [auto], `MS3_LANG` [task default] |
+| `maniskill2_port.py` | ManiSkill2 0.5, SAPIEN 2.2.2, numpy 1.26.4 | `MS_IMG` [640x480; mobile Panda: its own 400x160] |
+| `maniskill3_port.py` | mani_skill 3.0.1, SAPIEN 3.0.3, gymnasium 0.29.1, numpy 1.26.4 | `MS3_IMG` [640x480], `MS3_CAMERAS` [base_camera], `MS3_SIM_BACKEND` [cpu], `MS3_RENDER_BACKEND` [auto], `MS3_LANG` [task default] |
 | `metaworld_port.py` | metaworld 3.0.0, mujoco 3.3.2, numpy 2.2.6 | `MW_IMG` [480], `MW_CAMERAS` [corner,gripperPOV], `MUJOCO_GL` |
-| `robotwin_port.py` | RoboTwin 2.0 (`aloha-agilex`), SAPIEN 3.0.3, mplib 0.2.1, numpy 1.26.4 (CuRobo optional; expert planner stubbed when absent) | `RT_ROBOTWIN_ROOT` (required), `RT_BODY_YAML` / `STEWARD_PROFILE_PATH`, `RT_TASK_CONFIG` [demo_clean], `RT_INSTRUCTION_TYPE` [unseen], `RT_SEEDS` [check], `RT_SEED_GROUP` [0], `RT_SEED_RECHECK` [auto], `RT_CAMERAS` [head_camera,left_camera,right_camera], `RT_CPU_SHADER` [unset], `RT_CPU_SHADOWS` [1] |
+| `robotwin_port.py` | RoboTwin 2.0 (`aloha-agilex`), SAPIEN 3.0.3, mplib 0.2.1, numpy 1.26.4 (CuRobo optional; expert planner stubbed when absent) | `RT_ROBOTWIN_ROOT` (required), `RT_BODY_YAML` / `STEWARD_PROFILE_PATH`, `RT_TASK_CONFIG` [demo_clean], `RT_INSTRUCTION_TYPE` [unseen], `RT_SEEDS` [check], `RT_SEED_GROUP` [0], `RT_SEED_RECHECK` [auto], `RT_CAMERAS` [head_camera,left_camera,right_camera], `RT_CAMERA_TYPE` [Large_D435], `RT_CPU_SHADER` [unset], `RT_CPU_SHADOWS` [1] |
 | `aloha_port.py` | gym-aloha 0.1.1, dm_control 1.0.14, mujoco 2.3.7, numpy 1.26.4 | `ALOHA_CAMERAS` [top], `ALOHA_W` [640], `ALOHA_H` [480], `ALOHA_FRAME_DT` [0.5], `ALOHA_LANG` [task default], `MUJOCO_GL` |
 | `molmospaces_port.py` | molmo-spaces 0.2.9, mujoco 3.5.0, molmospaces_resources 0.0.2, offline `nltk_data` | `MLSPACES_ASSETS_DIR` (local assets dir, required unless `--allow-download`), `NLTK_DATA` (offline corpora), `MS_CAMERAS` [all official episode cameras], `MS_POLICY_DT_MS` [66.0], `MS_FRAME_DT` [0.5], `MUJOCO_GL` |
+
+Camera size: the LIBERO, LIBERO-Plus, LIBERO-PRO, RoboCasa, ManiSkill, CALVIN and RoboTwin ports serve 640x480 images by default, the size of Steward's Cobot cameras. `LB_IMG`, `RC_CAMERA_SIZE`, `MS_IMG`, `MS3_IMG` and `CV_IMG` take `N` (N×N), `WxH` or `0` (the benchmark's own size: 128x128, or 200x200 for CALVIN); RoboTwin takes a camera type in `RT_CAMERA_TYPE` (`config` for its own 320x240). Camera poses and vertical fields of view never change, so a 4:3 image sees wider than a square one. `eval.json` records `camera_size` and `official_camera_size`; compare with published numbers only when both `official_comparable` and `official_camera_size` are true. The LIBERO v2.1 test split keeps the 128x128 its protocol fixes unless `LB_IMG` is set. LIBERO-Plus Sensor Noise tasks default to 128x128 and accept only square sizes up to 256, the limit of their corruption functions.
 
 Every port with a generated Steward body reads `STEWARD_BODY` and `STEWARD_PROFILE_PATH` (the body's profile in `steward/embodiments/generated/`). The LIBERO, LIBERO-Plus (except Camera Viewpoints perturbation tasks), and LIBERO-PRO ports refuse an episode whose `agentview` camera is more than 1 mm from the profile's pose. The LIBERO v2.1 test selects table, floor, living room or study mounts.
 
@@ -59,7 +61,7 @@ One-time NPU setup on an 8-card Ascend host:
 
 ```sh
 python steward/tools/embodiment_from_model.py calvin-panda --out /tmp/gen        # likewise libero-mounted-panda, vlabench-franka, maniskill2-panda, maniskill3-panda, metaworld-sawyer, robotwin-aloha-agilex, molmospaces-franka
-python steward/benchmarks/robot_ports/tools/camera_size.py /tmp/gen/calvin-panda.yaml calvin-panda.yaml 200 "CALVIN static camera 200x200"
+python steward/benchmarks/robot_ports/tools/camera_size.py /tmp/gen/calvin-panda.yaml calvin-panda.yaml 640x480 "Steward's Cobot camera size 640x480; the benchmark's own size is 200x200 (merged_config static camera)"
 python steward/benchmarks/robot_ports/tools/calvin_reach_probe.py $CALVIN_BASE jobs.json lift_red_block_table__r00 cv_reach.json   # in the CALVIN environment
 python steward/benchmarks/robot_ports/tools/mask_envelope.py calvin-panda.yaml cv_reach.json calvin-panda.yaml
 python steward/benchmarks/robot_ports/tools/metaworld_planar_profile.py /tmp/gen/metaworld-sawyer.yaml metaworld-sawyer.yaml

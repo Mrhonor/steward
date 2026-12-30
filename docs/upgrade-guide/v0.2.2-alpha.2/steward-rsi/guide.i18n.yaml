@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.2-alpha.2/steward-rsi/guide.md
+/:
+  en: 46569f66d093163b
+  zh: 01b161c765802282
+/steward-uses-one-rsi-bundle:
+  en: c940c2b5497d8170
+  zh: e59e3c7832ae1c3d
+/steward-uses-one-rsi-bundle/change:
+  en: e4283b4b54924e87
+  zh: e54b26b36cce9044
+/steward-uses-one-rsi-bundle/migration:
+  en: 9f64c64640ec4d6f
+  zh: cdc801772bb36e38

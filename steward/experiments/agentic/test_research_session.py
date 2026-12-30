@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from contextlib import redirect_stdout
 from io import StringIO
 import os
@@ -32,6 +33,29 @@ SCRIPT = "scratch/check.py"
 PROGRAM = "from steward.ego.segmenter import prompts\nprint(prompts(['a', 'b', 'c', 'b']))\n"
 TAG = "b-libero-85"
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUB" "AScY42YAAAAASUVORK5CYII="
+
+
+class ResearchRetry(unittest.TestCase):
+    def test_timeout_retries_the_unsaved_request_only(self):
+        role = "evolver-research"
+        args = (role, "survey", {"phase": "investigate"}, {}, None, actors.role_model(role))
+        response = {"actions": [{"op": "ready"}]}
+        attempts = [actors.ResearchTimeout(), actors.ResearchTimeout(), response]
+        with patch.object(actors, "_request_once", side_effect=attempts) as request, \
+                patch.object(actors.time, "sleep") as delay, redirect_stdout(StringIO()):
+            self.assertEqual(actors._request(*args, images=("frame.png",)), response)
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(request.call_args_list, [request.call_args] * 3)
+            self.assertEqual([call.args for call in delay.call_args_list], [(15,), (30,)])
+
+    def test_timeouts_are_bounded_and_do_not_retry_reviews_or_invalid_replies(self):
+        for role, error, count in (("evolver-research", actors.ResearchTimeout, 3),
+                                   ("evolver-research", ValueError, 1), ("verifier", actors.ResearchTimeout, 1)):
+            with self.subTest(role=role, error=error), patch.object(actors.time, "sleep"), \
+                    patch.object(actors, "_request_once", side_effect=error) as request, redirect_stdout(StringIO()):
+                with self.assertRaises(error):
+                    actors._request(role, "survey", {}, {}, None, actors.role_model(role), images=())
+                self.assertEqual(request.call_count, count)
 
 
 def action(op, path="", text="", **fields):
@@ -147,6 +171,9 @@ class TestResearchSession(unittest.TestCase):
         )
         if self.outcomes:
             result.update(self.outcomes.pop(0))
+        result.update(reason="finished", stderr="", truncated=False, timed_out=False,
+                      stderr_sha256=hashlib.sha256(b"").hexdigest(),
+                      stdout_sha256=hashlib.sha256(result["stdout"].encode()).hexdigest())
         return result
 
     def propose(self):
@@ -154,6 +181,60 @@ class TestResearchSession(unittest.TestCase):
 
     def directory(self, attempt="draft"):
         return self.state / "research" / ("r01-" + attempt)
+
+    def test_fetch_shows_selected_cells_before_truncated_index_and_ignores_stale_results(self):
+        import test_research_evidence as evidence
+
+        fixture = evidence.ResearchEvidence()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        lab = research.Lab(1, 0, self.parent, self.parent, self.base, {}, [], [])
+        fixture.log("cells", *[{} for _ in range(150)], fixture.row, dict(fixture.row, ok=False))
+        fetch = action("fetch", tag=fixture.tag, frames=[152, 151])
+        with patch.object(research, "call", return_value=fixture.collect(fetch["frames"])):
+            previous = lab.act(fetch, {})
+        self.assertIn("result.json", previous["selected_cells"][0]["files"])
+        (fixture.cell / "result.json").unlink()
+        (fixture.cell / "error.txt").write_text("KeyError: 'missing'")
+        current = fixture.collect(fetch["frames"])
+        with patch.object(research, "call", return_value=current):
+            lab.execute_batch("investigate", 0, batch(fetch)[1], "ready")
+            with self.assertRaisesRegex(ValueError, "selection"):
+                lab.act(action("fetch", tag=fixture.tag, frames=[151]), {})
+        reply = json.loads(lab.context()[0]["result"])
+        self.assertEqual(next(iter(reply)), "selected_cells")
+        self.assertIn("[truncated", reply["index"])
+        self.assertEqual(reply["selected_cells"], [
+            dict(n=152, status="failed", files=["f0.npz", "program.py", "view.png"], has_exception=True,
+                 same_rgbd_as=151),
+            dict(n=151, status="ok", files=["f0.npz", "program.py", "view.png"], has_exception=False),
+        ])
+        self.assertTrue((lab.ws.root / "evidence" / fixture.tag / "frames/152/result.json").is_file())
+
+    def test_joint_draft_from_workspace_to_verifier_and_resume(self):
+        path = self.source / policy.EXPLORER_PROMPT
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"Inspect the first two masks.\n")
+        self.base = baseline96.load_baseline()
+        self.parent = dict(self.base, robot=policy.encode({MODULE: PARENT}))
+        self.enterContext(patch.object(roles, "base", self.base))
+        self.replies = [
+            INSPECT, assessment(),
+            batch(action("edit", MODULE, "", old="[:2]"),
+                  action("edit", policy.EXPLORER_PROMPT, "all masks", old="the first two masks"),
+                  action("policy", "guidance", "Compare masks before selecting a target."),
+                  WRITE, RUN, action("diff")),
+            batch(SUBMIT), review(),
+        ]
+        candidate, _ = self.propose()
+        self.assertEqual(self.diagnostics, [{MODULE: DRAFT, policy.EXPLORER_PROMPT: "Inspect all masks.\n"}])
+        reviewed = self.prompts[-1][1]
+        for line in ("Inspect all masks.", "Compare masks before selecting a target."):
+            self.assertIn(line, reviewed["robot_diff"]["round_parent"])
+            self.assertIn(line, reviewed["explorer_instructions"]["candidate"])
+        self.assertTrue(reviewed["explorer_instructions"]["changed_from_frozen"])
+        self.assertEqual(candidate, self.propose()[0])
+        self.assertEqual(path.read_bytes(), b"Inspect the first two masks.\n")
 
     def test_real_rewrite_reaudits_source_remeasures_and_resumes(self):
         self.replies = [
@@ -288,6 +369,155 @@ class TestResearchSession(unittest.TestCase):
         self.assertTrue(next(row for row in journal if row["op"] == "submit")["error"])
         self.assertEqual([t["kind"] for t in candidate["research"]["tests"]], ["diagnostic"])
 
+    def test_deleting_inherited_code_is_visible_to_probe_and_formal_review(self):
+        # FROZEN -> PARENT changes the slice. The candidate restores the
+        # frozen slice while keeping another edit, hence the two diffs differ.
+        restored = FROZEN + "\ndef passthrough(words):\n    return list(words)\n"
+        item = dict(image="sha256:"+"e"*64, selected=[1], index_sha256="a"*64)
+        self.outcomes = [dict(item, stdout="before"), dict(item, stdout="after")]
+        self.replies = [
+            INSPECT, assessment(),
+            batch(WRITE, action("write", MODULE, restored), dict(RUN, old="parent"), RUN,
+                  action("explore", text="Probe restored slice.", tag="libero-85")),
+            ("verifier", {"allow": False, "reason": "Not enough evidence."}),
+            batch(SUBMIT), review(),
+        ]
+        explorer = SimpleNamespace(collect=lambda *args: self.fail("refused probe dispatched"))
+        with patch.dict(os.environ, RSI_RESEARCH_PROBES="1"), patch.dict(sys.modules, experiment96=explorer):
+            candidate, _ = self.propose()
+        probe, = [data for role, data, _ in self.prompts if role == "verifier" and "question" in data]
+        self.assertIn("-    return words[:2]", probe["robot_diff"]["round_parent"])
+        self.assertNotIn("words[:2]", probe["robot_diff"]["frozen"])
+        self.assertEqual(probe["comparisons"]["round_parent"], research.policysha(self.parent))
+        self.assertEqual(probe["comparisons"]["candidate"], candidate["research"]["sha256"])
+        comparison, = probe["matched_diagnostics"]
+        self.assertEqual(comparison["round_parent"]["stdout"], "before")
+        self.assertEqual(comparison["candidate"]["stdout"], "after")
+        self.assertEqual(candidate["research"]["matched_diagnostics"], [comparison])
+        self.assertEqual([t["stdout"] for t in probe["tests"]], ["after"])
+        lab = research.Lab.__new__(research.Lab)
+        lab.parent, lab.frozen, lab.log = self.parent, self.base, load(self.directory() / "log.json")
+        record = next(r for r in lab.log if r.get("measurement", {}).get("revision") == "parent")
+        for field, bad in (("index_sha256","f"*64), ("image","other"), ("tag","b-libero-99"),
+                           ("selected",[2]), ("program","wrong"), ("program_sha256","bad"),
+                           ("ok",False), ("robot_sha256","bad"), ("stdout","altered"),
+                           ("stderr_sha256","bad"), ("timed_out",True), ("truncated",True)):
+            with self.subTest(field=field), patch.dict(record["measurement"], {field:bad}):
+                self.assertFalse(lab.parent_comparisons(candidate))
+
+    def test_formal_review_keeps_earlier_three_way_controls_and_probes(self):
+        item = dict(image="sha256:"+"e"*64, selected=[1], index_sha256="a"*64,
+                    estimate_inputs=["source_list_omitted"])
+        outputs = ["parent", "frozen", "begin" + "x"*3000 + "boundary"]
+        self.outcomes = [dict(item, stdout=v) for v in outputs]
+        self.replies = [INSPECT, assessment(),
+                        batch(WRITE, action("write", MODULE, DRAFT), dict(RUN, old="parent"),
+                              dict(RUN, old="frozen"), RUN),
+                        batch(RUN, RUN, RUN, SUBMIT), review()]
+        candidate, _ = self.propose()
+        formal, = [d for role,d,_ in self.prompts if role == "verifier"]
+        info = formal["candidate"]["research"]
+        self.assertEqual([t["stdout"] for t in info["tests"]], ["control result"]*3)
+        comparison, = info["matched_diagnostics"]
+        self.assertEqual(comparison["estimate_inputs"],["source_list_omitted"])
+        self.assertEqual(comparison["program"], PROGRAM)
+        self.assertFalse(comparison["program_clipped"])
+        for name,value in zip(("round_parent","frozen","candidate"), outputs):
+            self.assertEqual(comparison[name]["stdout"], value)
+            self.assertFalse(comparison[name]["review_clipped"])
+        lab = research.Lab.__new__(research.Lab)
+        lab.parent, lab.frozen, lab.log = self.parent, self.base, load(self.directory() / "log.json")
+        logged = [r for r in lab.log if r.get("measurement",{}).get("image")]
+        self.assertEqual(len(logged), 3)
+        with patch.dict(logged[0]["measurement"], estimate_inputs=["missing"]):
+            pair, = lab.parent_comparisons(candidate)
+            self.assertNotIn("estimate_inputs", pair)
+        with patch.dict(logged[1]["measurement"], index_sha256="b"*64):
+            pair, = lab.parent_comparisons(candidate)
+            self.assertNotIn("frozen", pair)
+        long_output = "start" + "x"*6000 + "end"
+        with patch.dict(logged[2]["measurement"], stdout=long_output,
+                        stdout_sha256=hashlib.sha256(long_output.encode()).hexdigest()):
+            pair, = lab.parent_comparisons(candidate)
+            shown = pair["candidate"]
+            self.assertTrue(shown["review_clipped"])
+            self.assertFalse(shown["truncated"])
+            self.assertTrue(shown["stdout"].startswith("start") and shown["stdout"].endswith("end"))
+            self.assertLess(len(shown["stdout"]), len(long_output))
+        with patch.dict(logged[0]["measurement"], tag="h-b-libero-85"):
+            self.assertEqual(lab.parent_comparisons(candidate), [])
+        def probe(tag):
+            return dict(policy=research.policysha(candidate),
+                        measurement=dict(kind="exploration", scored=False, tag=tag))
+        lab.log[:0] = [probe("x0100-libero-85"), probe("x0101-robotwin-0")]
+        recent = lab.evidence_for_review(candidate)
+        self.assertEqual([r["tag"] for r in recent[:2]], ["x0100-libero-85", "x0101-robotwin-0"])
+        self.assertEqual(len(recent), 5)
+        lab.log.append(dict(logged[2], measurement=dict(logged[2]["measurement"], ok=False)))
+        self.assertEqual(lab.parent_comparisons(candidate), [])
+
+    def test_guidance_probe_separates_current_edit_from_inherited_robot(self):
+        lab = research.Lab.__new__(research.Lab)
+        lab.parent, lab.frozen, lab.log = self.parent, self.base, []
+        candidate = dict(self.parent, guidance="Check the target reference before releasing.")
+        result = lab.probe_evidence(candidate, {})
+        self.assertEqual(result["change_scope"], dict(
+            changed_from_parent=["guidance"], inherited_from_parent=["robot"],
+            cpu_robot_comparison="unchanged_robot"))
+        self.assertEqual(result["matched_diagnostics"], [])
+        self.assertIn("guidance.txt", result["robot_diff"]["round_parent"])
+        self.assertNotIn(MODULE, result["robot_diff"]["round_parent"])
+        self.assertIn(MODULE, result["robot_diff"]["frozen"])
+        self.assertTrue(result["explorer_instructions"]["changed_from_parent"])
+        self.assertIn(candidate["guidance"], result["explorer_instructions"]["candidate"])
+        self.assertEqual(result["tests"], [])
+        self.assertNotIn("allow", result)
+        restored = lab.comparison_evidence(self.base)
+        self.assertEqual(restored["change_scope"]["changed_from_parent"], ["robot"])
+        self.assertEqual(restored["change_scope"]["cpu_robot_comparison"], "applicable")
+        self.assertEqual(restored["matched_diagnostics"], [])
+        mixed = lab.comparison_evidence(dict(candidate, robot=policy.encode({MODULE: DRAFT})))
+        self.assertEqual(mixed["change_scope"]["changed_from_parent"], ["guidance", "robot"])
+        self.assertEqual(mixed["change_scope"]["inherited_from_parent"], [])
+
+    def test_public_controls_share_space_and_disclose_omissions(self):
+        sample = dict(image="sha256:"+"e"*64, selected=[1], index_sha256="a"*64, stdout="observed")
+        self.outcomes = [sample.copy() for _ in range(3)]
+        self.replies = [INSPECT, assessment(),
+                        batch(WRITE, action("write", MODULE, DRAFT), dict(RUN, old="parent"),
+                              dict(RUN, old="frozen"), RUN, SUBMIT), review()]
+        candidate, _ = self.propose()
+        lab = research.Lab.__new__(research.Lab)
+        lab.parent, lab.frozen = self.parent, self.base
+        logged = [r for r in load(self.directory() / "log.json") if r.get("measurement",{}).get("image")]
+        self.assertEqual(len(logged), 3)
+
+        def triple(tag, frame, long=False):
+            for row in logged:
+                m = dict(row["measurement"], tag=tag, selected=[frame])
+                if long:
+                    for key, n in (("program", 10000), ("stdout", 4096), ("stderr", 1024)):
+                        m[key] = "a"*n
+                        m[key+"_sha256"] = hashlib.sha256(m[key].encode()).hexdigest()
+                yield dict(row, measurement=m)
+
+        tags = ["b-robotwin-31", "b-robotwin-28", "x1010-libero-3"]
+        lab.log = [r for t in tags for r in triple(t, 1)]
+        info = lab.comparison_evidence(candidate)
+        self.assertEqual([p["tag"] for p in info["matched_diagnostics"]], tags[::-1])
+        self.assertNotIn("matched_diagnostics_omitted", info)
+        for n in range(2, 8):
+            lab.log.extend(triple(tags[-1], n))
+        probe = lab.probe_evidence(candidate, {})
+        self.assertEqual(probe["matched_diagnostics_omitted"], 3)
+        self.assertEqual([p["tag"] for p in probe["matched_diagnostics"][:3]], tags[::-1])
+        self.assertEqual(probe["matched_diagnostics"][0]["selected"], [7])
+        lab.log = [r for i,t in enumerate([tags[0], tags[2], tags[2]]) for r in triple(t, i+1, True)]
+        values = lab.comparison_evidence(candidate)
+        self.assertEqual(values["matched_diagnostics_omitted"], 1)
+        self.assertEqual([p["tag"] for p in values["matched_diagnostics"]], [tags[2], tags[0]])
+        self.assertLessEqual(sum(len(json.dumps(p,ensure_ascii=False)) for p in values["matched_diagnostics"]), 56000)
+
     def test_parent_control_cannot_replace_candidate_diagnostic(self):
         self.replies = [
             INSPECT,
@@ -301,6 +531,51 @@ class TestResearchSession(unittest.TestCase):
         self.assertEqual([bool(r.get("error")) for r in journal if r["op"] == "submit"], [True, False])
         self.assertEqual(candidate["research"]["tests"][0]["revision"], "current")
         self.assertEqual(checked["decision"], "trial")
+
+    def test_returned_code_can_be_reviewed_again_with_new_controls_only(self):
+        control = dict(image="sha256:"+"e"*64, selected=[1], index_sha256="a"*64)
+        self.outcomes = [control.copy() for _ in range(6)]
+        self.replies = [
+            INSPECT, assessment(),
+            batch(WRITE, action("write", MODULE, DRAFT), dict(RUN, old="parent"), RUN, SUBMIT),
+            review(False),
+            INSPECT, assessment(),
+            batch(WRITE, SUBMIT),  # no fresh diagnostic
+            batch(dict(RUN, old="parent"), RUN, SUBMIT),  # identical comparison
+            batch(dict(RUN, old="frozen"), SUBMIT),  # new third arm on the same input
+            review(),
+        ]
+        candidate, checked = self.propose()
+        self.assertEqual(checked["decision"], "trial")
+        first = load(self.directory() / "submission.json")
+        self.assertEqual(first["research"]["sha256"], candidate["research"]["sha256"])
+        self.assertNotIn("evidence_only", first["research"])
+        self.assertEqual(candidate["research"]["evidence_only"],
+                         dict(previous="r01-draft", new_controls=1, new_probes=0))
+        journal = load(self.directory("rewrite") / "log.json")
+        submitted = [r for r in journal if r["op"] == "submit"]
+        self.assertEqual([bool(r.get("error")) for r in submitted], [True, True, False])
+        self.assertIn("No new evidence", submitted[1]["result"])
+        reviews = [data for role,data,_ in self.prompts if role == "verifier"]
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(reviews[-1]["candidate"]["research"], candidate["research"])
+        self.assertEqual(self.propose(), (candidate, checked))
+        self.assertFalse(roles.path(2, "input").exists())
+        lab = research.Lab.__new__(research.Lab)
+        lab.n, lab.attempt, lab.root = 1, 1, self.directory("rewrite")
+        lab.parent, lab.frozen = self.parent, self.base
+        lab.history = [dict(draft=first, verifier=dict(decision="reject"))]
+        files = {k:candidate[k] for k in self.base}
+        info = candidate["research"]
+        with self.assertRaisesRegex(ValueError, "returned draft"):
+            lab.evidence_revision(files, info)
+        lab.history[-1]["verifier"]["decision"] = "revise"
+        probe = dict(kind="exploration", tag="x0110-libero-85", scored=False)
+        fresh = dict(info, matched_diagnostics=[], tests=[probe])
+        self.assertEqual(lab.evidence_revision(files, fresh)["new_probes"], 1)
+        for tag in ("x0100-libero-85", "x0210-libero-85", "h-x0110-libero-85"):
+            with patch.dict(probe, tag=tag), self.assertRaisesRegex(ValueError, "No new evidence"):
+                lab.evidence_revision(files, fresh)
 
     def test_repeated_return_pauses_and_resumes_same_round(self):
         def draft(version):

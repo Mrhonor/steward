@@ -2821,8 +2821,8 @@ def evaluate_container_containment(
 
 
 def _run_e2rua_probe(report: dict[str, Any], vision_spec: dict[str, Any] | None) -> dict[str, Any]:
-    """Run sibling rsi/e2rua_probe.py (works under ``python -IB``; catches import/runtime errors fail-closed)."""
-    probe_path = Path(__file__).resolve().parent.parent / "rsi" / "e2rua_probe.py"
+    """Run sibling e2rua_probe.py (works under ``python -IB``; catches import/runtime errors fail-closed)."""
+    probe_path = Path(__file__).resolve().parent / "e2rua_probe.py"
     if not probe_path.is_file():
         return {
             "available": False,

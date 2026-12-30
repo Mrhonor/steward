@@ -20,6 +20,8 @@ Each port starts one official episode of its benchmark and serves Steward's robo
 
 \* ALOHA serves dual-arm ViperX 300s (`vx300s`) joints directly over the robot-port API. No generated Steward body profile is shipped for it yet because `steward/src/steward/assets/generated.py` and `steward/src/steward/ego/bodies.py` currently support single-arm `grid` bodies and dual-arm AgileX `piper` bodies only.
 
+CALVIN, LIBERO, LIBERO-Plus, LIBERO-PRO, ManiSkill2, ManiSkill3 and RoboTwin 2.0 serve 640x480 images by default; [`setup.md`](setup.md) lists the exceptions and the variable that restores the official size.
+
 Success is the benchmark's own check after every step, written to `$STEWARD_EVAL_FD` (or `<out>/eval.json`), never to the robot port.
 
 ## Running
@@ -75,7 +77,7 @@ MLSPACES_ASSETS_DIR=/path/to/assets NLTK_DATA=/path/to/nltk_data \
 
 ## Bodies
 
-The profiles in `steward/embodiments/generated/` are generated from each benchmark's own robot model files by `steward/tools/embodiment_from_model.py`; `generated.sources` records every file read and its sha256. The cameras are listed at the official observation size (`tools/camera_size.py`). Two profiles are narrowed by measurement:
+The profiles in `steward/embodiments/generated/` are generated from each benchmark's own robot model files by `steward/tools/embodiment_from_model.py`; `generated.sources` records every file read and its sha256. The cameras are listed at the size their port serves by default (`tools/camera_size.py`). Two profiles are narrowed by measurement:
 
 - `calvin-panda`: CALVIN's own IK holds a lower ceiling than the URDF allows (at reach 0.35 m it holds lift 0.70 m, not 0.85 m). `tools/calvin_reach_probe.py` commands tool-down cells through the CALVIN port and `tools/mask_envelope.py` drops the envelope cells above the highest held lift at each reach (`arms[0].envelope.measured`).
 - `metaworld-sawyer`: MetaWorld moves the hand by translation only (mocap). `tools/metaworld_planar_profile.py` gives the planar arm a pivot at the centre of the hand's box, a reach out to the largest circle inside the box, the box's lifts, and wrist angles 0 only; the root body and the cameras on it move with the pivot (the root sits at `-pivot` in the pivot frame).

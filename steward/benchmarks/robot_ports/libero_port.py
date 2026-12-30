@@ -3,8 +3,9 @@
 The episode is LIBERO's own ``OffScreenRenderEnv`` for a benchmark task (``libero.libero.benchmark``), reset to the
 task's k-th official initial state (``get_task_init_states``), then the evaluation's 5 zero-action steps, then at most
 ``--max-steps`` official env.step calls (LIBERO ``configs/eval/default.yaml`` max_steps 600). Cameras: LIBERO's
-default ``agentview`` and ``robot0_eye_in_hand`` at the evaluation size (``configs/data/default.yaml`` img_h/img_w
-128), RGB plus depth (robosuite's camera_depths switch; metres via get_real_depth_map). Success: ``env.check_success()``
+default ``agentview`` and ``robot0_eye_in_hand`` at ``LB_IMG`` (default ``640x480``, as Steward's Cobot cameras; ``128`` is
+LIBERO's evaluation size in ``configs/data/default.yaml`` img_h/img_w), RGB plus depth of the same size
+(robosuite's camera_depths switch; metres via get_real_depth_map). Success: ``env.check_success()``
 after every env.step, on the evaluator channel only (``<out>/eval.json`` or ``$STEWARD_EVAL_FD``).
 
 Robot routes (same as the RoboCasa / SimplerEnv ports):
@@ -41,7 +42,8 @@ import renderer_factory as rf  # noqa: E402
 
 BODY = os.environ.get("STEWARD_BODY", "libero-mounted-panda")
 CAMERAS = ("agentview", "robot0_eye_in_hand")
-IMG = int(os.environ.get("LB_IMG", "128"))  # LIBERO evaluation size (configs/data/default.yaml img_h/img_w)
+OFFICIAL_SIZE = (128, 128)  # configs/data/default.yaml img_w, img_h
+IMG_W, IMG_H = rf.camera_size("LB_IMG") or OFFICIAL_SIZE
 WAIT_STEPS = 5  # LIBERO evaluate.py: "simulate the physics without any actions" x5 after set_init_state
 
 
@@ -79,6 +81,8 @@ class TorchRenderCameras(rf.SidecarCameras):
 
 
 class LiberoPort:
+    deferred = None  # renderer_factory.DeferredCameras, or None: images come from the last env.step's observations
+
     def __init__(self, suite: str, task_id: int, init: int, out: str, max_steps: int, frame_dt: float):
         import mujoco
         import torch
@@ -93,7 +97,7 @@ class LiberoPort:
         self.task_name, self.instruction = task.name, task.language
         native = rf.is_native()
         kw = {"bddl_file_name": os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file),
-              "camera_heights": IMG, "camera_widths": IMG}
+              "camera_heights": IMG_H, "camera_widths": IMG_W}
         if native:
             kw["camera_depths"] = True
         else:
@@ -106,11 +110,13 @@ class LiberoPort:
         self.obs = self.env.set_init_state(states[init])
         for _ in range(WAIT_STEPS):
             self.obs, _r, _done, _info = self.env.step(np.zeros(7))
+        if native:
+            self.deferred = rf.DeferredCameras(self.env.env, CAMERAS, self.obs)
         sim = self.env.env.sim
         self.sim, self.m, self.d = sim, sim.model._model, sim.data._data
         m = self.m
         self.episode = f"libero-{suite}-t{task_id}-i{init}"
-        self.cameras = {c: (IMG, IMG) for c in CAMERAS}
+        self.cameras = {c: (IMG_W, IMG_H) for c in CAMERAS}
         self.renderer = rf.load_mujoco_renderer(self, hide_groups=(0,), hide_sites=False)
         robot = self.env.env.robots[0]
         self.arm_ctrl = robot.controller
@@ -221,11 +227,11 @@ class LiberoPort:
         from robosuite import macros
 
         flip = macros.IMAGE_CONVENTION == "opengl"
-        rgb = self.obs[f"{cam}_image"]
+        rgb, raw = self.deferred.read(cam) if self.deferred else (self.obs[f"{cam}_image"], self.obs[f"{cam}_depth"])
         # robosuite.utils.camera_utils.get_real_depth_map (that module also imports h5py, absent in LIBERO's env)
         extent = float(self.m.stat.extent)
         near, far = float(self.m.vis.map.znear) * extent, float(self.m.vis.map.zfar) * extent
-        depth = (near / (1.0 - np.asarray(self.obs[f"{cam}_depth"], float) * (1.0 - near / far)))[..., 0]
+        depth = (near / (1.0 - np.asarray(raw, float) * (1.0 - near / far)))[..., 0]
         if flip:
             rgb, depth = rgb[::-1], depth[::-1]
         return np.ascontiguousarray(rgb), np.asarray(depth, dtype=np.float64)
@@ -341,7 +347,9 @@ class LiberoPort:
                "lang": self.instruction, "horizon_steps": self.max_steps, "control_freq": self.env.env.control_freq,
                "steps": self.steps, "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
                "success": self.success_step is not None, "success_step": self.success_step, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": rf.effective_renderer(self),
+               "telemetry_frames": self.telemetry_frames, "body": BODY, "camera_size": [IMG_W, IMG_H],
+               "official_camera_size": (IMG_W, IMG_H) == OFFICIAL_SIZE,
+               "renderer": rf.effective_renderer(self),
                "renderer_runtime": getattr(self.renderer, "info", None),
                "official_comparable": renderer_choice() == "native", "goal": self._goal_detail()}
         tmp = os.path.join(self.out, "eval.json.tmp")
@@ -425,7 +433,7 @@ def serve(backend, host: str, port: int, banner: str = "") -> None:
             self._handle("POST")
 
     server = HTTPServer((host, port), Handler)  # single thread: the GL context belongs to this thread
-    print(f"robot port up on {host}:{port} {banner}", flush=True)
+    print(f"robot port up on {host}:{server.server_port} {banner}", flush=True)
     server.serve_forever()
 
 

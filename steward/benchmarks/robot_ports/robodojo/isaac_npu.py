@@ -32,10 +32,10 @@ class IsaacNpu(KitFree):
     def __init__(self, profile, assets, task, path, device=0, *, compress_table=False, conveyor_mode="surface"):
         if conveyor_mode != "surface" and "conveyor" not in task:
             raise ValueError("Graph drive requires an X5 conveyor task")
-        if compress_table and task != "fold_clothes":
+        if compress_table and task not in {"fold_clothes", "fold_clothes_random"}:
             raise ValueError("Table-layer compression requires fold_clothes")
         factory = NpuStack
-        if task == "fold_clothes":
+        if task in {"fold_clothes", "fold_clothes_random"}:
             from npu_fold import NpuFold
             factory = partial(NpuFold, compress_table=True) if compress_table else NpuFold
         elif task not in {"stack_blocks", "stack_blocks_by_language"}:
@@ -68,4 +68,6 @@ class IsaacNpu(KitFree):
                       solver="ascendc-x5-impulses", kernel_sha256=world.digest, view=view)
         if hasattr(self.engine, "cloth"):
             result.update(solver="ascendc-x5-garment", cloth=self.engine.cloth.evidence())
+            if getattr(self.engine, "clutter", None) is not None:
+                result["clutter"] = self.engine.clutter.solver.evidence()
         return result

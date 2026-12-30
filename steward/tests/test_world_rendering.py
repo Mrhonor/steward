@@ -117,7 +117,7 @@ def test_explicit_hybrid_delegates_configuration_to_the_adapter(monkeypatch, bac
     assert mujoco.Renderer is native
 
 
-@pytest.mark.parametrize("backend", ["npu_hybrid", "npu_dynamic"])
+@pytest.mark.parametrize("backend", ["npu_hybrid"])
 def test_gallery_rejects_manual_backends_before_loading_scenes(monkeypatch, tmp_path, capsys, backend):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import render_world_gallery as gallery

@@ -16,6 +16,7 @@ import socket
 import socketserver
 import stat
 import threading
+import time
 from urllib.parse import parse_qsl, urlencode
 
 # Public robot ports, Sam3Client, point_location and UniversalLiteRuntime.
@@ -69,9 +70,115 @@ _FORM = re.compile(r"multipart/form-data; *boundary=[a-zA-Z0-9_.-]{1,70}", re.I)
 _LOCAL = "127.0.0.1"
 
 
+class SamStartup:
+    """Host-side union of SAM relay intervals. No per-request or payload storage."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._requests = self._pending = self._failed = 0
+        self._wait = 0.0
+        self._since = self._last_end = None
+        self._final = None
+
+    def _begin(self):
+        with self._lock:
+            if self._final is not None:
+                return False
+            if not self._pending:
+                self._since = time.monotonic()
+            self._requests += 1
+            self._pending += 1
+            return True
+
+    def _end(self, success):
+        with self._lock:
+            if self._final is not None:
+                return
+            self._pending -= 1
+            if not success:
+                self._failed += 1
+            if not self._pending:
+                self._last_end = time.monotonic()
+                self._wait += self._last_end - self._since
+                self._since = None
+
+    def _snapshot(self, now):
+        if self._final is not None:
+            return self._final.copy()
+        wait = self._wait
+        if self._since is not None:
+            wait += max(0.0, now - self._since)
+        if self._last_end is not None:
+            # The caller may have sampled now just before the last callback took the lock.
+            wait = max(0.0, wait - max(0.0, self._last_end - now))
+        return dict(wait_s=wait, requests=self._requests, pending=self._pending, failed=self._failed)
+
+    def snapshot(self, now: float) -> dict:
+        with self._lock:
+            return self._snapshot(now)
+
+    def finish(self, now: float) -> dict:
+        """Freeze the counters at the startup boundary, including any in-flight requests."""
+        with self._lock:
+            if self._final is None:
+                self._final = self._snapshot(now)
+            return self._final.copy()
+
+
 class _Denied(Exception):
     def __init__(self, status=403):
         self.status = status
+
+
+class ExplorerLaunch:
+    """Host-only admission for an isolated robot and its Explorer-facing Ego relay."""
+
+    def __init__(self, terminal):
+        self._terminal = terminal
+        self._handoff = threading.Lock()
+        self._lock = threading.Lock()
+        self._early = set()
+        self._phase = "preflight"
+        self.rejected = 0
+
+    @contextlib.contextmanager
+    def launching(self, alive):
+        # Hold only the inbound Ego handoff. Robot traffic during launch is
+        # still preflight traffic, even if the actor starts very quickly.
+        with self._handoff:
+            with self._lock:
+                if self._phase != "preflight" or self._terminal.is_set():
+                    raise RuntimeError("Explorer launch unavailable")
+                self._phase = "launching"
+            active = False
+            try:
+                yield
+                active = alive()
+            finally:
+                with self._lock:
+                    self._phase = "active" if active and not self._terminal.is_set() else "failed"
+
+    def require_explorer(self, connection):
+        # A new actor can issue its first request before Popen returns.
+        with self._handoff, self._lock:
+            if self._phase != "active" or connection in self._early or self._terminal.is_set():
+                raise _Denied(409)
+
+    def accept(self, connection, kind):
+        # Remember the phase before scheduling a handler or reading a slow body.
+        with self._lock:
+            if self._phase == "preflight" or (kind == "robot" and self._phase == "launching"):
+                self._early.add(connection)
+
+    def forget(self, connection):
+        with self._lock:
+            self._early.discard(connection)
+
+    def require_motion(self, connection):
+        with self._lock:
+            if self._phase != "active" or connection in self._early:
+                self.rejected += 1
+                raise _Denied(409)
 
 
 def _route(kind, method, raw):
@@ -96,8 +203,9 @@ def _route(kind, method, raw):
 class _Upstream(http.client.HTTPConnection):
     """Connect once to a configured socket, ignoring Host and proxy settings."""
 
-    def __init__(self, target, timeout):
+    def __init__(self, target, timeout, terminal=None):
         self.target = target
+        self.terminal = terminal
         super().__init__(_LOCAL, target if isinstance(target, int) else 80, timeout=timeout)
 
     def connect(self):
@@ -109,6 +217,16 @@ class _Upstream(http.client.HTTPConnection):
             self.sock.connect(str(self.target))
         else:
             super().connect()
+
+    def send(self, data):
+        # The last admission check is at the first outbound write, after
+        # parsing, preparing headers and connecting. Once admitted, the body
+        # and reply can drain without holding up the host's termination path.
+        if self.terminal is not None:
+            if self.terminal.is_set():
+                raise _Denied(409)
+            self.terminal = None
+        return super().send(data)
 
 
 class _Handler(socketserver.StreamRequestHandler):
@@ -175,9 +293,37 @@ class _Handler(socketserver.StreamRequestHandler):
         return method, path, body, outbound
 
     def _relay(self, request):
+        if self.server.stopping.is_set():
+            raise _Denied(503)
+        timer = self.server.startup
+        if timer is None or request[:2] != ("POST", "/api/segment") or not timer._begin():
+            return self._forward(request)
+        success = False
+        try:
+            response = self._forward(request)
+            success = 200 <= response[0] <= 299
+            return response
+        finally:
+            timer._end(success)
+
+    def _forward(self, request):
         kind = self.server.kind
         limit = _MAX_OUT[kind]
-        with contextlib.closing(_Upstream(self.server.target, _TIMEOUT[kind])) as up:
+        motion = request[1] in ("/command", "/clock/wait")
+        launch = self.server.launch
+        if launch is not None:
+            if kind == "robot" and motion:
+                launch.require_motion(self.request)
+            elif kind == "ego" and request[1] in (
+                "/skill/run", "/ego/move-tcp-delta", "/ego/gripper", "/ego/base-delta"
+            ):
+                launch.require_explorer(self.request)
+        terminal = self.server.terminal if motion else None
+        with contextlib.closing(_Upstream(self.server.target, _TIMEOUT[kind], terminal)) as up:
+            if terminal is not None:
+                if terminal.is_set():
+                    raise _Denied(409)
+                up.connect()
             if self.server.stopping.is_set():
                 raise _Denied(503)
             up.request(*request)
@@ -225,8 +371,11 @@ class _Server(socketserver.ThreadingTCPServer):
     request_queue_size = 32
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, listen, target, kind):
+    def __init__(self, listen, target, kind, startup=None, terminal=None, launch=None):
         self.kind, self.target = kind, target
+        self.startup = startup if kind == "sam" else None
+        self.terminal = terminal if kind == "robot" else None
+        self.launch = launch
         self.stopping = threading.Event()
         self.slots = threading.BoundedSemaphore(8)
         if isinstance(listen, Path):
@@ -242,10 +391,17 @@ class _Server(socketserver.ThreadingTCPServer):
             self.shutdown_request(request)
             return
         try:
+            if self.launch is not None:
+                self.launch.accept(request, self.kind)
             super().process_request(request, client_address)
         except BaseException:
             self.slots.release()
             raise
+
+    def shutdown_request(self, request):
+        if self.launch is not None:
+            self.launch.forget(request)
+        super().shutdown_request(request)
 
     def process_request_thread(self, request, client_address):
         try:
@@ -261,7 +417,9 @@ class Proxy:
     The host must own the parent directory of any host-side listener.
     """
 
-    def __init__(self, listen: Path | int, target: Path | int, kind: str):
+    def __init__(self, listen: Path | int, target: Path | int, kind: str, *,
+                 startup: SamStartup | None = None, terminal: threading.Event | None = None,
+                 launch: ExplorerLaunch | None = None):
         if kind not in _ROUTES:
             raise ValueError("unknown proxy kind")
         for endpoint, minimum in ((listen, 0), (target, 1)):
@@ -271,6 +429,7 @@ class Proxy:
             elif type(endpoint) is not int or not minimum <= endpoint <= 65535:
                 raise ValueError("expected Path or loopback port")
         self.listen, self.target, self.kind = listen, target, kind
+        self.startup, self.terminal, self.launch = startup, terminal, launch
         self.port = self._server = self._bound = self._thread = None
 
     def start(self):
@@ -279,7 +438,7 @@ class Proxy:
         uds = isinstance(self.listen, Path)
         if uds and os.path.lexists(self.listen):
             raise FileExistsError(str(self.listen))
-        self._server = _Server(self.listen, self.target, self.kind)
+        self._server = _Server(self.listen, self.target, self.kind, self.startup, self.terminal, self.launch)
         try:
             if uds:
                 self._bound = self.listen.lstat()

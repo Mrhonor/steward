@@ -549,6 +549,21 @@ class EgoEstimator:
         """``width``, ``height`` and ``fovy`` (degrees) of a camera (None: the primary one)."""
         return self.cameras[camera or self.primary_camera][1]["intrinsics"]
 
+    def adopt_intrinsics(self, reported: list[dict]) -> None:
+        """Use the image sizes and field of view the robot reports instead of the robot model's.
+
+        The robot model file states one size per camera; the robot may serve another. A value the
+        robot does not report keeps the model's. ``robot_model`` itself is not changed.
+
+        :param reported: ``cameras`` of a ``/sensors`` answer: ``[{"id", "intrinsics": {"width", "height", "fovy"}}]``."""
+        for entry in reported:
+            if entry["id"] not in self.cameras:
+                continue
+            link_id, sensor = self.cameras[entry["id"]]
+            live = {k: v for k, v in (entry.get("intrinsics") or {}).items() if k in ("width", "height", "fovy") and v}
+            if any(sensor["intrinsics"].get(k) != v for k, v in live.items()):
+                self.cameras[entry["id"]] = (link_id, {**sensor, "intrinsics": {**sensor["intrinsics"], **live}})
+
     def on_body(self, points: np.ndarray) -> np.ndarray:
         """Which of ``points`` (N×3, map frame) lie on the robot's own links (within
         ``body_margin_m``); while the gripper holds something, none near the gripper, which are the load."""
@@ -679,6 +694,7 @@ class EgoEstimator:
             if dt > 0:
                 track.var = np.minimum(track.var + self.config.var_growth_rate * dt,
                                        self.config.ownership_var_cap)
+        self.adopt_intrinsics(frame.get("cameras", []))
         cameras = [c["id"] for c in frame.get("cameras", []) if c["id"] in self.cameras] or [self.primary_camera]
         cams = {c: self.camera_pose(camera=c) for c in cameras}
         measurements = []

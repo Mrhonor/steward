@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import warnings
 from typing import Any
 
@@ -43,6 +44,22 @@ _ALIASES = {
     "torch_lit": ("tex_lit", "tex_lit"),
     "torch_render": ("torch_render", "torch_render"),
 }
+
+
+def camera_size(variable: str, default: str = "640x480") -> tuple[int, int] | None:
+    """``(width, height)`` asked for by the environment variable ``variable``: ``N`` for N x N, ``WxH``, or ``0`` for
+    the benchmark's own size (returned as None). Unset means ``default``, the RGB mode of the DaBai DC1 cameras on
+    Steward's Cobot robot. The vertical field of view stays the camera's own, so a wider image also sees wider."""
+    value = os.environ.get(variable, "").strip().lower() or default
+    if value == "0":
+        return None
+    try:
+        sizes = [int(p) for p in value.split("x")]
+    except ValueError:
+        sizes = []
+    if len(sizes) not in (1, 2) or min(sizes, default=0) <= 0:
+        raise SystemExit(f"{variable}={value!r}: expected N, WxH or 0, e.g. 128 or 640x480")
+    return sizes[0], sizes[-1]
 
 
 def record_cpu_recovery(exc: Exception) -> None:
@@ -151,6 +168,50 @@ def _make_mj_option(hide_groups=(0,), hide_sites: bool = False):
     if hide_sites:
         option.sitegroup[:] = 0
     return option
+
+
+class DeferredCameras:
+    """The env's own camera images, rendered when read instead of inside every ``env.step``.
+
+    robosuite samples a camera observable on the first physics substep of each control step. Here that sample stores a
+    copy of the simulation state, and ``read`` renders the stored state with robosuite's own camera sensor, so the
+    pixels equal those of per-step rendering while steps nobody looks at cost physics only. The model is not copied:
+    a colour the env changes after a step shows in that step's image. ``obs`` supplies the images of the step taken
+    before the sensors were replaced; ``env`` is the robosuite environment."""
+
+    def __init__(self, env, cameras, obs: dict):
+        from robosuite.utils.observables import sensor
+
+        self._sim, self._state = env.sim, None
+        self._sensors = {c: env._observables[f"{c}_image"]._sensor for c in cameras}
+        self._frames = {c: (obs[f"{c}_image"], obs[f"{c}_depth"]) for c in cameras}
+
+        @sensor(modality="image")
+        def store(_cache):
+            self._state = copy.copy(self._sim.data._data)
+            self._frames = {}
+            return 0.0
+
+        @sensor(modality="image")
+        def skip(_cache):
+            return 0.0
+
+        for name in [f"{c}_{kind}" for c in cameras for kind in ("image", "depth")]:
+            env._observables[name]._sensor = skip
+        env._observables[f"{cameras[0]}_image"]._sensor = store
+
+    def read(self, cam: str):
+        """``(rgb, normalized depth)`` of ``cam`` as robosuite's ``<cam>_image`` / ``<cam>_depth`` observations."""
+        if cam not in self._frames:
+            context = self._sim._render_context_offscreen
+            live, cache = context.data, {}
+            context.data = SimpleNamespace(_data=self._state)
+            try:
+                rgb = np.array(self._sensors[cam](cache))
+            finally:
+                context.data = live
+            self._frames[cam] = (rgb, np.array(cache[f"{cam}_depth"]))
+        return self._frames[cam]
 
 
 def t5_enabled():

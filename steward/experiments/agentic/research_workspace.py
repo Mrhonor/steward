@@ -28,7 +28,7 @@ assembly_precision assembly_quick assembly_release_height assembly_session assem
 axial_release bodies box_placement classify cobot_arm
 cobot_mission cobot_runtime cobot_skills component_alignment component_measurement
 component_measurement_admission component_registration component_report current_entry
-decision_observation directed_orientation distance_localization doro_runtime driver_batch
+decision_observation directed_orientation distance_localization driver_batch
 driver_contact driver_pose driver_view edge_face edge_geometry edge_result edge_retention
 entry_layout estimator fasten fasten_accounting fasten_align fasten_completion fasten_delivery
 fasten_driver fasten_efficiency fasten_geometry fasten_identity fasten_landing fasten_lower
@@ -44,25 +44,28 @@ planar_tcp planner point_location pose_ekf postflip_destination precision_probe 
 preconditions preplace_relocalization prerelease_tip print_grid priors procedure_advice
 program_tracks recording_evidence reflection registered_alignment
 relative_entrance_servo release_conditions release_height release_observation release_plane
-released_object roles runtime seating_geometry segmenter selfmask session_faces
+released_object roles rsi_runtime runtime seating_geometry segmenter selfmask session_faces
 session_identity session_initial session_inventory session_observation skill_catalog skills
 slender_tool stationary_assembly stationary_entrance_layers
 stationary_reacquisition supply_pregrasp supply_reliability support_hole_edges support_holes
 support_registration surface_landmarks tip_entry_servo universal_objects
 universal_runtime view visible_entry vlm_grounder wiping work_block working_face wrist_assembly
 wrist_fasten wrist_landing wrist_observation wrist_release_capture wrist_release_geometry
-wrist_release_view wrist_surface wrist_target lite_motion universal_lite universal_plus
+wrist_release_view wrist_surface wrist_target lite_execution_policy universal_lite universal_plus
 """.split()
 _INTERFACES = """
 __init__ action_budget base_command_ledger capabilities capability_usage
-collision_policy identity lite_core_rules lite_policy_core
+collision_policy identity lite_core_rules lite_policy_core lite_execution lite_motion
 lite_port_motion plugin_boot plugin_worker plus_bench_hooks public python_worker
-receipt_log seat_safety server universal_hooks
+receipt_log rsi_objects seat_safety server universal_hooks
 providers/__init__ providers/geometric_masks providers/novelanything_client
 providers/nvs_client providers/slarm_client
 """.split()
 TOOL_CONFIG = "config/ego_research_tools.json"
-EDITABLE = frozenset(_EGO + x + ".py" for x in _ALGORITHMS) | {"config/segmentation.toml", TOOL_CONFIG}
+EXPLORER_PROMPT = "experiments/agentic/lite/prompt.txt"
+EDITABLE = frozenset(_EGO + x + ".py" for x in _ALGORITHMS) | {
+    "config/segmentation.toml", TOOL_CONFIG, EXPLORER_PROMPT,
+}
 READABLE = (
     EDITABLE
     | frozenset(_EGO + x + ".py" for x in _INTERFACES)
@@ -75,7 +78,6 @@ READABLE = (
         "src/steward/assembly_profile.py",
         "src/steward/diagnosis.py",
         "src/steward/json_types.py",
-        "experiments/agentic/lite/prompt.txt",
         "experiments/agentic/hooks/bridge.py",
         "experiments/agentic/hooks/port_motion.py",
         "dsh/packages/dsh-ego/src/index.ts",
@@ -140,22 +142,28 @@ def _root(p):
     return p
 
 
-def _text(path, *, parent_checked=False):
+def _text(path, *, parent_checked=False, normalize=True):
     _check(path, parent_checked=parent_checked)
     with path.open("rb") as stream:
         raw = stream.read(_FILE_LIMIT + 1)
     if len(raw) > _FILE_LIMIT or b"\0" in raw:
         raise ValueError("Expected bounded UTF-8 text")
-    return raw.decode("utf-8").replace("\r\n", "\n")
+    text = raw.decode("utf-8")
+    return text.replace("\r\n", "\n") if normalize else text
 
 
-def _store(path, text):
+def _store(path, text, *, staging=None, expected=None):
     _check(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _check(path)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile(dir=staging or path.parent, delete=False) as f:
         f.write(text.encode("utf-8"))
-    os.replace(f.name, path)
+    try:
+        if expected is not None and _text(path, normalize=False) != expected:
+            raise EditConflict("Edit target changed during write. Inspect the draft before resuming.")
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
 
 
 def readable_files(source: Path) -> list[str]:
@@ -179,6 +187,9 @@ def readable_files(source: Path) -> list[str]:
 def _allow_change(source, name):
     path = source / _path(name)
     _check(path)
+    if name == _EGO + "lite_motion.py":
+        raise ValueError("Protected runtime decisions in lite_motion.py. Use lite_execution_policy.py "
+                         "for interrupt, reached and report. Use the core execute rule for bounded timing.")
     if name == TOOL_CONFIG or (name in EDITABLE and path.is_file()):
         return
     # A new sibling can be introduced but cannot shadow an existing module/package.
@@ -208,8 +219,7 @@ _consume_receipt receipt plus_routes _dispatch_run _dispatch_predict _lite_id _d
 review_version finish_program_cell _held invalidate _checked_ticks _event
 """.split())
 _MODULE_GUARDS = {
-    "lite_motion.py": {"__init__", "close", "run", "atomic", "_atomic", "_execute"},
-    "universal_lite.py": {"__init__", "_cell", "_handoff", "_send_cmd"},
+    "universal_lite.py": {"__init__", "body", "state", "_cell", "_handoff", "_send_cmd", "after_motion", "wait", "job"},
     "universal_plus.py": {"__init__", "rgbd", "audit", "run"},
     "universal_objects.py": {"__init__", "commit", "_changed", "_forget_measurement"},
     "universal_runtime.py": {"run", "_set_arm_held", "_start_job"},
@@ -253,12 +263,29 @@ def validate_patch(source: Path, changes: dict[str, str]) -> None:
                 tree = ast.parse(text, filename=name)
                 # ast.parse alone accepts a top-level return, break or await.
                 compile(tree, name, "exec", dont_inherit=True)
-                if _guards(module, ast.parse(original)) != _guards(module, tree):
-                    raise ValueError(f"Protected runtime decisions changed in {name}")
+                if name == _EGO + "lite_execution_policy.py":
+                    from core96 import validate_execution_policy
+                    validate_execution_policy(text)
+                frozen, candidate = _guards(module, ast.parse(original)), _guards(module, tree)
+                if frozen != candidate:
+                    if name == _EGO + "universal_lite.py":
+                        raise ValueError("Protected runtime decisions changed in universal_lite.py. "
+                                         "Keep measured body, registration and revocation fixed. For public budget feedback "
+                                         "after registration use report_budget in lite_execution_policy.py.")
+                    raise ValueError(f"Protected runtime decisions changed in {name}.")
             elif name.endswith(".toml"):
                 tomllib.loads(text)
             elif name == TOOL_CONFIG:
                 json.loads(text)
+            elif name == EXPLORER_PROMPT:
+                if not text.strip() or len(text.encode("utf8")) > 16384 or any(
+                    not ch.isprintable() and ch not in "\t\n" for ch in text
+                ):
+                    raise ValueError("Expected a nonempty UTF-8 Lite prompt up to 16 KiB without control characters")
+                if re.search(r"(?:libero|robocasa|robotwin)[\s_:#-]*\d+|(?:task|case|benchmark)[_-]?id\b"
+                             r"|(?:official_success|simulator_state|skip_safety|disable_safety|bypass_safety)",
+                             text, re.I):
+                    raise ValueError("No task selectors, hidden state, scoring internals or safety bypasses")
         except (SyntaxError, RecursionError, tomllib.TOMLDecodeError) as exc:
             raise ValueError(f"Invalid source in {name}: {exc}") from exc
 
@@ -266,6 +293,30 @@ def validate_patch(source: Path, changes: dict[str, str]) -> None:
 def patch_sha256(changes: dict[str, str]) -> str:
     raw = json.dumps(changes, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+class EditConflict(Exception):
+    """Stop the controller without checkpointing an ambiguous edit as an agent error."""
+
+
+def _edit_intent(root, key, request):
+    # Only the controller's notebook key can name a record. Keep these and staged
+    # replacements outside the projection scanned by Workspace.list on restart.
+    if root.name != "work" or not re.fullmatch(r"(?:investigate|develop)-[0-9]+-[0-9]+", key):
+        raise EditConflict("Invalid draft edit key")
+    intent = root.parent / "edit-intents" / f"{key}.json"
+    try:
+        _check(intent)
+        if not intent.exists():
+            return intent, None
+        saved = json.loads(_text(intent))
+        if (type(saved) is dict and set(saved) == {"schema", "request", "before", "after"}
+                and type(saved["schema"]) is int and saved["schema"] == 1 and saved["request"] == request
+                and all(type(saved[k]) is str and re.fullmatch("[0-9a-f]{64}", saved[k]) for k in ("before", "after"))):
+            return intent, saved
+    except (OSError, ValueError, RecursionError) as exc:
+        raise EditConflict(f"Unreadable edit record for {key}") from exc
+    raise EditConflict(f"Inconsistent edit request or record for {key}")
 
 
 class Workspace:
@@ -347,7 +398,15 @@ class Workspace:
             raise ValueError("Use a replay tool for binary evidence")
         if type(start) is not int or start < 1 or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("Use a 1-based start and a line limit in 1..500")
-        data = _text(self.root / path)
+        try:
+            data = _text(self.root / path)
+        except FileNotFoundError:
+            if path == TOOL_CONFIG:
+                raise ValueError("Optional tool schema absent. No additional Python parameters are declared.") from None
+            if _EVIDENCE.fullmatch(path):
+                raise ValueError("Missing public artifact. Fetch this tag and cell first. Check selected_cells "
+                                 "and file notes before reading. Missing files are not negative evidence.") from None
+            raise
         return "".join(data.splitlines(keepends=True)[start - 1 : start - 1 + limit])[:32000]
 
     def search(self, pattern, path="") -> str:
@@ -365,7 +424,7 @@ class Workspace:
                         return "\n".join(rows)[:24000]
         return "\n".join(rows)[:24000]
 
-    def write(self, path, content):
+    def _validate_write(self, path, content):
         kind = self._kind(path)
         if kind != "scratch":
             _allow_change(self.source, path)
@@ -379,17 +438,52 @@ class Workspace:
             delta = self._delta(staged)
             if len(delta) > 24 or sum(_size(x) for x in delta.values()) > _PATCH_LIMIT:
                 raise ValueError("Replacement payload exceeds size limit")
+
+    def write(self, path, content):
+        self._validate_write(path, content)
         _store(self.root / path, content)
 
-    def edit(self, path, old, new):
-        self._kind(path)
+    def edit(self, path, old, new, *, key=None):
+        """Recover an interrupted notebook edit by matching exact file generations."""
+        kind = self._kind(path)
         if type(old) is not str or not old or type(new) is not str:
             raise ValueError("Supply a unique, nonempty old string and replacement")
-        text = _text(self.root / path)
+        if kind != "scratch":
+            _allow_change(self.source, path)
+        saved = None
+        if key is not None:
+            request = patch_sha256(dict(key=key, path=path, old=old, new=new))
+            intent, saved = _edit_intent(self.root, key, request)
+        target = self.root / path
+        try:
+            raw = _text(target, normalize=False)
+        except (OSError, ValueError) as exc:
+            if saved:
+                raise EditConflict(f"Cannot verify interrupted edit {key}") from exc
+            raise
+        before = hashlib.sha256(raw.encode()).hexdigest()
+        if saved:
+            if before == saved["after"]:
+                return
+            if before != saved["before"]:
+                raise EditConflict(f"Edit target changed since {key}. Inspect the draft before resuming.")
+        text = raw.replace("\r\n", "\n")
         i = text.find(old)
         if i < 0 or text.find(old, i + 1) >= 0:
             raise ValueError("Old text must match exactly once")
-        self.write(path, text.replace(old, new, 1))
+        replacement = text.replace(old, new, 1)
+        if key is None:
+            return self.write(path, replacement)
+        self._validate_write(path, replacement)
+        after = hashlib.sha256(replacement.encode()).hexdigest()
+        if saved and after != saved["after"]:
+            raise EditConflict(f"Edit replacement differs from the saved intent for {key}")
+        try:
+            if not saved:
+                _store(intent, json.dumps(dict(schema=1, request=request, before=before, after=after)))
+            _store(target, replacement, staging=intent.parent, expected=raw)
+        except (OSError, ValueError) as exc:
+            raise EditConflict(f"Could not commit edit {key}. Check the draft and resume.") from exc
 
     def _contents(self):
         contents = {

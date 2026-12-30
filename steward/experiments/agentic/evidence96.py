@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sys
 
-from telemetry import END, INVALID, events, flag, integer, number, obj, read, safe_file
+from telemetry import END, INVALID, events, flag, integer, motion_stats, number, obj, read, safe_file
 
 ROOT = Path(__file__).resolve().parent
 PANEL_SHA = "1a26e0fe5529a77fa9fa9a734d5cbe766c160ed4a5713f01e7b5014086f6bd08"
@@ -155,7 +155,7 @@ def shared_cells(d, issues):
         if row.get("ok") is not True:
             failed += linked
             continue
-        value = read(frame / "result.json", issues)
+        value = read(frame / "result.json", issues, cell_result=True)
         wp = value.get("waypoints")
         if isinstance(wp, list) and wp:
             outputs += 1
@@ -181,15 +181,18 @@ def shared_cells(d, issues):
     )
 
 
-def actions(d, issues):
-    kinds, states, interventions = Counter(), Counter(), Counter()
+def actions(d, issues, report=None):
+    kinds, interventions = Counter(), Counter()
     last = deque(maxlen=6)
-    for row in events(d / "actions.jsonl", issues):
-        e = obj(row.get("execution"))
-        if e.get("stage") != "before_command":
-            continue
-        cmd = obj(e.get("command"))
+
+    def record(cmd):
         parts = [key for key in ("base", "tcp", "joints") if key in cmd]
+        # Distinguish gripper actions from arm motion and never infer active sides from the task.
+        joints = obj(cmd.get("joints"))
+        for side, prefix in (("L", "fl"), ("R", "fr")):
+            if any(type(x := joints.get(f"{p}_joint{i}")) in (int, float) and -1e12 < x < 1e12
+                   for p in (prefix, side) for i in range(1, 7)):
+                parts.append(side + "-arm")
         if "gripper" in cmd:
             g = cmd["gripper"]
             if isinstance(g, dict):
@@ -200,10 +203,10 @@ def actions(d, issues):
                 parts.append(g if g in ("open", "close") else "grip")
         kinds.update(parts)
         last.append("+".join(parts) or "other")
-    for row in events(d / "jobs.jsonl", issues):
-        state = obj(row.get("job")).get("state")
-        if state in ("succeeded", "failed", "stopped"):
-            states[state] += 1
+
+    motion = motion_stats(d, issues, report or {}, on_command=record)
+    motion["plans"] = motion.pop("predictions")
+    motion["rejected"] = motion.pop("rejections")
     for row in events(d / "hooks.jsonl", issues):
         decision = obj(row.get("decision"))
         if row.get("event") != "runtime":
@@ -216,8 +219,58 @@ def actions(d, issues):
     return dict(
         command_parts=dict(kinds),
         last_commands=list(last),
-        job_states=dict(states),
         interventions=dict(interventions),
+        **motion,
+    )
+
+
+def operator_text(d, expected):
+    """Return only a verified public task, never a prompt suffix, guide or model response."""
+    path = d / "task.txt"
+    if not safe_file(path) or not expected:
+        return None
+    try:
+        with path.open(encoding="utf8") as stream:
+            start = stream.read(2400)
+        prefix = "操作员任务："
+        if not start.startswith(prefix):
+            return None
+        text, boundary, _ = start[len(prefix):].partition("\n")
+        if (not boundary or not text.strip() or len(text.encode("utf8")) > 2048
+                or not text.isprintable() or instruction_hash(text) != expected or re.search(
+                    r"(?i)api[-_ ]?key|password|authorization|bearer |access[-_ ]?token|secret[-_ ]?key|"
+                    r"\bsk-[a-z0-9_-]{12,}|[a-z]:[/\\]|/(?:home|root|mnt|etc)/", text)):
+            return None
+        return text
+    except (ValueError, OSError, RecursionError):
+        return None
+
+
+def instruction_hash(text):
+    return hashlib.sha256(text.encode("utf8")).hexdigest() if isinstance(text, str) and text else None
+
+
+def completion_flags(records, reason, score, valid, issues):
+    """Only an intact actor final's first line can make a completion claim."""
+    fragments = []
+    for record in records:
+        if record.get("type") != "final":
+            continue
+        text = record.get("text")
+        if not isinstance(text, str) or record.get("truncated"):
+            issues.add("actor.jsonl")
+        else:
+            fragments.append(text)
+    partial = "actor.jsonl" in issues
+    final = "" if partial else "".join(fragments).strip()
+    first = final.splitlines()[0].strip() if final else ""
+    claim = {"TASK_COMPLETE": True, "TASK_UNCONFIRMED": False}.get(first)
+    early = valid and reason == "agent_done" and score is False
+    return dict(
+        agent_done_without_success=early,
+        final_present=None if partial else bool(final),
+        completion_claimed=claim,
+        false_completion=early and claim if valid and claim is not None else None,
     )
 
 
@@ -245,6 +298,7 @@ def evidence(tag, *, root=None):
         "infra_error",
         "protocol_ok",
         "completion_claimed",
+        "final_present",
         "false_completion",
         "invalid_tool_json",
     ):
@@ -256,9 +310,18 @@ def evidence(tag, *, root=None):
         and out["success"] == out["official_success"]
     )
     out["state"] = "finished" if valid else "invalid"
-    out["plans"] = integer(r.get("predictions"))
-    out["rejected"] = integer(r.get("rejections"))
-    out["failed_jobs"] = integer(obj(r.get("job_states")).get("failed"), 0)
+    if valid:
+        spoken = operator_text(d, r.get("instructionSha256"))
+        out.update(instruction=spoken, instructionSha256=instruction_hash(spoken))
+    # Old native reports hardcoded false_completion=False without parsing the final.
+    # Recover flags for public evidence only. Do not reclassify archived runs.
+    if valid and "completion_claimed" not in r:
+        actor = d / "actor.jsonl"
+        if not safe_file(actor):
+            issues.add(actor.name)
+        out.update(completion_flags(events(actor, issues), out["reason"], out["official_success"], valid, issues))
+    elif out["completion_claimed"] is None:
+        out["false_completion"] = None
     for key in (
         "steps",
         "limit",
@@ -266,11 +329,6 @@ def evidence(tag, *, root=None):
         "cells",
         "cells_ok",
         "sam_cells",
-        "program_predictions",
-        "jobs",
-        "executed_jobs",
-        "program_jobs",
-        "commands",
         "locate_calls",
         "location_results",
         "actor_errors",
@@ -286,8 +344,8 @@ def evidence(tag, *, root=None):
         from core96 import counters
         out["native_core"] = counters(r["native_core"])
     out["shared"] = shared_cells(d, issues)
-    out.update(actions(d, issues))
-    out["partial_log"] = bool(issues)
+    out.update(actions(d, issues, r))
+    out["partial_log"] = bool(issues) or r.get("partial_log") is True
     for section, key in (
         (out["shared"], "last_helper_cells"),
         (out, "last_commands"),
@@ -301,6 +359,9 @@ def evidence(tag, *, root=None):
             break
         out["truncated"] = True
         section.pop(key, None)
+    if valid and "source_hits" in r:
+        from research_evidence import verifier_access
+        out["explorer_access"] = verifier_access(d, r)
     return out
 
 

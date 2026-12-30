@@ -1,19 +1,18 @@
-/** Model routes for Doro's headless profile and native robot tools. */
+/** Model routes for RSI's headless profile and native robot tools. */
 import catalog from './models.json' with { type: 'json' }
 
-/** Per-task default shared by the console and standalone Doro profiles. */
-export const defaultMaxModelCalls = process.env.STEWARD_ASSEMBLY_PROFILE === 'toy'
-  ? catalog.toyMaxModelCalls : catalog.defaultMaxModelCalls
+/** Per-task default shared by the console and standalone RSI profiles. */
+export const defaultMaxModelCalls = catalog.defaultMaxModelCalls
 
 /**
- * Select the route and initial effort for a new or resumed Doro session.
+ * Select the route and initial effort for a new or resumed RSI session.
  * @param configured - model selected by the deployment.
  * @returns the headless default-model plugin configuration.
  */
 export function defaultSelection(configured) {
   const model = configured || catalog.default
   let provider = 'openai'
-  if (Object.hasOwn(catalog.responses, model)) provider = 'doro-openai-responses'
+  if (Object.hasOwn(catalog.responses, model)) provider = 'rsi-openai-responses'
   if (Object.hasOwn(catalog.deepseek, model)) provider = 'deepseek-official'
   if (Object.hasOwn(catalog.gemini, model)) provider = 'google'
   const reasoningEffort = catalog.defaultEfforts[model]

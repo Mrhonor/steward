@@ -1,1 +1,0 @@
-"""Optional NPU renderer components."""

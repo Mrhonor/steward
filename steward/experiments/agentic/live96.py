@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 
-_PUBLIC = re.compile(r"(b|r[0-9]+)-(libero|robotwin|robocasa)-([0-9]+)(-repeat)?")
+_PUBLIC = re.compile(r"(b|r[0-9]{2}|x[0-9]{4,})-(libero|robotwin|robocasa)-([0-9]+)(-repeat)?")
 _PRIVATE = re.compile(r"(?<![a-z0-9])h-|hold[-_ ]?out|held[-_ ]?out|留出|盲测|verifier.only", re.I)
 _ACTIVE = {"running", "initializing", "precheck", "finalizing"}
 _LABEL = {
@@ -92,6 +92,8 @@ def _identity(row):
     if not match:
         return plain, rank, "独立留出" if tag.startswith("h-") else "其他运行", None
     series, bench, index, repeat = match.groups()
+    if series.startswith("x"):
+        return plain, rank, "开发试跑（不计分）", f"{series.upper()} · {_BENCH[bench]} · {index}"
     group = "基线" if series == "b" else series.upper()
     if repeat:
         group += " 复测"
@@ -137,12 +139,16 @@ def _slot(card, row, line):
         return left + f'<div class="task">{group}</div><span class="chip on">{label}</span></div>'
     steps, limit = row.get("steps"), row.get("limit")
     retry = f" · 第 {rank} 次" if rank > 1 else ""
+    requests = ""
+    if row.get("archive_pending") or _number(row.get("python_requests")):
+        cells = "单元结果待归档" if row.get("archive_pending") else f'已记录单元 {_count(row.get("cells"))}'
+        requests = f'<span>Python 请求 {_count(row.get("python_requests"))} · {cells}</span>'
     return (
         left + f'<div class="task"><div class="flex"><strong>{task}</strong>'
         f'<span class="muted">{group}{retry}</span><span class="chip on">{label}</span></div>'
         + _progress(steps, limit)
         + f'<div class="caption"><span>步数 {_count(steps)} / {_count(limit)}</span>'
-        f'<span>实帧 {_count(row.get("npu_frames"))}</span><span>{_count(row.get("seconds"))} 秒</span>'
+        f'<span>实帧 {_count(row.get("npu_frames"))}</span><span>{_count(row.get("seconds"))} 秒</span>{requests}'
         "</div></div></div>"
     )
 
@@ -218,12 +224,20 @@ def render(path, snapshots, progress):
     control = groups.get("基线", Counter())
     current = control["won"] + control["lost"] - reused
     total = sum(groups.values(), Counter())
-    valid = len(finished)
-    rate = f'{total["won"] / valid:.1%}' if valid else "—"
+    # No pooled rate across versions, diagnostic probes, repeats or terminal audits.
+    latest = max((g for g, c in groups.items() if re.fullmatch("R[0-9]{2}", g) and c["won"] + c["lost"]),
+                 default=None)
     frames = _count(total["frames"]) if total["measured"] else "—"
+
+    def result_tile(label, counts):
+        won = counts["won"]
+        valid = won + counts["lost"]
+        return (label, f"{won} / {valid}" if valid else "—",
+                f"已结束任务通过率 {won / valid:.1%}" if valid else "等待有效结果", "good")
+
     stats = [
-        ("有效任务", valid, f'成功 {total["won"]} · 未通过 {total["lost"]}', ""),
-        ("有效成功率", rate, "含各版本、复测及独立评估", "good"),
+        result_tile("公开基线", control),
+        result_tile(f"{latest} 公开首测" if latest else "公开首测", groups.get(latest, Counter())),
         ("活动任务", total["active"], f"本批 NPU 实帧 {frames}", ""),
         (
             "无效尝试",
@@ -252,7 +266,8 @@ def render(path, snapshots, progress):
 <div class="hosts">{"".join(hosts)}</div>{_series(groups)}
 <section class="box block"><div class="title flex"><h2>最近进展</h2><small>最多显示 8 条</small></div>
 <ul class="events">{events or '<li>等待控制器更新</li>'}</ul></section>
-<footer>成功率以独立端口判定为准，仅统计有效结束的任务。无效尝试单独计数。实帧含运行中及重试的推理批次，扣除预检。
+<footer>首测展示已有有效结果的最新候选轮，按已结束任务计算。各轮任务范围可能不同，晋升需另行核对配对及复测。
+开发试跑只记录诊断结果。Python 请求可能在实际执行前被拒绝。无效尝试单独计数。实帧含运行中及重试的推理批次，扣除预检。
 独立留出仅展示汇总。采样时间反映服务器状态的更新时间。</footer></main></body></html>
 """
     path = Path(path)

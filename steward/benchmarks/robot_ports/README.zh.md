@@ -20,6 +20,8 @@
 
 \* ALOHA 直接通过 robot-port 接口提供双臂 ViperX 300s（`vx300s`）关节控制。当前未附带生成的 Steward 身体档案，因为 `steward/src/steward/assets/generated.py` 与 `steward/src/steward/ego/bodies.py` 目前只支持单臂 `grid` 与双臂 AgileX `piper` 身体。
 
+CALVIN、LIBERO、LIBERO-Plus、LIBERO-PRO、ManiSkill2、ManiSkill3 和 RoboTwin 2.0 默认提供 640x480 图像；例外情况以及恢复官方尺寸的变量见 [`setup.md`](setup.md)。
+
 成功信号由 benchmark 自己在每步后判定，仅写入评测通道 `$STEWARD_EVAL_FD`（或 `<out>/eval.json`），绝不暴露给 robot port。
 
 ## 运行方式
@@ -71,7 +73,7 @@ MLSPACES_ASSETS_DIR=/path/to/assets NLTK_DATA=/path/to/nltk_data \
 
 ## 身体档案
 
-`steward/embodiments/generated/` 中的身体档案由 `steward/tools/embodiment_from_model.py` 从各 benchmark 自己的机器人模型文件自动生成，`generated.sources` 记录了读取的每个文件及其 sha256；相机尺寸按官方观测分辨率写入（`tools/camera_size.py`）。其中两个档案做了实测收紧：
+`steward/embodiments/generated/` 中的身体档案由 `steward/tools/embodiment_from_model.py` 从各 benchmark 自己的机器人模型文件自动生成，`generated.sources` 记录了读取的每个文件及其 sha256；相机尺寸按对应 port 默认提供的分辨率写入（`tools/camera_size.py`）。其中两个档案做了实测收紧：
 
 - `calvin-panda`：CALVIN 自带 IK 的实际可达高度上限低于 URDF 理论上限（reach 0.35 m 时只能保持 lift 0.70 m，而非 0.85 m）。通过 `tools/calvin_reach_probe.py` 实测并由 `tools/mask_envelope.py` 裁去超限网格（`arms[0].envelope.measured`）。
 - `metaworld-sawyer`：MetaWorld 仅支持末端平移（mocap）。`tools/metaworld_planar_profile.py` 将平面枢轴设在工作盒中心，半径取盒内最大内切圆，高度取工作盒范围，腕角仅保留 0；根节点及其上的相机随枢轴一起平移（在枢轴坐标系中根节点位于 `-pivot`）。

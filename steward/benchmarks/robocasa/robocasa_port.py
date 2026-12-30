@@ -160,8 +160,9 @@ IDLE_HORIZON_FACTOR = 10
 ARM_AT_TARGET_M, ARM_AT_TARGET_RAD = 0.003, 0.02  # pose error under which the arm counts as standing at its target
 BASE_AT_TARGET_M, BASE_AT_TARGET_RAD = 0.005, 0.01
 # Image size of the official cameras. create_env takes it as an argument (default 128); it is the evaluated policy's
-# choice, not part of the task. Unset = create_env's default.
-CAMERA_SIZE = int(os.environ.get("RC_CAMERA_SIZE", "0"))
+# choice, not part of the task. 0 = create_env's default.
+CAMERA_SIZE = rf.camera_size("RC_CAMERA_SIZE")
+OFFICIAL_SIZE = (128, 128)
 # `holding`, from the official finger joint positions only: commanded closed, the fingers have stopped, and they
 # stopped with a gap left between them (they meet at 0 on nothing).
 GRIP_SETTLE_STEPS = 20  # control steps a gripper command may take before it returns (1 s at 20 Hz), all counted
@@ -249,7 +250,7 @@ def make_env(task: str, split: str, seed: int, robot_key: str = "panda_omron"):
     import robosuite
     from robocasa.utils.env_utils import create_env
 
-    size = {"camera_widths": CAMERA_SIZE, "camera_heights": CAMERA_SIZE} if CAMERA_SIZE else {}
+    size = {"camera_widths": CAMERA_SIZE[0], "camera_heights": CAMERA_SIZE[1]} if CAMERA_SIZE else {}
     extra = {}
     if robot_key == "gr1":
         env_cams = [c.strip() for c in os.environ.get("RC_CAMERAS", "").split(",") if c.strip()]
@@ -416,7 +417,7 @@ class RoboCasaPort:
         else:
             self.obs = self.env.reset()
         if self.obs is None:
-            # DrinkwareConsolidation opens the cabinet after reset and returns no observation.
+            # Some tasks finish arranging fixtures after reset and omit its return value.
             self.env.sim.forward()
             self.obs = self.env._get_observations(force_update=True)
         self.sim = self.env.sim
@@ -436,6 +437,7 @@ class RoboCasaPort:
         self.cameras = {c: (int(w), int(h)) for c, w, h in
                         zip(self.env.camera_names, self.env.camera_widths, self.env.camera_heights)}
         self.renderer = load_renderer(self)
+        self.deferred = rf.DeferredCameras(self.env, list(self.cameras), self.obs) if self.renderer is None else None
         rob = self.env.robots[0]
         self.cc = rob.composite_controller
         self.arm_sides = ("right", "left") if self.is_gr1 else ("right",)
@@ -943,7 +945,7 @@ class RoboCasaPort:
         return _skybox_depth(metres, missing, intrinsics, pose, far, self.m.vis.quality.numslices)
 
     def image(self, cam: str):
-        """(rgb uint8 HxWx3 top row first, depth metres HxW) of an official camera at its official size."""
+        """(rgb uint8 HxWx3 top row first, depth metres HxW) of an official camera at its configured size."""
         if cam not in self.cameras:
             raise KeyError(f"no camera {cam!r}; official cameras: {list(self.cameras)}")
         if self.renderer is not None:
@@ -953,8 +955,8 @@ class RoboCasaPort:
         from robosuite.utils.camera_utils import get_real_depth_map
 
         flip = macros.IMAGE_CONVENTION == "opengl"  # robosuite's default convention stores the bottom row first
-        rgb = self.obs[f"{cam}_image"]
-        depth = get_real_depth_map(self.env.sim, self.obs[f"{cam}_depth"])[..., 0]
+        rgb, raw = self.deferred.read(cam)
+        depth = get_real_depth_map(self.env.sim, raw)[..., 0]
         if flip:
             rgb, depth = rgb[::-1], depth[::-1]
         return np.ascontiguousarray(rgb), np.asarray(depth, dtype=np.float64)
@@ -1425,6 +1427,7 @@ class RoboCasaPort:
             "horizon_steps": self.horizon_steps, "control_freq": self.env.control_freq, "steps": self.steps,
             "sim_steps": self.sim_steps, "step_count": STEP_COUNT,
             "camera_size": [list(v) for v in self.cameras.values()][0],
+            "official_camera_size": set(self.cameras.values()) == {OFFICIAL_SIZE},
             "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
             "success": self.success_step is not None, "success_step": self.success_step,
             "n_frames": self.n_frames, "telemetry_frames": self.telemetry_frames, "body": self.body,
@@ -1510,7 +1513,7 @@ def serve(backend, host: str, port: int, banner: str = "") -> None:
             self._handle("POST")
 
     server = HTTPServer((host, port), Handler)  # single thread: the GL context belongs to this thread
-    print(f"robot port up on {host}:{port} {banner}", flush=True)
+    print(f"robot port up on {host}:{server.server_port} {banner}", flush=True)
     server.serve_forever()
 
 

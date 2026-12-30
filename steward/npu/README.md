@@ -6,10 +6,6 @@ This package provides optional Ascend rendering and perception backends. Benchma
 
 ## Components
 
-- `renderer/kernels.py`: analytic box/cylinder intersections, tiled candidate culling,
-  RGB shading, depth, object IDs and cubemap sampling.
-- `renderer/dynamic_renderer.py`: opt-in MuJoCo adapter and private worker lifecycle.
-- `renderer/render_worker.py`: NPU tensor execution in a separate Python process.
 - `perception/sam3_api_srv.py`: configurable SAM 3 text-prompt image API, CUDA or NPU.
 - `perception/graph_accel.py` and `decoder_meta.py`: optional NPU graph replay and
   host metadata caching. Optimizations are explicitly enabled with flags.
@@ -44,30 +40,6 @@ needs MuJoCo and the original Steward dependencies. The two may be separate.
 Load your CANN environment and required shared-library paths in your shell before
 starting. No server address, username, checkpoint directory or conda path is embedded
 in the Python implementation.
-
-## Enable rendering
-
-```sh
-export STEWARD_ASSEMBLY_PROFILE=toy
-export NPU_DEVICE=0
-# Optional when the simulation and NPU environments are different:
-export STEWARD_NPU_PYTHON=/path/to/npu/environment/bin/python
-python -m steward_npu --help
-# Replace --help with the same arguments used with python -m steward.cli.
-```
-
-This wrapper selects `STEWARD_RENDER_BACKEND=npu_dynamic` and defaults
-`STEWARD_NPU_MATCH_A800_DEPTH=1`. Ordinary `python -m steward.cli` retains the original
-backend. `NPU_DEVICE` selects one physical card before the child imports torch_npu;
-the child uses logical device 0. Each simulation process owns one worker, shared by
-its camera instances. Calls within a process are serialized; episode concurrency
-uses separate processes. Do not share an adapter across a process fork.
-
-Optional worker settings: `STEWARD_NPU_RENDER_TILE=512`,
-`STEWARD_NPU_RENDER_THREADS=4`, `STEWARD_NPU_RENDER_MEMORY_FRACTION=0.25`.
-The memory fraction is an allocator cap, not measured total device use or a scheduler
-reservation. The optional `STEWARD_OPERATOR_RECORD_DIR` retains the existing timing
-log convention (a JSONL file in its parent directory).
 
 ## Start perception
 
@@ -216,6 +188,4 @@ Each timed sample covers all cameras at one fixed pose, including device synchro
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-`tests/compare_renderer.py` accepts an external original adapter directory and scene
-snapshot directory, and checks RGB/depth/IDs plus the measured resolved-depth pass.
 Hardware validation results and their scope are recorded in `validation/README.md`.

@@ -18,7 +18,7 @@ from baseline96 import load_baseline, policy_files
 from research_cells import CellBroker
 from research_diagnostic import _project
 from research_policy import decode, source
-from research_proxy import Proxy
+from research_proxy import ExplorerLaunch, Proxy, SamStartup
 import research_trace
 
 HERE = Path(__file__).resolve().parent
@@ -141,6 +141,10 @@ class IsolatedRobot:
         self.version = version
         self.stack = ExitStack()
         self.process = None
+        self.reader = None
+        self._terminal = threading.Event()
+        self.explorer = ExplorerLaunch(self._terminal)
+        self._signalled = False
         self.binding = self
         self.name = "steward-research-" + uuid.uuid4().hex
         self.last_clock = None
@@ -181,7 +185,47 @@ class IsolatedRobot:
             self._clock(self.trial_clock())
         return self._read().get("busy", True)
 
+    def _wait_ready(self, sam, started):
+        """Give back at most 110 s of host-observed SAM time before agent launch."""
+        outcome, phase, warning = "error", "launch", None
+        try:
+            while True:
+                if self._terminal.is_set():
+                    raise RuntimeError("Research robot stopped during startup")
+                state = self._read()
+                reported = state.get("startup_phase")
+                if reported in ("loading", "identity", "first_frame", "bind", "api", "ready"):
+                    phase = reported
+                if type(state.get("initial_warning")) is bool:
+                    warning = state["initial_warning"]
+                if self.process.poll() is not None:
+                    self.reader.join(1)
+                    raise RuntimeError("Robot startup: " + self.errors[:400].decode(errors="replace"))
+                now = time.monotonic()
+                # Phase reports and heartbeats are diagnostic only. Only the
+                # server outside the sandbox measures elapsed upstream waits.
+                deadline = started + min(180., 70. + sam.snapshot(now)["wait_s"])
+                if now >= deadline:
+                    outcome = "timeout"
+                    raise TimeoutError("Isolated robot timed out")
+                if state.get("ready") is True:
+                    outcome = "ready"
+                    return self
+                time.sleep(min(.12, deadline - now))
+        finally:
+            if outcome != "ready":
+                self._terminal.set()
+            end = time.monotonic()
+            record = dict(status=outcome, child_phase=phase, initial_warning=warning,
+                          prelaunch_rejected=self.explorer.rejected,
+                          elapsed_s=round(end-started, 3), sam=sam.finish(end))
+            # Host diagnostics, never mounted in the robot or used for scoring.
+            with (self.d / "robot-preflight.json").open("x", encoding="utf8") as file:
+                json.dump(record, file, allow_nan=False)
+
     def start(self, progress):
+        if self._terminal.is_set() or self.process is not None:
+            raise RuntimeError("Expected a fresh research robot")
         from steward.ego.python_worker import sandbox_args
         from steward.ego.plugin_worker import resolve_image
 
@@ -211,12 +255,16 @@ class IsolatedRobot:
             mount(self.input, "/input")
             mount(self.out, "/out", False)
             mount(ret, "/return", False)
+            sam = SamStartup()
             for kind, port in services.items():
-                self.stack.callback(Proxy(temp / kind, port, kind).start().close)
+                proxy = Proxy(temp / kind, port, kind, startup=sam if kind == "sam" else None,
+                              launch=self.explorer if kind == "robot" else None,
+                              terminal=self._terminal if kind == "robot" else None)
+                self.stack.callback(proxy.start().close)
                 mount(temp / kind, "/links/" + kind)
             self.stack.callback(CellBroker(temp / "cells").start().close)
             mount(temp / "cells", "/links/cells")
-            self.stack.callback(Proxy(self.port + 1, ret / "ego", "ego").start().close)
+            self.stack.callback(Proxy(self.port + 1, ret / "ego", "ego", launch=self.explorer).start().close)
             for key, value in env.items():
                 args.extend(["--env", key + "=" + value])
             image = resolve_image()
@@ -232,21 +280,16 @@ class IsolatedRobot:
                 "-u",
                 "/work/experiments/agentic/research_child.py",
             ]
+            if self._terminal.is_set():
+                raise RuntimeError("Research robot stopped during startup")
             self.process = subprocess.Popen(
                 args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
             )
+            started = time.monotonic()
             self.errors = bytearray()
             self.reader = threading.Thread(target=self._drain, args=(self.process.stderr,), daemon=True)
             self.reader.start()
-            until = time.monotonic() + 70
-            while time.monotonic() < until:
-                if self._read().get("ready"):
-                    return self
-                if self.process.poll() is not None:
-                    self.reader.join(1)
-                    raise RuntimeError("Robot startup: " + self.errors[:400].decode(errors="replace"))
-                time.sleep(0.12)
-            raise TimeoutError("Isolated robot timed out")
+            return self._wait_ready(sam, started)
         except BaseException as original:
             try:
                 self.close()
@@ -254,19 +297,55 @@ class IsolatedRobot:
                 original.add_note(f"Shutdown: {str(cleanup)[:200]}")
             raise
 
+    def finish(self):
+        """Seal the host motion boundary before actor shutdown or any blocking cleanup."""
+        self._terminal.set()
+        if self.process is not None and not self._signalled:
+            try:
+                (self.input / "stop").touch()
+            except OSError:
+                # Admission is already closed. close() retries before its bounded wait.
+                return
+            self._signalled = True
+
+    def _shutdown_timeout(self):
+        # The container has exited. Never export an unsealed run, raw child text or paths.
+        phase = None
+        try:
+            path = self.out / "shutdown-phase.json"
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 128:
+                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(os.open(path, flags), "rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        raise ValueError("Changed shutdown marker")
+                    candidate = json.loads(stream.read(129)).get("phase")
+                if candidate in ("ego_relay", "ego_api", "runtime", "sam_relay", "robot_relay",
+                                 "point_relay", "final_stats", "published"):
+                    phase = candidate
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
+            with (self.d / "robot-shutdown.json").open("x", encoding="utf8") as stream:
+                json.dump(dict(status="timeout", shutdown_wait_s=20, child_phase=phase,
+                               stop_sent=self._signalled, reports_exported=False), stream)
+        except OSError:
+            pass
+
     def close(self):
+        self.finish()
         try:
             if self.process is not None:
-                stop = self.input / "stop"
-                stop.touch()
                 try:
                     rc = self.process.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     subprocess.run(["docker", "rm", "-f", self.name], capture_output=True, timeout=15)
                     self.process.wait(timeout=10)
+                    self._shutdown_timeout()
                     raise RuntimeError("Unresponsive research robot")
                 finally:
-                    self.reader.join(2)
+                    if self.reader is not None and self.reader.is_alive():
+                        self.reader.join(2)
                 self.process = None
                 state = self._read()
                 if rc or state.get("ready") or not state.get("native"):

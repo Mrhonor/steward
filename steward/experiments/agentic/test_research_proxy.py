@@ -12,7 +12,9 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from research_proxy import Proxy, _ROUTES
+from research_proxy import ExplorerLaunch, Proxy, SamStartup, _ROUTES, _Upstream
+
+_FORM = "multipart/form-data; boundary=abc"
 
 
 class _Mock(BaseHTTPRequestHandler):
@@ -22,7 +24,7 @@ class _Mock(BaseHTTPRequestHandler):
     def do_GET(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.calls.append((self.path, self.headers, body))
-        if self.path == "/clock/wait":
+        if self.path == "/clock/wait" or (self.path == "/api/segment" and body == b"wait"):
             self.server.waiting.set()
             self.server.release.wait(3)
         binary = self.path.startswith("/sensors/rgbd")
@@ -47,8 +49,9 @@ class TestProxy(unittest.TestCase):
         self.addCleanup(mock.shutdown)
         self.addCleanup(mock.release.set)
 
-    def proxy(self, kind="robot", listen=0, target=None):
-        p = Proxy(listen, target or self.mock.server_port, kind).start()
+    def proxy(self, kind="robot", listen=0, target=None, *, startup=None, terminal=None, launch=None):
+        p = Proxy(listen, target or self.mock.server_port, kind,
+                  startup=startup, terminal=terminal, launch=launch).start()
         self.addCleanup(p.close)
         return p
 
@@ -149,6 +152,202 @@ class TestProxy(unittest.TestCase):
             self.assertFalse(future.done())
             self.mock.release.set()
             self.assertEqual(future.result()[0], 200)
+
+    def test_preflight_keeps_sensors_and_sam_but_never_forwards_motion(self):
+        terminal = threading.Event()
+        launch = ExplorerLaunch(terminal)
+        robot = self.proxy(terminal=terminal, launch=launch)
+        ego = self.proxy("ego", launch=launch)
+        sam = self.proxy("sam", startup=SamStartup())
+        for path in ("/command", "/clock/wait"):
+            self.assertEqual(self.call(robot, path, b"{}")[0], 409)
+        for path in ("/skill/run", "/ego/move-tcp-delta", "/ego/gripper", "/ego/base-delta"):
+            self.assertEqual(self.call(ego, path, b"{}")[0], 409)
+        self.assertEqual(self.call(robot, "/sensors/rgbd?camera=eye_in_hand")[0], 200)
+        self.assertEqual(self.call(ego, "/ego/control")[0], 200)
+        self.assertEqual(self.call(sam, "/api/segment", b"image", _FORM)[0], 200)
+        self.assertEqual(len(self.mock.calls), 3)
+        self.assertEqual(launch.rejected, 2)
+        with launch.launching(lambda: True):
+            self.assertEqual(self.call(robot, "/command", b"{}")[0], 409)
+        self.assertEqual(self.call(robot, "/command", b"{}")[0], 200)
+        self.mock.release.set()
+        self.assertEqual(self.call(robot, "/clock/wait", b"{}")[0], 200)
+        terminal.set()
+        for path in ("/command", "/clock/wait"):
+            self.assertEqual(self.call(robot, path, b"{}")[0], 409)
+        self.assertEqual(self.call(robot, "/clock/release", b"{}")[0], 200)
+        self.assertEqual(launch.rejected, 3)
+        self.assertEqual(len(self.mock.calls), 6)
+
+    def test_slow_preflight_body_cannot_become_a_live_command(self):
+        for kind, path in (("robot", "/command"), ("ego", "/skill/run")):
+            terminal, accepted = threading.Event(), threading.Event()
+            launch = ExplorerLaunch(terminal)
+            original = launch.accept
+
+            def mark(conn, relay):
+                original(conn, relay)
+                accepted.set()
+
+            p = self.proxy(kind, terminal=terminal, launch=launch)
+            with (self.subTest(kind=kind), patch.object(launch, "accept", mark),
+                  socket.create_connection(("127.0.0.1", p.port), timeout=3) as s):
+                s.sendall(f"POST {path} HTTP/1.1\r\n".encode()
+                          + b"Content-Length: 2\r\nContent-Type: application/json\r\n\r\n{")
+                self.assertTrue(accepted.wait(2))
+                with launch.launching(lambda: True):
+                    pass
+                s.sendall(b"}")
+                self.assertTrue(s.recv(128).startswith(b"HTTP/1.1 409"))
+            self.assertEqual(self.call(p, path, b"{}")[0], 200)
+        self.assertEqual([row[0] for row in self.mock.calls], ["/command", "/skill/run"])
+
+    def test_first_ego_action_waits_for_launch_success_or_failure(self):
+        for outcome in ("live", "failed", "exited", "stopped"):
+            terminal, waiting = threading.Event(), threading.Event()
+            launch = ExplorerLaunch(terminal)
+            ego = self.proxy("ego", launch=launch)
+            original = launch.require_explorer
+
+            def check(connection):
+                waiting.set()
+                original(connection)
+
+            with (self.subTest(outcome=outcome), patch.object(launch, "require_explorer", check),
+                  concurrent.futures.ThreadPoolExecutor(1) as pool):
+                try:
+                    with launch.launching(lambda: outcome != "exited"):
+                        first = pool.submit(self.call, ego, "/skill/run", b"{}")
+                        self.assertTrue(waiting.wait(2))
+                        self.assertFalse(first.done())
+                        if outcome == "failed":
+                            raise OSError("launch failed")
+                        if outcome == "stopped":
+                            terminal.set()
+                except OSError:
+                    self.assertEqual(outcome, "failed")
+                self.assertEqual(first.result()[0], 200 if outcome == "live" else 409)
+        self.assertEqual([row[0] for row in self.mock.calls], ["/skill/run"])
+
+    def test_terminal_denies_new_motion_without_waiting_for_an_existing_reply(self):
+        terminal = threading.Event()
+        p = self.proxy(terminal=terminal)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.call, p, "/clock/wait", b"{}")
+            try:
+                self.assertTrue(self.mock.waiting.wait(2))
+                terminal.set()
+                for path in ("/command", "/clock/wait"):
+                    self.assertEqual(self.call(p, path, b"{}")[0], 409)
+                self.assertEqual(self.call(p, "/sensors")[0], 200)
+                self.assertEqual(self.call(p, "/clock/release", b"{}")[0], 200)
+                self.assertFalse(pending.done())
+            finally:
+                self.mock.release.set()
+            self.assertEqual(pending.result()[0], 200)
+        self.assertEqual([row[0] for row in self.mock.calls], ["/clock/wait", "/sensors", "/clock/release"])
+
+    def test_terminal_during_connect_or_before_first_write_cannot_send_a_late_command(self):
+        for method in ("connect", "send"):
+            terminal, waiting, release = threading.Event(), threading.Event(), threading.Event()
+            p = self.proxy(terminal=terminal)
+            original = getattr(_Upstream, method)
+
+            def delayed(up, *args):
+                waiting.set()
+                release.wait(3)
+                return original(up, *args)
+
+            with (self.subTest(method=method), patch.object(_Upstream, method, delayed),
+                  concurrent.futures.ThreadPoolExecutor(1) as pool):
+                pending = pool.submit(self.call, p, "/command", b"{}")
+                try:
+                    self.assertTrue(waiting.wait(2))
+                    terminal.set()
+                finally:
+                    release.set()
+                self.assertEqual(pending.result()[0], 409)
+        self.assertFalse(self.mock.calls)
+        self.assertEqual(self.call(self.proxy(terminal=threading.Event()), "/command", b"{}")[0], 200)
+
+    def test_terminal_does_not_truncate_an_admitted_request_body(self):
+        terminal = threading.Event()
+        p = self.proxy(terminal=terminal)
+        send = _Upstream.send
+
+        def stop_after_headers(up, data):
+            send(up, data)
+            terminal.set()
+
+        with patch.object(_Upstream, "send", stop_after_headers):
+            self.assertEqual(self.call(p, "/command", b'{"a":1}'), (200, b'{"a":1}'))
+        self.assertEqual(self.call(p, "/command", b"{}")[0], 409)
+        self.assertEqual(len(self.mock.calls), 1)
+
+    def test_sam_startup_unions_overlapping_intervals_and_excludes_idle_time(self):
+        tracker = SamStartup()
+        with patch("research_proxy.time") as clock:
+            clock.monotonic.return_value = 10.
+            tracker._begin()
+            clock.monotonic.return_value = 12.
+            tracker._begin()
+            self.assertEqual(tracker.snapshot(13.), dict(wait_s=3., requests=2, pending=2, failed=0))
+            clock.monotonic.return_value = 14.
+            tracker._end(True)
+            self.assertEqual(tracker.snapshot(15.), dict(wait_s=5., requests=2, pending=1, failed=0))
+            clock.monotonic.return_value = 16.
+            tracker._end(False)
+            self.assertEqual(tracker.snapshot(15.999)["wait_s"], 15.999 - 10.)
+            clock.monotonic.return_value = 22.
+            tracker._begin()
+            self.assertEqual(tracker.snapshot(21.)["wait_s"], 6.)
+            clock.monotonic.return_value = 23.
+            tracker._end(True)
+            self.assertEqual(tracker.finish(30.), dict(wait_s=7., requests=3, pending=0, failed=1))
+
+    def test_sam_startup_counts_only_authorized_segments_and_finishes_on_errors(self):
+        tracker = SamStartup()
+        p = self.proxy("sam", startup=tracker)
+        with patch("research_proxy.time") as clock:
+            clock.monotonic.return_value = 2.
+            self.assertEqual(self.call(self.proxy(startup=tracker), "/identity")[0], 200)
+            self.assertEqual(self.call(self.proxy("sam"), "/api/segment", b"ok", _FORM)[0], 200)
+            self.assertEqual(self.call(p, "/api/health", b"bad", _FORM)[0], 403)
+            self.assertEqual(self.call(p, "/api/segment?x=1", b"bad", _FORM)[0], 403)
+            self.assertEqual(self.call(p, "/api/segment", b"bad")[0], 415)
+            self.assertEqual(self.call(p, "/api/segment")[0], 403)
+            self.assertEqual(tracker.snapshot(2.), dict(wait_s=0., requests=0, pending=0, failed=0))
+            for upstream, expected in ((200, 200), (503, 503), (307, 502)):
+                self.mock.status = upstream
+                self.assertEqual(self.call(p, "/api/segment", b"ok", _FORM)[0], expected)
+            with patch("research_proxy._Upstream.request", side_effect=TimeoutError):
+                self.assertEqual(self.call(p, "/api/segment", b"slow", _FORM)[0], 504)
+            self.assertEqual(tracker.finish(3.), dict(wait_s=0., requests=4, pending=0, failed=3))
+
+    def test_sam_startup_finish_during_wait_is_immutable_and_does_not_stop_the_proxy(self):
+        tracker = SamStartup()
+        p = self.proxy("sam", startup=tracker)
+        with patch("research_proxy.time") as clock, concurrent.futures.ThreadPoolExecutor(1) as pool:
+            clock.monotonic.return_value = 10.
+            first = pool.submit(self.call, p, "/api/segment", b"wait", _FORM)
+            try:
+                self.assertTrue(self.mock.waiting.wait(2))
+                self.assertEqual(tracker.snapshot(11.), dict(wait_s=1., requests=1, pending=1, failed=0))
+                clock.monotonic.return_value = 12.
+                self.assertEqual(self.call(p, "/api/segment", b"ok", _FORM)[0], 200)
+                final = dict(wait_s=4., requests=2, pending=1, failed=0)
+                snapshot = tracker.finish(14.)
+                self.assertEqual(snapshot, final)
+                snapshot["requests"] = 0
+                clock.monotonic.return_value = 20.
+            finally:
+                self.mock.release.set()
+            self.assertEqual(first.result()[0], 200)
+            self.mock.status = 503
+            self.assertEqual(self.call(p, "/api/segment", b"after", _FORM)[0], 503)
+            self.assertEqual(tracker.snapshot(21.), final)
+            self.assertEqual(tracker.finish(25.), final)
 
     def test_safe_bind(self):
         for target in [0, True, -1, 65536, "http://localhost", Path("relative")]:

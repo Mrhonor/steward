@@ -78,6 +78,7 @@ class ResearchDiagnostic(unittest.TestCase):
             data = diag.diagnose(self.root, self.source, q)
         self.assertEqual(data["evidence"], f"evidence/{tag}")
         self.assertEqual(data["selected"], [1])
+        self.assertEqual(data["estimate_inputs"], ["unknown"])
         self.assertTrue(data["ok"])
         self.assertFalse(data["truncated"])
         self.assertEqual(data["stdout"], "17\n")

@@ -1703,9 +1703,9 @@
     ]
    },
    "fovy": 114.591561,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "ManiSkill3 Fetch _sensor_configs default 128x128 (official)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (Fetch _sensor_configs)"
   },
   {
    "id": "fetch_hand",
@@ -1725,9 +1725,9 @@
     ]
    },
    "fovy": 114.591561,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "ManiSkill3 Fetch _sensor_configs default 128x128 (official)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (Fetch _sensor_configs)"
   }
  ],
  "kinematics": {

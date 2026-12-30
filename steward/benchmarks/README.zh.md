@@ -28,7 +28,7 @@
 ## 改了什么，没改什么
 
 - Steward 的技能、感知、规划规则和提示词都不改；Steward 里已有的场景相关规则保持原样。有一个提交让 `steward ego --body` 能加载由 benchmark 机器人自己的模型文件生成的身体（`steward/src/steward/ego`、`embodiments.py`）。本目录新增适配层（robot port）、它们的安装和运行脚本、一个可选的渲染器和数据文件。
-- 全部 13 个适配层均采用官方设定：官方场景、任务配置、初始状态与评测划分、相机分辨率、控制器、步数上限与成功判定。适配层不调场景、种子、控制频率和成功判定。
+- 全部 13 个适配层均采用官方设定：官方场景、任务配置、初始状态与评测划分、相机位姿与视场角、控制器、步数上限与成功判定。适配层不调场景、种子、控制频率和成功判定。LIBERO 系列、RoboCasa、ManiSkill、CALVIN 和 RoboTwin 的官方图像较小，适配层默认改用 Steward Cobot 相机的 640x480；每个适配层都有一个变量可以恢复官方尺寸（见 [`robot_ports/setup.md`](robot_ports/setup.md)）。
 - 具备 Steward 身体档案的 benchmark 机器人（13 个中的 12 个；仅 ALOHA VX300s 暂为仅 port，因为 Steward 生成身体加载器当前只支持单臂 `grid` 与双臂 AgileX `piper` 身体）均按 Steward 原有的方式加为身体：由 benchmark 自己的模型文件生成档案，登记在已有身体旁边，用 `steward ego --body` 选择。没有手填的身体参数。每个适配层的 README 写明它的 port 呈现哪个身体 id。
 
 ## 后端支持
@@ -82,7 +82,7 @@ RoboCasa 各局停在哪里（来自日志）：Steward 的 `open` 技能只接�
 
 ## 每个适配层提供的相机
 
-每个适配层原样提供 benchmark 自己的相机，彩色和深度都有。下面每个 benchmark 一个回合，原生渲染器与 `STEWARD_BENCH_RENDERER=npu_tex` 并排：
+每个适配层提供 benchmark 自己的相机，彩色和深度都有。下面每个 benchmark 按官方尺寸取一个回合，原生渲染器与 `STEWARD_BENCH_RENDERER=npu_tex` 并排：
 
 | Benchmark | 图中的回合 | 官方相机 | 图像尺寸 |
 |---|---|---|---|

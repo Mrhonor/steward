@@ -17,8 +17,11 @@ class NpuFold(StackScene):
 
     def __init__(self, profile, assets, task, path, *, device, compress_table=False):
         layout = json.loads(path.read_bytes())
-        if layout.get("Rigid") or set(layout["Garment"]) != {"Top_Long"}:
-            raise ValueError("The X5 folding pilot requires one Top_Long garment without rigid clutter")
+        if (set(layout["Garment"]) != {"Top_Long"} or len(layout["Garment"]["Top_Long"]) != 1
+                or any(task != "fold_clothes_random" or obj.get("type") != "cluttered"
+                       for entries in layout.get("Rigid", {}).values() for obj in entries)):
+            raise ValueError("Expected one Top_Long and only layout clutter for the random variant")
+        self.clutter = None
         self.limit, self.instruction = TASKS["fold_clothes"]
         self.configure(profile)
         self.goal = FoldGoal(assets, layout)
@@ -30,6 +33,9 @@ class NpuFold(StackScene):
             load_arms(self.world, profile, assets)
             stand, = layout["Geometry"]["camera_stand"]
             self.stand = matrix(stand["default_pos"] + stand["default_ori"])
+            if layout.get("Rigid"):
+                from npu_fold_clutter import FoldClutter
+                self.clutter = FoldClutter(profile, assets, layout, self.world.device)
             self.refresh()
             self.home = {s: self.frames[s+"_link6"] for s in "LR"}
             self.view = GarmentView(assets, layout, Rig("robodojo-arx-x5"), self.world.device)
@@ -47,14 +53,22 @@ class NpuFold(StackScene):
         return self.cloth.vertices
 
     def body_frames(self):
-        return self.world.frames()
+        frames = self.world.frames()
+        if self.clutter is not None:
+            frames.update(self.clutter.frames())
+        return frames
 
     def capture(self, name, spec):
+        if self.clutter is not None:
+            self.view.frames.update(self.clutter.frames())
         return self.view.render(name, K=spec["K"], world_from_optical=self.camera(name))
 
     def step(self, action):
         self.drive(action)
         q = self.state()
+        if self.clutter is not None:
+            self.clutter.advance(q)
+            self.refresh()
         self.view.update(self.vertices, q)
         self.success = self.goal.update(self.vertices, q, [self.at_origin(s) for s in "LR"])
 

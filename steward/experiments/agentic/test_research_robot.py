@@ -31,6 +31,35 @@ class ResearchRobot(unittest.TestCase):
         }
         self.assertEqual(sanitize_robot(json.dumps(robot)), robot)
 
+    def test_recorded_jaw_axis_matches_world_direction_from_wxyz(self):
+        # Three distinct orientations, including a pitched wrist and q with its sign reversed.
+        s = 0.5**0.5
+        for q, axis in (([1, 0, 0, 0], [1, 0, 0]), ([s, 0, 0, s], [0, 1, 0]),
+                        ([-s, 0, -s, 0], [0, 0, -1]), ([0.5] * 4, [0, 1, 0])):
+            with self.subTest(q=q):
+                robot = dict(jawAxisOdom=axis, tcp=dict(q=q, p=[0, 0, 0]), stamp=7)
+                raw = json.dumps(robot)
+                self.assertEqual(json.dumps(sanitize_robot(raw)), raw)
+                del robot["jawAxisOdom"]
+                self.assertEqual(sanitize_robot(json.dumps(robot)), robot)
+
+    def test_jaw_axis_rejects_ambiguous_or_inconsistent_measurements(self):
+        robot = dict(tcp=dict(q=[1, 0, 0, 0]), stamp=7)
+        for axis in ([1, 0], [1, 0, 0, 0], [True, 0, 0], [0, 0, "0"], [0, 0, 0],
+                     [2, 0, 0], [0, 1, 0], [-1, 0, 0], {"private": 1}):
+            with self.subTest(axis=axis):
+                self.assertEqual(sanitize_robot(json.dumps(dict(robot, jawAxisOdom=axis))), robot)
+        for other in ({}, dict(tcp={"p": [1, 2, 3]}), dict(tcp={"q": [0, 0, 0, 0]}),
+                      dict(tcp={"q": [2, 0, 0, 0]}), dict(tcp={"q": [True, 0, 0, 0]}),
+                      dict(tcp_left=robot["tcp"], tcp_right=robot["tcp"]),
+                      dict(robot, tcp_left=robot["tcp"])):
+            with self.subTest(other=other):
+                raw = json.dumps(dict(other, stamp=7, jawAxisOdom=[1, 0, 0]))
+                self.assertNotIn("jawAxisOdom", sanitize_robot(raw))
+        for value in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                sanitize_robot(json.dumps(dict(robot, jawAxisOdom=[value, 0, 0])))
+
     def test_lite_dual_arm_preserves_distinct_aliases(self):
         robot = {
             "joints": {"L_joint1": 0.4, "R_joint6": -0.3, "fl_joint1": 0.4, "fr_joint6": -0.3, "fr_joint8": 0.01},

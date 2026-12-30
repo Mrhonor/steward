@@ -6,14 +6,11 @@
   en: b8d5f2cfedff3162
   zh: 758088ee5f790163
 /optional-ascend-npu-backends/components:
-  en: e8bc6b8621308cf3
-  zh: ea7bd917244556ee
+  en: 0bd015dd7061f782
+  zh: dff507aa2ba75a5c
 /optional-ascend-npu-backends/dependencies-and-installation:
   en: 687d89e1541595cd
   zh: 56dc0eb50ff597ad
-/optional-ascend-npu-backends/enable-rendering:
-  en: 672b5b77cf59853f
-  zh: 5a02f7b974d43617
 /optional-ascend-npu-backends/start-perception:
   en: 631887398a02a007
   zh: b1f4850cb8e5647e
@@ -33,5 +30,5 @@
   en: 764ff638110d1ae3
   zh: 34324c949095b608
 /optional-ascend-npu-backends/validation:
-  en: ef4b84089eb30f68
+  en: 300f4945a9f2a888
   zh: 4fc7f139772be611

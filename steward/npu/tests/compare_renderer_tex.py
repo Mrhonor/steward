@@ -1,12 +1,12 @@
-"""Optional hardware comparison: native MuJoCo vs the #50 NPU renderer vs the T2 texture backend.
+"""Optional hardware comparison: native MuJoCo vs the T2 texture backend.
 
 Builds a Steward scenario, poses the robot joints along a short deterministic trajectory and
 renders every robot camera (RGB + depth + segmentation, as WorldSim does) with each backend
 on the same states. Writes a JSON report and native | backend side-by-side PNGs.
 
 usage: compare_renderer_tex.py --scene toy|kitchen|cobot --out DIR [--frames N]
-       [--backends native,npu_dynamic,npu_tex]
-Requires NPU_DEVICE for the NPU backends; npu_dynamic is only valid for the toy scene.
+       [--backends native,npu_tex]
+Requires NPU_DEVICE for the NPU backend.
 """
 
 import argparse
@@ -168,8 +168,6 @@ def main():
     for backend in args.backends.split(","):
         if backend == "native":
             cls = NATIVE
-        elif backend == "npu_dynamic":
-            from steward_npu.renderer.dynamic_renderer import DynamicNpuRenderer as cls
         elif backend == "npu_tex":
             from steward_npu.renderer_tex.tex_renderer import TexNpuRenderer as cls
         else:
@@ -182,9 +180,6 @@ def main():
             traceback.print_exc()
             report["backends"][backend] = {"error": f"{type(error).__name__}: {error}"[:2000]}
             print(backend, "ERROR", report["backends"][backend]["error"], flush=True)
-            if backend == "npu_dynamic":
-                from steward_npu.renderer.dynamic_renderer import shutdown_worker
-                shutdown_worker()
             continue
         total = time.perf_counter() - begin
         results[backend] = frames
@@ -196,9 +191,6 @@ def main():
                             "warm_mean_s": float(np.mean(v[1:])) if len(v) > 1 else None} for k, v in timing.items()},
             "adapter_timing_first_last": {k: [v[0], v[-1]] for k, v in breakdown.items()}}
         print(backend, json.dumps(report["backends"][backend], default=str), flush=True)
-        if backend == "npu_dynamic":
-            from steward_npu.renderer.dynamic_renderer import shutdown_worker
-            shutdown_worker()
     if "native" in results:
         from PIL import Image
         for backend, frames in results.items():

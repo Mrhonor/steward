@@ -185,3 +185,99 @@ def test_spring_buttons_rebound_and_register_once_per_press(scene):
                 backend.step(action)
         assert backend.goal.stage == i+1 and not backend.goal.invalid
     assert backend.success
+
+
+def test_geometry_vase_keeps_rolling_balls_inside_the_lower_bowl(scene):
+    import mujoco as mj
+    load, _ = scene
+    backend = load("pour_balls_into_vase")
+    model, data, goal = backend.model, backend.data, backend.goal
+    assert model.body("vase").dofnum[0] == 0
+    assert model.body("cup").dofnum[0] == 6
+    base = goal.items["vase"].position
+    # Roll seven independent balls toward the seam between the floor and wall.
+    for i, key in enumerate(goal.labels("sphere_")):
+        direction = np.array([np.cos(i*2*np.pi/7), np.sin(i*2*np.pi/7), 0.])
+        body = model.body(key)
+        address = model.jnt_qposadr[body.jntadr[0]]
+        data.qpos[address:address+3] = base + .045*direction + [0, 0, -.048]
+        data.qvel[body.dofadr[0]:body.dofadr[0]+3] = .45*direction
+    mj.mj_step(model, data, nstep=500)
+    for k in goal.labels("sphere_"):
+        assert data.body(k).xpos[2] > base[2]-.064
+        assert np.linalg.norm((data.body(k).xpos-base)[:2]) < .087
+
+
+def test_marker_contacts_do_not_thicken_the_pen_holder(scene):
+    load, _ = scene
+    backend = load("fill_pen_holder")
+    model = backend.model
+    holder = model.body("pen_holder")
+    walls = holder.geomadr[0] + np.arange(1, holder.geomnum[0])
+    np.testing.assert_allclose(model.geom_size[walls, 0], .00075)
+    touched = set()
+    for i, (a, b) in enumerate(zip(model.pair_geom1, model.pair_geom2)):
+        names = {model.body(model.geom_bodyid[g]).name for g in (a, b)}
+        assert any(name.endswith(("_link7", "_link8")) for name in names)
+        name, = names.intersection(backend.goal.items)
+        touched.add(name)
+        if name == "target0":
+            assert model.pair_margin[i] == 0
+            np.testing.assert_allclose(model.pair_friction[i], [1.4, 1.4, .001, .0002, .0002])
+        else:
+            assert model.pair_margin[i] == .00045
+            np.testing.assert_allclose(model.pair_friction[i], [1.4, 1.4, .01, .002, .002])
+    assert touched == {"target0", "target2", "target3"}
+
+
+def test_sorting_contacts_keep_the_camera_upright(scene):
+    load, _ = scene
+    camera = load("imitate_sorting_sequence")
+    model = camera.model
+    for label in ("t1", "aim1"):
+        body = model.body(label)
+        assert body.geomnum[0] == 3
+        base = body.geomadr[0] + 1
+        np.testing.assert_allclose(model.geom_size[base], [.0258, .01075, .00055])
+        assert model.geom_pos[base, 2] - model.geom_size[base, 2] == pytest.approx(-.00116)
+    assert model.npair == 32
+    cameras = np.isin(model.geom_bodyid[model.pair_geom2], [model.body(k).id for k in ("t1", "aim1")])
+    assert cameras.sum() == 24
+    np.testing.assert_allclose(model.pair_friction[cameras, 0], .4)
+    np.testing.assert_allclose(model.pair_friction[~cameras, 0], .675)
+    for name, sliding in (("t1", .4), ("t4", .275), ("t3", 1.)):
+        assert model.geom_friction[model.body(name).geomadr[0], 0] == sliding
+    assert model.geom_friction[0, 0] == .275
+    import mujoco as mj
+    mj.mj_step(model, camera.data, nstep=250)
+    assert camera.data.body("t1").xmat[8] > .99
+
+
+def test_watch_band_slides_over_the_car_without_changing_table_contacts(scene):
+    load, _ = scene
+    model = load("classify_objects_by_language").model
+    car = model.body("cat0_1")
+    watch = model.body("cat1_0")
+    shells, bands = int(car.geomnum[0]), int(watch.geomnum[0])
+    counts = {"car": 0, "watch": 0, "overlap": 0}
+    for i, (a, b) in enumerate(zip(model.pair_geom1, model.pair_geom2)):
+        first, second = model.geom_bodyid[[a, b]]
+        if {first, second} == {car.id, watch.id}:
+            counts["overlap"] += 1
+            assert model.pair_dim[i] == 3
+            np.testing.assert_allclose(model.pair_friction[i, :2], .25)
+            continue
+        assert model.body(first).name.endswith(("_link7", "_link8"))
+        assert model.pair_dim[i] == 6
+        if second == car.id:
+            counts["car"] += 1
+            roof = shells == 5 and b - car.geomadr[0] >= 3
+            sliding = .1 if roof else .25
+            expected = [sliding, sliding, .0005, .0001, .0001]
+        else:
+            assert second == watch.id
+            counts["watch"] += 1
+            expected = [1.25, 1.25, .002, .0004, .0004]
+        np.testing.assert_allclose(model.pair_friction[i], expected)
+    assert counts == {"car": 4*shells, "watch": 4*bands, "overlap": shells*bands}
+    assert model.geom_friction[0, 0] == 1.

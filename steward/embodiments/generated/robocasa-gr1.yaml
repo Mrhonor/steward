@@ -4262,9 +4262,9 @@
     ]
    },
    "fovy": 60.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "robocasa.utils.env_utils.create_env default camera_widths/camera_heights (128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default)"
   },
   {
    "id": "robot0_agentview_right",
@@ -4284,9 +4284,9 @@
     ]
    },
    "fovy": 60.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "robocasa.utils.env_utils.create_env default camera_widths/camera_heights (128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default)"
   },
   {
    "id": "robot0_agentview_center",
@@ -4306,9 +4306,9 @@
     ]
    },
    "fovy": 45.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "robocasa.utils.env_utils.create_env default camera_widths/camera_heights (128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default)"
   },
   {
    "id": "robot0_frontview",
@@ -4328,9 +4328,9 @@
     ]
    },
    "fovy": 60.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "robocasa.utils.env_utils.create_env default camera_widths/camera_heights (128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default)"
   },
   {
    "id": "robot0_robotview",
@@ -4350,9 +4350,9 @@
     ]
    },
    "fovy": 50.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "robocasa.utils.env_utils.create_env default camera_widths/camera_heights (128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default)"
   },
   {
    "id": "robot0_eye_in_right_hand",
@@ -4372,9 +4372,9 @@
     ]
    },
    "fovy": 75.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "robocasa.utils.env_utils.create_env default camera_widths/camera_heights (128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default)"
   },
   {
    "id": "robot0_eye_in_left_hand",
@@ -4394,9 +4394,9 @@
     ]
    },
    "fovy": 75.0,
-   "width": 128,
-   "height": 128,
-   "sizeSource": "robocasa.utils.env_utils.create_env default camera_widths/camera_heights (128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default)"
   }
  ],
  "kinematics": {

@@ -9,8 +9,6 @@ from types import SimpleNamespace
 import torch
 from steward_npu.perception import sam3_api_srv as service
 from steward_npu.perception.graph_accel import clone, signature, update
-from steward_npu.renderer.kernels import TiledRenderer
-import numpy as np
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -74,95 +72,6 @@ class GraphInputTests(unittest.TestCase):
         self.assertEqual(static["input"].x.data_ptr(), pointer)
         self.assertTrue(torch.equal(static["input"].x, source["input"].x))
         self.assertNotEqual(signature(source), signature({"input": torch.zeros(3)}))
-
-
-class RendererRejectionTests(unittest.TestCase):
-    def test_unsupported_geometry_is_rejected_instead_of_cpu_fallback(self):
-        with self.assertRaisesRegex(ValueError, "cylinders and boxes"):
-            TiledRenderer({"type": np.array([7])})
-
-    def test_transparent_geometry_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "Transparent"):
-            TiledRenderer(
-                {"type": np.array([6]), "rgba": np.array([[1.0, 1.0, 1.0, 0.5]])}
-            )
-
-
-class AdapterLifecycleTests(unittest.TestCase):
-    def setUp(self):
-        import importlib.util
-        import sys
-        from pathlib import Path
-        from unittest import mock
-        import steward_npu
-
-        self.mock = mock
-        fake_mujoco = SimpleNamespace(Renderer=type("Renderer", (), {}))
-        path = Path(steward_npu.__file__).parent / "renderer/dynamic_renderer.py"
-        spec = importlib.util.spec_from_file_location("adapter_under_test", path)
-        self.adapter = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {"mujoco": fake_mujoco}):
-            spec.loader.exec_module(self.adapter)
-
-    def tearDown(self):
-        self.adapter.shutdown_worker()
-
-    def renderer(self):
-        renderer = object.__new__(self.adapter.DynamicNpuRenderer)
-        renderer._closed = False
-        renderer._buffers = None
-        renderer._mode = 0
-        renderer._model = None
-        renderer._scene = None
-        renderer.width = renderer.height = 1
-        return renderer
-
-    def test_closed_renderer_cannot_restart_worker(self):
-        renderer = self.renderer()
-        renderer.close()
-        renderer.close()
-        with self.assertRaisesRegex(RuntimeError, "closed"):
-            renderer.render()
-        self.assertIsNone(self.adapter._worker)
-
-    def test_one_frame_is_reused_for_rgb_depth_and_ids(self):
-        import pickle
-
-        buffers = (
-            np.zeros((1, 1, 3), np.uint8),
-            np.ones((1, 1), np.float32),
-            np.ones((1, 1, 2), np.int32),
-        )
-        worker = self.mock.Mock()
-        worker.poll.return_value = None
-        worker.stdin = io.BytesIO()
-        worker.stdout = io.BytesIO(pickle.dumps({"buffers": buffers, "timing": {}}))
-        self.adapter._worker = worker
-        renderer = self.renderer()
-        with (
-            self.mock.patch.object(self.adapter, "snapshot", return_value={}),
-            self.mock.patch.dict("os.environ", {}, clear=True),
-        ):
-            self.assertTrue(np.array_equal(renderer.render(), buffers[0]))
-            renderer.enable_depth_rendering()
-            self.assertTrue(np.array_equal(renderer.render(), buffers[1]))
-            renderer.enable_segmentation_rendering()
-            self.assertTrue(np.array_equal(renderer.render(), buffers[2]))
-
-    def test_worker_eof_reports_error_and_cleans_up(self):
-        worker = self.mock.Mock()
-        worker.poll.return_value = None
-        worker.stdin = io.BytesIO()
-        worker.stdout = io.BytesIO()
-        self.adapter._worker = worker
-        with (
-            self.mock.patch.object(self.adapter, "snapshot", return_value={}),
-            self.assertRaisesRegex(RuntimeError, "exited before returning"),
-        ):
-            self.renderer().render()
-        self.assertIsNone(self.adapter._worker)
-        self.assertTrue(worker.stdin.closed)
-        self.assertTrue(worker.stdout.closed)
 
 
 if __name__ == "__main__":

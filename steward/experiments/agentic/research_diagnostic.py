@@ -262,7 +262,7 @@ def diagnose(root: Path, source: Path, q: dict, *, replay=False) -> dict:
         bundle = None
     else:
         bundle = collect_public(root, tag, frames)
-    selected, evidence, index_sha = [], None, None
+    selected, evidence, index_sha, estimate_inputs = [], None, None, []
     # The private 0700 parent is never mounted. Its child is readable by container UID 65534.
     with tempfile.TemporaryDirectory(prefix="steward-diagnostic-") as temp:
         work = Path(temp).absolute() / "work"
@@ -270,7 +270,13 @@ def diagnose(root: Path, source: Path, q: dict, *, replay=False) -> dict:
         if bundle:
             local = materialize(work, tag, bundle)
             raw = (local / "index.json").read_bytes()
-            selected, index_sha = json.loads(raw)["selected"], _sha(raw)
+            index = json.loads(raw)
+            selected, index_sha = index["selected"], _sha(raw)
+            for n in selected:
+                cell = index["cells"][n-1]
+                status = cell.get("packets", {}).get("f0.npz", {}).get("native_objects_json")
+                estimate_inputs.append(status if status in ("filtered","source_list_omitted","invalid","missing")
+                                       else "unknown")
             evidence = local.relative_to(work).as_posix()
         (work / "diagnostic.py").write_bytes(program.encode())
         if replay:
@@ -302,5 +308,6 @@ def diagnose(root: Path, source: Path, q: dict, *, replay=False) -> dict:
             evidence=evidence,
             selected=selected,
             index_sha256=index_sha,
+            estimate_inputs=estimate_inputs,
         )
         return result

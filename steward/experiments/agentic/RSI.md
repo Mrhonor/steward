@@ -1,4 +1,8 @@
-# Three-role RSI on the repaired Bridge
+# Universal RSI worker and promotion guide
+
+Start with the [Universal RSI commands](../../rsi/README.md). The compatibility command `python -B campaign96.py` below reads environment settings directly and keeps one public control unless `RSI_CONTROL_VOTES=3` is set. The unified `evolve` command defaults to three public controls, three rounds and research mode. Use its `--worker-env` output before staging workers. Keep SSH, credentials, device IDs and policy paths local.
+
+For three controls, the controller accepts the first three valid slots in a fixed order with up to three replacement attempts for infrastructure failures. It records the votes and the first agreeing run under `control-votes/`. Baseline votes are reused throughout the campaign. Independently scored failures count. Only the public baseline uses voting. The candidate, its symmetric retests and the terminal audit keep their original budgets. Legacy control archives cannot certify World-ICL retrieval. Use fresh workers with `--memory v0`.
 
 For the slim Universal Lite campaign with a persistent Evolver workspace, code editing, public RGB-D replay, and independent Explorer probes, see [Research mode](RESEARCH.md).
 
@@ -28,7 +32,7 @@ The full review includes behavior summaries for each public baseline, candidate 
 
 ## Promotion rules
 
-The [transfer-v3 calculations](promotion96.py) use unique paired tasks. Verifier verdicts and model votes never enter the score. Compare each candidate with the same frozen controls. On every task whose binary outcome changed in either direction, run the frozen candidate once more in a fresh session. Reuse matching pilot repeats on the full panel. Do not rerun unchanged controls.
+The [transfer-v4 calculations](promotion96.py) use unique paired tasks. Verifier verdicts and model votes never enter the score. Compare each candidate with the same frozen controls. On every task whose binary outcome changed in either direction, run the frozen candidate once more in a fresh session. Reuse matching pilot repeats on the full panel. Do not rerun unchanged controls.
 
 | Baseline | First candidate | Candidate repeat | Promotion points when exposed |
 | --- | --- | --- | --- |
@@ -37,11 +41,26 @@ The [transfer-v3 calculations](promotion96.py) use unique paired tasks. Verifier
 | Success | Failure | Success | 0 |
 | Success | Failure | Failure | −1 |
 
-For a code-only change, compare the syntax trees of individual functions. Require the host to have recorded a reference to a changed function in both candidate trials or in the control (for example, a removed helper). References to unchanged functions in the same file do not qualify. Without this evidence the change earns zero points in either direction. Changed guidance is visible from the first turn. In that case the unit under test is the whole policy. A missing reference cannot rule out an effect of the guidance, and an injection does not prove that a branch ran or affected the action.
+For a code-only change, compare the syntax trees of individual functions. Require the host to have recorded a reference to a changed function in both candidate trials or in the control (for example, a removed helper). References to unchanged functions in the same file do not qualify. Without this evidence the change earns zero points in either direction.
+
+When the candidate changes Explorer instructions, transfer-v4 measures the delivered policy as a whole. The template and rendered prompt must both differ from the control and match across the two candidate attempts. Missing delivery evidence earns zero in either direction. New instructions can change a route before any changed code executes. Count gains and losses on those routes equally. Keep code traces for diagnosis and preserve both original checks when replaying transfer-v3.
+
+The performance route uses three stages.
 
 1. **Draft.** Preserve the revision and its feedback. A pilot with no new success stays here.
 2. **Candidate.** Retain a provisional candidate after a new pilot success with exposure to the change. Expand only after at least one gain earns a point. Additional probes do not change the 48-task denominator.
-3. **Shared.** On the fixed 48 tasks require a positive point balance, positive balances in at least two skill categories or two platforms, and a point from outside all original proposal examples. Categories come from Steward's pinned scene taxonomy. Apply the same repeat and exposure rules to 12 private controls once. A nonnegative private balance permits promotion. Only aggregate statistics leave the private assessment. End the campaign after that assessment or three rounds, whichever comes first.
+3. **Shared.** A positive point balance on the fixed 48 tasks qualifies for independent assessment. One gain with zero losses and two gains with one loss both qualify. A tie does not. Report skill, platform and gains outside the original examples to show the scope of the evidence. When code and instructions change together, check both the exposed code and the whole policy. Apply the same repeat and exposure rules to 12 private controls once. A nonnegative private balance permits promotion. Only aggregate statistics leave the private assessment. End the campaign after that assessment or the configured round limit, whichever comes first.
+
+The controller records the rule in `protocol.json`. Resumption and offline review preserve the recorded version. Historical `transfer-v3` additionally required net gains in at least two skill categories or platforms and a replicated gain outside all original examples.
+
+### Verified correctness repairs
+
+New Lite research campaigns also record `correctness = invariant-v1` alongside `transfer-v4`. Existing campaigns keep their registered protocol. The [controller checks](correctness96.py) allow a tie with zero replicated gains and zero replicated losses to advance under the following conditions.
+
+1. Isolate a reproducible contract violation in the robot source relative to the frozen baseline. Keep instructions, helpers, guards and core rules fixed. Remove unrelated inherited edits. A change of tactics belongs on the performance route.
+2. Before dispatch, Verifier independently writes the challenge, identifies an external reference for the expected result and defines an unaffected control and tolerance. The controller runs the same program twice per version in fresh CPU sandboxes on synthetic data or frozen public inputs. Each execution must return only the numeric arrays `observed`, `reference`, `control` and `control_reference` as a JSON object. The original must fail and the repair must pass. Repeats must agree exactly. Both references and the passing control must remain unchanged.
+3. Verifier checks the entire change and the measurements after the pilot and again after all 48 public pairs. The controller binds each review to its inputs and the archived results. The usual repeat and exposure rules still apply. An inconclusive probe remains neutral. A reproduced loss blocks the correctness route, even if balanced by a gain.
+4. The same single independent assessment on 12 private controls must have no replicated losses. The controller records `promotion_route` as `correctness` or `performance` in `approved.json`. No test or review adds task points. A verified repair with a positive performance score can still qualify under the original rules.
 
 Keep the first-pass success counts separate from promotion points. Repeating only the candidate filters out some execution variability. It cannot establish causality or measure the baseline's own variability.
 
@@ -94,6 +113,10 @@ Use the lane command directly. An external launcher that insists on the first po
 `lane-N.pid` identifies the Linux supervisor holding the card lock and `lane-N.worker.pid` identifies its executor. After an executor exits unexpectedly the supervisor waits for any running trial to finish, cleans up its descendants and preserves any saved report. A missing report becomes an infrastructure error eligible for the ordinary two controller retries. The supervisor restarts the executor up to `RSI_LANE_RESTARTS` times in succession (default 3, range 0–20), with an increasing delay. A completed episode without an infrastructure error resets this counter. Creating `DRAIN` prevents new claims and restarts.
 
 If the supervisor itself exits, check the lane log, active jobs and live processes before relaunching the allocated lane. The controller reports `lost_lanes` and stops collection after 180 seconds if all registered supervisors needed for a pending role are gone and that role has no live trial. Resume with the same state after recovery.
+
+### Optional second worker on one NPU
+
+When memory permits, run `bash boot.sh lane.py 0 --secondary 26000 >>lane-0-extra.log 2>&1` in another process after the primary on device 0 is ready. Provide an unused base such that each 100-port block is separate from every role, the primary and SAM. Each secondary owns its own supervisor, log, lock, process markers and claim IDs. It shares the primary’s SAM service and never starts or stops it. The default secondary renderer limit is 0.25, configurable with `RSI_SECONDARY_MEMORY_FRACTION`. A `DRAIN-0-extra` marker drains only that secondary after its current trial. A global `DRAIN` ends both workers. Track the secondary PID separately from primary lane health and check memory and service queueing before adding concurrency.
 
 ## Start the controller
 

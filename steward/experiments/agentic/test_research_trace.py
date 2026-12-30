@@ -31,6 +31,36 @@ class TestTrace(unittest.TestCase):
         exec(compile(new, str(self.root / name), "exec"), ns)
         return ns
 
+    def test_execution_rule_must_change_the_decision(self):
+        src = (Path(__file__).resolve().parents[2] / trace._EXECUTION).read_text(encoding="utf8")
+        new = src.rsplit("return False", 1)[0] + "return distance_mm > 30 or angle_deg > 15\n"
+        rule = self.load(src, new, trace._EXECUTION)["report"]
+        key = trace._EXECUTION + "@report"
+        self.assertFalse(rule(10., 0., False, False))
+        self.assertEqual(trace.hits(), {key + "[evaluated]": 1})
+        self.assertTrue(rule(50., 0., False, False))
+        self.assertEqual(trace.hits(), {key + "[evaluated]": 2, key: 1})
+
+    def test_budget_threshold_counts_only_actual_display_changes(self):
+        src = (Path(__file__).resolve().parents[2] / trace._EXECUTION).read_text(encoding="utf8")
+        head, rest = src.split("def report_budget(")
+        new = head + "def report_budget(" + rest.replace(
+            "return False", "return remaining_steps*5 <= horizon_steps or remaining_seconds <= 120", 1)
+        rule = self.load(src, new, trace._EXECUTION)["report_budget"]
+        key = trace._EXECUTION + "@report_budget"
+        self.assertFalse(rule(121,600,121))
+        self.assertTrue(rule(120,600,121))
+        self.assertTrue(rule(121,600,120))
+        self.assertEqual(trace.hits(), {key + "[evaluated]": 3, key: 2})
+
+    def test_predicate_compares_squared_millimetres_with_python_semantics(self):
+        src = (Path(__file__).resolve().parents[2] / trace._EXECUTION).read_text(encoding="utf8")
+        old = src.rsplit("return False", 1)[0] + "return distance_mm * distance_mm > 900\n"
+        rule = self.load(old, src, trace._EXECUTION)["report"]
+        key = trace._EXECUTION + "@report"
+        self.assertFalse(rule(1200., 0., False, False))
+        self.assertEqual(trace.hits(), {key + "[evaluated]": 1, key: 1})
+
     def test_conditional_repeated_calls_from_other_threads(self):
         source = """class Reader:
     def measure(self, active):

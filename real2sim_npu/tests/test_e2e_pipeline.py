@@ -101,7 +101,7 @@ class TestReal2SimE2EPipeline(unittest.TestCase):
         vp = PKG_DIR / "eval" / "isolated_verify.py"
         self.assertTrue(vp.is_file())
         digest = hashlib.sha256(vp.read_bytes()).hexdigest()
-        self.assertEqual(digest, "c31a2e19e6c2dd3ec8e64a32cacd2f4fa822d6633e41ba3e2c0bcf1bb06c919c")
+        self.assertEqual(digest, "9149b4690baeeb12c5f204a7bd24e646f19c9cb5fca5cb6fb896097b4550988f")
 
     def test_stage3_conveyor_upgrade_brighten_and_roller_transport(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r2s_e2e_conv_") as td:
@@ -153,34 +153,14 @@ class TestReal2SimE2EPipeline(unittest.TestCase):
             self.assertEqual(parsed["conveyor_actuators"], n_rol)
             self.assertTrue(parsed["feasible_for_teacher"])
 
-    def test_rsi_commit_gate_and_stage2_module_import(self) -> None:
+    def test_stage2_module_import(self) -> None:
         import real2sim
-        from real2sim.rsi import rsi_router, trajectory_diagnosis
-        from real2sim.rsi.commit_gate import build_protected_manifest, verify_protected_hashes
         from real2sim.scene import audit_table_heights, metric_height_calibrator, stage2_visual_self_refine as s2
 
         self.assertEqual(real2sim.__version__, "6.0.0")
         self.assertIsNotNone(s2._VLM_TX)
-        self.assertTrue(callable(rsi_router.route_remediation_plan))
-        self.assertTrue(callable(trajectory_diagnosis.diagnose_trajectory))
         self.assertTrue(callable(audit_table_heights.detect_floor_z))
         self.assertTrue(callable(metric_height_calibrator.calibrate_scene))
-
-        # Default protected manifest must resolve all bundled files without FileNotFoundError
-        default_man = build_protected_manifest(PKG_DIR)
-        default_chk = verify_protected_hashes(default_man, PKG_DIR)
-        self.assertTrue(default_chk["ok"], f"Default protected manifest check failed: {default_chk}")
-
-        with tempfile.TemporaryDirectory(prefix="r2s_rsi_cg_") as td:
-            tdp = Path(td)
-            f = tdp / "a.txt"
-            f.write_text("ok", encoding="utf-8")
-            man = build_protected_manifest(tdp, ["a.txt"])
-            res_ok = verify_protected_hashes(man, tdp, required_relpaths=["a.txt"])
-            self.assertTrue(res_ok["ok"])
-            f.write_text("tampered", encoding="utf-8")
-            res_bad = verify_protected_hashes(man, tdp, required_relpaths=["a.txt"])
-            self.assertFalse(res_bad["ok"])
 
     def test_stage3_overlap_and_protected_dir_guard(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r2s_guard_") as td:

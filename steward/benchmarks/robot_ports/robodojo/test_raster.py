@@ -38,6 +38,29 @@ def test_polygon_corners_preserve_uv_seams():
         triangulate(np.array([2]))
 
 
+@pytest.mark.parametrize("name,interpolation", [("uv", "vertex"), ("st", "faceVarying")])
+def test_base_color_map_uses_the_mesh_texture_coordinates(name, interpolation, monkeypatch):
+    pytest.importorskip("pxr")
+    from pxr import Sdf, Usd, UsdGeom
+    import usd_scene
+
+    stage = Usd.Stage.CreateInMemory()
+    mesh = UsdGeom.Mesh.Define(stage, "/root/visual/model")
+    mesh.CreatePointsAttr([(0., 0., 0.), (1., 0., 0.), (0., 1., 0.)])
+    mesh.CreateFaceVertexCountsAttr([3])
+    mesh.CreateFaceVertexIndicesAttr([2, 0, 1])
+    mapping = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(name, Sdf.ValueTypeNames.TexCoord2fArray, interpolation)
+    mapping.Set([(0., 0.), (1., 0.), (0., 1.)])
+    if interpolation == "faceVarying":
+        mapping.SetIndices([2, 0, 1])
+    pixels = np.array([[[10, 30, 140], [255, 180, 60]]], dtype=np.uint8)
+    monkeypatch.setattr(usd_scene, "stage_for", lambda path: stage)
+    monkeypatch.setattr(usd_scene, "material", lambda owner: ((1., 1., 1.), pixels))
+    part, = usd_scene.load_parts("model.usdz", (1., 1., 1.)).values()
+    np.testing.assert_array_equal(part.texture, pixels)
+    np.testing.assert_allclose(part.uv, [[[0., 1.], [0., 0.], [1., 0.]]])
+
+
 def test_table_contact_fades_when_the_object_is_lifted():
     pytest.importorskip("pxr")
     pytest.importorskip("cv2")

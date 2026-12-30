@@ -1,4 +1,4 @@
-/** Model-visible Doro decisions and the Ego operations each can perform. */
+/** Model-visible RSI decisions and the Ego operations each can perform. */
 import { frameIssue, alignLandmarkField, approachPairField, compareApproaches, compareSideRoll, landmarkIssue, measureScrewEntry, previewLandmark, rollSetup, rollSetupField, screwEntryField, sideRollField } from './assembly-plan.js'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -13,11 +13,67 @@ import { fitField, fitIssue, pressReview, previewFit, shaftInHand } from './fit.
 import { previewWork, workField } from './workbench.js'
 
 const requiredText = description => ({ type: 'string', required: true, description })
-const output = { schema: { type: 'json' }, render: (_args, { cameraImage, ...result }) => [
-  { type: 'text', text: JSON.stringify(result) }, ...(cameraImage ? [{ type: 'image', attachment: cameraImage }] : []),
+/** The controller reserves the final request attempt for an Exit summary. */
+export const limitReason = 'model_call_limit'
+const limitNotice = '模型调用预算已达上限。'
+
+/**
+ * Keep the model's evidence when available and identify a controller-generated fallback.
+ * @param task - last tool feedback before the reserved call.
+ * @param summary - model summary, if the final Exit supplied one.
+ * @param failure - request failure code, if the final attempt failed.
+ * @returns the reason and operator-facing summary for Memory and the tool result.
+ */
+export function budgetExit(task, summary, failure) {
+  const requestError = failure ? '最后一次模型请求失败（' + failure + '）。' : ''
+  if (task.awaitingSuccessExit) {
+    return { reason: limitReason, summary: limitNotice + requestError + '任务执行已成功，但未收到模型的有效 Exit 总结。' }
+  }
+  let text = summary?.trim()
+  if (!text || text === limitNotice) {
+    const previous = task.lastFeedback
+    const progress = previous
+      ? '最近一次工具调用为第 ' + previous.step + ' 步 ' + previous.name + (previous.error ? '，返回错误。' : '，已返回结果。')
+      : '本轮没有可用的工具反馈。'
+    text = (requestError || '模型未提供有效的 Exit 总结。') + progress + '任务完成情况未确认。'
+  }
+  return { reason: limitReason, summary: text.startsWith(limitNotice) ? text : limitNotice + text }
+}
+
+const output = { schema: { type: 'json' }, render: (_args, { cameraImages = [], ...result }) => [
+  { type: 'text', text: JSON.stringify(result) }, ...cameraImages.map(attachment => ({ type: 'image', attachment })),
 ] }
+
+async function cameraAttachments(exec, samples) {
+  const { agent, signal } = exec
+  const route = agent.session.requestHeader()?.config ?? agent.options
+  const model = await agent.ctx.llm.resolveModelInfo(route.provider, route.model, signal)
+  if (!model.inputModalities?.includes('image')) return { imageUnavailable: 'The current model accepts text only.' }
+  const attachments = agent.ctx.get('attachments')
+  if (!attachments) throw new Error('Camera image or attachment storage unavailable.')
+  const limits = attachments.imageLimits
+  if (samples.length > limits.maxImagesPerMessage) throw new Error('Too many camera images. Choose fewer views.')
+  let remaining = limits.maxMessageImageBytes
+  const buffers = samples.map(({ jpeg }) => {
+    const cap = Math.min(limits.maxImageBytes, remaining)
+    if (typeof jpeg !== 'string' || !jpeg.length || jpeg.length > 4 * Math.ceil(cap / 3))
+      throw new Error('Camera image outside the attachment size limit.')
+    const data = Buffer.from(jpeg, 'base64')
+    if (!data.length || data.length > cap) throw new Error('Camera image outside the attachment size limit.')
+    remaining -= data.length
+    return data
+  })
+  const cameraImages = []
+  for (const [i, data] of buffers.entries()) {
+    cameraImages.push(await attachments.saveImage({ data, mediaType: 'image/jpeg', name: samples[i].sample.camera + '.jpg' }))
+  }
+  return { cameraImages }
+}
+
 /** Operator guidance indexed by the live Ego embodiment ID. */
 export const bodyGuides = {
+  'libero-mounted-panda': '固定 Panda 单臂，agentview 环境相机与腕部相机，使用基座坐标下的绝对 TCP。',
+  'libero-mounted-panda-floor': '固定 Panda 单臂，agentview 环境相机与腕部相机，使用基座坐标下的绝对 TCP。',
   'robotwin-aloha-agilex': '固定底座，双 Piper 臂。使用头部和腕部观测区分左右操作空间。按本局可用手侧选择手臂。',
   'steward-bot': '直线臂沿底盘 +X 前伸，升降沿 +Z。用 tcpInBase 和 Plan 的预测位姿对齐夹取位置，闭爪后读取 holding。',
   'cobot-magic': '使用头部和腕部观测区分左右操作空间。按本局可用手侧选择 Piper 手臂。',
@@ -35,7 +91,7 @@ export const bodyGuides = {
 export function actionFields(body) {
   if (!Object.hasOwn(bodyGuides, body.embodiment) || !body.guide || !body.controls
       || !Array.isArray(body.sensors) || !Array.isArray(body.joints) || !Array.isArray(body.arms)) {
-    throw new Error('Doro requires an identified Ego instance with body controls enabled.')
+    throw new Error('RSI requires an identified Ego instance with body controls enabled.')
   }
   const variants = Object.entries(body.controls).map(([name, fields]) => {
     const properties = { action: { type: 'string', enum: [name], required: true } }
@@ -65,11 +121,13 @@ export function buildDecisions(ego, fields, task, config, body) {
   const native = new Map(egoTools(ego, 'general').map(tool => [tool.name, tool]))
   const verify = verificationSchema(body)
   const cameras = body.feedbackSignals?.cameraFrames ?? []
-  const v9 = config.version === 'v9'
-  const motion = v9 && motionProfile(body, config.motion)
+  const batchViews = config.version === 'v11' && cameras.length > 0
+  const directPlan = config.version === 'v10' || config.version === 'v11'
+  const v9 = config.version === 'v9' || directPlan
+  const motion = !directPlan && v9 && motionProfile(body, config.motion)
   const sliding = v9 ? motion?.kind === 'slide' : body.embodiment === 'steward-bot' && body.controls.navigate?.alignment && body.controls.gripper?.expect
   const transfers = v9 ? Boolean(motion) : sliding
-  const landmarks = sliding && body.surfaceLandmarks && cameras.length > 0
+  const landmarks = sliding && body.objectLandmarks && cameras.length > 0
   const wristAxes = body.controls.turn_wrist?.axis?.enum ?? []
   const refreshCamera = body.refreshCamera && cameras.length > 0
   const shaftSetup = landmarks && ['wrist_yaw', 'wrist_roll'].every(axis => wristAxes.includes(axis))
@@ -103,23 +161,25 @@ export function buildDecisions(ego, fields, task, config, body) {
     const upright = fitting && task.fitLoad?.operation === 'stand'
     const hand = upright && camera === 'head_camera' && cameras.includes('hand_camera')
       ? await ego.observe(signal, 'hand_camera', fresh) : undefined
-    const { jpeg, ...sample } = await ego.observe(signal, camera, !hand && fresh)
+    const { jpeg, trajectoryCapture, ...sample } = await ego.observe(signal, camera, !hand && fresh)
     if (upright && (hand || camera === 'hand_camera')) {
       sample.heldShaft = hand && hand.snapshotId !== sample.snapshotId
         ? { status: 'unknown', reason: 'Refresh the head view for synchronized shaft measurements.' }
         : shaftInHand(hand ?? sample, task.fitLoad)
       if (hand?.elapsedSinceSnapshotS !== undefined) sample.elapsedSinceSnapshotS = hand.elapsedSinceSnapshotS
     }
-    if (landmarks && Array.isArray(sample.surfaceLandmarks?.regions)) {
-      const regions = sample.surfaceLandmarks.regions.map((region, regionIndex) => ({ ...region, regionIndex }))
-      sample.surfaceLandmarks = { ...sample.surfaceLandmarks, regions }
+    if (landmarks && Array.isArray(sample.objects)) {
+      sample.objects = sample.objects.map((object, regionIndex) => ({ ...object, regionIndex }))
+      // Fit uses an observed contact point, not the scalar height of the highest pixels.
+      const regions = sample.objects.map(object => ({ ...object, centreM: object.centerM,
+        spanM: object.sizeM, topM: object.faceTopM }))
       if (task.lastPress) sample.pressReview = pressReview(task.lastPress, regions)
       if (Number.isSafeInteger(sample.snapshotId)) {
         task.cameraObservation = { step: task.step, id: sample.snapshotId, regions, shaft: sample.heldShaft, baseYaw: sample.baseYaw }
         sample.observationStep = task.step
       }
     }
-    return { jpeg, sample }
+    return { jpeg, sample, trajectoryCapture }
   }
   async function workPlan(input, signal, prior) {
     const [state, feedback] = await Promise.all([ego.summary(signal), ego.bodyFeedback(signal)])
@@ -189,6 +249,7 @@ export function buildDecisions(ego, fields, task, config, body) {
   const memoryStep = { type: 'integer', description: 'Optional step number of a previous Plan, Observe or Execute result in this task.' }
   function tool(name, description, parameters, execute) {
     return defineTool({ name, description, parameters, output, async execute(args, exec) {
+      if (task.calls >= config.maxModelCalls && name !== 'Exit') throw new Error(limitNotice + '只能调用 Exit。')
       const { memoryStep = name === 'Reflect' ? (task.recovery === 'Reflect' ? task.reviewStep : task.lastExecuteStep) : undefined, distill, ...input } = args
       const recall = memoryStep
       if (name === 'Reflect' && task.observations.get(recall)?.tool !== 'Execute') throw new Error('Choose an Execute result from this task to reflect on.')
@@ -197,10 +258,12 @@ export function buildDecisions(ego, fields, task, config, body) {
         throw new Error('Reflect on Execute step ' + task.reviewStep + ' before planning further motion.')
       const result = await execute(input, exec)
       if (name === 'Observe') {
-        if (result.camera) progress().sample('camera/' + result.camera, result.snapshotId ?? result.t)
-        else if (!result.cameraSnapshot?.error) progress().sample('state', result.cameraSnapshot?.t ?? result.t)
+        const views = Array.isArray(result.views) ? result.views : result.camera ? [result] : []
+        for (const view of views) progress().sample('camera/' + view.camera, view.snapshotId ?? view.t)
+        const state = result.state ?? (views.length ? undefined : result)
+        if (state && !state.cameraSnapshot?.error) progress().sample('state', state.cameraSnapshot?.t ?? state.t)
         progress().placement(input.verify, result.evidence)
-        const change = progress().supports(result)
+        const change = state && progress().supports(state)
         if (change) result.progress = change
         if (task.recovery === 'Explore') {
           result.nextDecision = 'Explore'
@@ -211,20 +274,29 @@ export function buildDecisions(ego, fields, task, config, body) {
         requireExploration()
         result.nextDecision = 'Explore'
       }
-      if (name === 'Reflect' && distill) Object.assign(result, distillSkill(task, distill))
-      if (name === 'Exit' || task.calls >= config.maxModelCalls) exec.concludeTurn()
-      return { ...result, remainingModelCalls: config.maxModelCalls - task.calls, step: task.step, ...(recall === undefined ? {} : { memoryStep: recall, fromMemory: task.observations.get(recall) }) }
+      if (directPlan && task.recovery === 'Explore' && !progress().hasObservation) {
+        result.nextDecision = 'Observe'
+        result.hint = 'Observe the affected region after motion. Use this evidence to Explore one change and a test.'
+      }
+      if (name === 'Reflect' && distill && !directPlan) Object.assign(result, distillSkill(task, distill))
+      const remainingModelCalls = config.maxModelCalls - task.calls
+      if (name === 'Exit') exec.concludeTurn()
+      return { ...result, remainingModelCalls, step: task.step,
+        ...(name !== 'Exit' && remainingModelCalls === 1 && !task.awaitingSuccessExit && { nextDecision: 'Exit', exitReason: limitReason }),
+        ...(recall === undefined ? {} : { memoryStep: recall, ...(!directPlan && { fromMemory: task.observations.get(recall) }) }) }
     } })
   }
   return [
     tool('Plan', 'Check a proposed body action block and record its expected result. Consult verifier experience and current observations.', {
-      actions: optionalActions, ...(transfers && { transfer: transferField }), skill: skillField,
+      actions: optionalActions, ...(transfers && { transfer: transferField }), ...(!directPlan && { skill: skillField }),
       ...(landmarks && { alignLandmark: alignLandmarkField }),
       ...(fitting && { fit: fitField }),
       ...(workbench && { work: workField }),
       verify, memoryStep, expected: requiredText('Observable result expected after the block.'),
     }, async ({ expected, actions, transfer, skill, verify, alignLandmark, fit, work }, exec) => {
       if ([actions, transfer, skill, alignLandmark, fit, work].filter(Boolean).length !== 1) throw new Error('Plan exactly one movement from the available options.')
+      if (directPlan && !actions) throw new Error('Plan requires primitive actions on this body.')
+      const direct = directPlan && actions
       validateCheck(verify)
       let variant
       if (skill) {
@@ -300,6 +372,10 @@ export function buildDecisions(ego, fields, task, config, body) {
       } else if (++task.rejectedPlans >= 2) {
         requireExploration()
       }
+      if (direct) {
+        const { scope, ...check } = visible
+        return { ...check, nextDecision: preview.feasible ? 'Execute' : 'Explore' }
+      }
       return { expected, ...(actions && { actions }), ...visible, ...(skill && { skill: { name: skill.name, stage: skill.stage ?? 1, when: task.skills.get(skill.name).when } }),
         nextDecision: preview.feasible ? 'Execute' : 'Explore', ...(verify && { verify }),
         ...(verify?.kind === 'surface_contact' && { evidence: measure(verify) }) }
@@ -337,12 +413,13 @@ export function buildDecisions(ego, fields, task, config, body) {
       task.rejectedPlans = 0
       const complete = seen.board && seen.board.aligned === seen.board.required
       const sameView = seen.grid && seen.grid.stamp === previousStamp
+      if (directPlan) return { ...args, previousFeedbackStep: task.feedbackStep, nextDecision: 'Plan' }
       return { ...args, ...seen, ...(complete && { nextDecision: 'Exit' }),
         ...(sameView && { sameView: true, viewHint: 'Compare a different camera pose if the current measurement is inconclusive.' }),
         previousFeedbackStep: task.feedbackStep }
     }),
-    tool('Reflect', 'Compare execution with its intended result. Judge which confirmed work blocks could recur in this task. Optionally distill them as a named, parameterized skill for Plan.', {
-      memoryStep, distill: distillField,
+    tool('Reflect', directPlan ? 'Compare the expected effect of an Execute step with actual TCP, gripper and scene evidence. Identify the failed action or uncertain assumption.' : 'Compare execution with its intended result. Judge which confirmed work blocks could recur in this task. Optionally distill them as a named, parameterized skill for Plan.', {
+      memoryStep, ...(!directPlan && { distill: distillField }),
       ...(transfers && body.printGrid && { prepareNext: { type: 'boolean', description: 'After confirming a printed tile, optionally preview the next transfer. Execute readyPlan.step to run it.' } }),
       evidence: requiredText('What actually happened after an attempted action.'),
       conclusion: requiredText('What worked or should change in the next attempt.'),
@@ -411,16 +488,27 @@ export function buildDecisions(ego, fields, task, config, body) {
         nextDecision: task.recovery ?? (complete ? 'Exit' : readyPlan ? 'Execute' : 'Plan') }
     }),
     tool('Observe', 'Read sensor detections or the current pose, encoders and hand feedback.', {
-      source: { ...requiredText('Choose one observation.'), enum: ['sensors', 'state'] },
+      source: { ...requiredText(batchViews ? 'Use sensors for one or more cameras, state for state alone.' : 'Choose one observation.'), enum: ['sensors', 'state'] },
+      ...(batchViews && {
+        cameras: { type: 'array', items: { type: 'string', enum: cameras },
+          description: 'With sensors, select distinct cameras in image order instead of camera. Each view has its own object IDs and time.' },
+        includeState: { type: 'boolean', description: 'With sensors, also return current state and bodyFeedback in state.' },
+      }),
       verify,
       ...(refreshCamera && landmarks && { releaseStep: { type: 'integer', description: 'For state + placed, recheck this release after clearing the hand. Use the latest releaseStep.' } }),
       ...(refreshCamera && { refresh: { type: 'boolean', description: 'Capture a new synchronized exposure for a named camera. Check elapsedSinceSnapshotS before judging stability.' } }),
       ...(cameras.length && { camera: { type: 'string', enum: cameras,
-        description: fitting ? 'Inspect surfaceLandmarks in map metres. Use observationStep in Plan.fit or Plan.alignLandmark. After stand the head view includes a synchronized hand measurement when available.'
-          : landmarks ? 'Inspect RGB-D surfaceLandmarks in map metres. For Plan.alignLandmark use the returned observationStep.'
-          : 'Choose a camera with source sensors to inspect its actual RGB image.' } }),
-    }, async ({ source, camera, verify, refresh, releaseStep: requestedRelease }, exec) => {
-      if (refresh && (source !== 'sensors' || camera === undefined)) throw new Error('Choose source sensors and a named camera to refresh.')
+        description: fitting ? 'Inspect objects in map metres. Select regionIndex from the same observation. Use observationStep in Plan.fit or Plan.alignLandmark. After stand the head view includes a synchronized hand measurement when available.'
+          : landmarks ? 'Inspect RGB-D objects in map metres. For Plan.alignLandmark use the returned observationStep.'
+          : 'Inspect RGB and objects from one camera exposure. Check frame before using centerM, sizeM, yawDeg and topM. IDs are local to this view.' } }),
+    }, async ({ source, camera, cameras: names, includeState, verify, refresh, releaseStep: requestedRelease }, exec) => {
+      if (names !== undefined || includeState !== undefined) {
+        if (!batchViews || source !== 'sensors') throw new Error('Use source sensors for cameras and includeState.')
+        if (names !== undefined && (camera !== undefined || !Array.isArray(names) || !names.length ||
+          names.some(name => !cameras.includes(name)) || new Set(names).size !== names.length))
+          throw new Error('Choose camera or a nonempty cameras list of distinct advertised views.')
+      }
+      if (refresh && (source !== 'sensors' || (camera === undefined && names === undefined))) throw new Error('Choose source sensors and a named camera to refresh.')
       if (requestedRelease !== undefined && (verify?.kind !== 'placed' || requestedRelease !== task.lastReleaseStep))
         throw new Error('Choose the latest releaseStep with Observe(state, verify=placed) before the next grasp.')
       if (verify) {
@@ -446,27 +534,36 @@ export function buildDecisions(ego, fields, task, config, body) {
         return { ...state, bodyFeedback, verify, evidence, ...(released && { releaseStep: task.lastReleaseStep,
           releaseReview: { status: sameRelease && released.confirmed && evidence.status === 'met' ? 'confirmed' : 'unverified' } }) }
       }
-      if (camera === undefined) return source === 'sensors' ? native.get('ego_observe').execute({}, exec)
-        : { ...await native.get('ego_state').execute({}, exec), bodyFeedback: await ego.bodyFeedback(exec.signal) }
+      const readState = async () => ({ ...await native.get('ego_state').execute({}, exec), bodyFeedback: await ego.bodyFeedback(exec.signal) })
+      if (camera === undefined && names === undefined) {
+        if (source === 'state') return readState()
+        const inventory = await native.get('ego_observe').execute({}, exec)
+        return includeState ? { ...inventory, state: await readState() } : inventory
+      }
       if (source !== 'sensors') throw new Error('Choose source sensors to inspect a camera.')
       const releaseStep = task.releaseToInspect
-      const { sample, jpeg } = await cameraSample(camera, Boolean(refresh || releaseStep !== undefined), exec.signal)
-      const attachments = exec.agent.ctx.get('attachments')
-      const route = exec.agent.session.requestHeader()?.config ?? exec.agent.options
-      const model = await exec.agent.ctx.llm.resolveModelInfo(route.provider, route.model, exec.signal)
-      let imageResult = { imageUnavailable: 'The current model accepts text only.' }
-      if (model.inputModalities?.includes('image')) {
-        if (!attachments || typeof jpeg !== 'string') throw new Error('Camera image or attachment storage unavailable.')
-        const byteCap = Math.min(attachments.imageLimits.maxImageBytes, attachments.imageLimits.maxMessageImageBytes)
-        if (!jpeg.length || jpeg.length > 4 * Math.ceil(byteCap / 3)) throw new Error('Camera image outside the attachment size limit.')
-        const cameraImage = await attachments.saveImage({ data: Buffer.from(jpeg, 'base64'), mediaType: 'image/jpeg', name: camera + '.jpg' })
-        imageResult = { cameraImage }
+      let samples
+      if (names) {
+        const { views } = await ego.observe(exec.signal, names, Boolean(refresh))
+        if (!Array.isArray(views) || views.length !== names.length ||
+          views.some((view, i) => view?.camera !== names[i] || !Number.isFinite(view.t)))
+          throw new Error('Requested cameras do not match the returned views.')
+        samples = views.map(({ jpeg, trajectoryCapture, ...sample }) => ({ jpeg, trajectoryCapture, sample }))
+      } else {
+        samples = [await cameraSample(camera, Boolean(refresh || releaseStep !== undefined), exec.signal)]
       }
+      const state = includeState ? { state: await readState() } : {}
+      const imageResult = await cameraAttachments(exec, samples)
+      for (const [index, { trajectoryCapture }] of samples.entries()) {
+        if (trajectoryCapture) task.capture?.(exec.callId, trajectoryCapture, index)
+      }
+      const { sample } = samples[0]
+      if (names) return { t: sample.t, views: samples.map(v => v.sample), ...state, ...imageResult }
       if (releaseStep !== undefined) {
         sample.releaseStep = releaseStep
         if (sample.elapsedSinceSnapshotS > 0) task.releaseToInspect = undefined
       }
-      return { ...sample, ...imageResult }
+      return { ...sample, ...state, ...imageResult }
     }),
     tool('Execute', 'Run the ordered block. An exact match uses the last feasible Plan expectation. Check evidence after execution.',
       { actions: optionalActions, planStep: { type: 'integer', description: 'Run the latest feasible Plan by step number, without repeating its actions.' }, verify }, async ({ actions, planStep, verify }, exec) => {
@@ -551,6 +648,10 @@ export function buildDecisions(ego, fields, task, config, body) {
           job = await ego.wait(job.id, config.waitSeconds, exec.signal)
           if (job.state === 'running') throw new Error('Block is still stopping. Observe the body before continuing.')
         }
+        if (config.version === 'v11' && job.state === 'succeeded' && job.postcondition?.taskCompleted === true) {
+          task.awaitingSuccessExit = true
+          return { ...job, ...(plan && { planStep: plan.step }), nextDecision: 'Exit', exitReason: 'completed' }
+        }
         const feedback = job.postcondition?.bodyFeedback
         if (job.state === 'succeeded' && plan?.measured?.pick && Object.values(feedback?.grippers ?? {})[0]?.holding === true)
           task.fitLoad = { ...plan.measured.load, frame: plan.cameraObservation }
@@ -634,9 +735,13 @@ export function buildDecisions(ego, fields, task, config, body) {
           ...(noNewEvidence && { noNewEvidence: true, hint: 'Repeated block without a verifiable outcome. Choose a supported signal or change viewpoint.' }) }
       }),
     tool('Exit', 'End this task and pass the trajectory to the external verifier.', {
-      reason: { ...requiredText('Why the model is stopping.'), enum: ['completed', 'gave_up'] },
+      reason: { ...requiredText('Why the model is stopping.'), enum: ['completed', 'gave_up', limitReason] },
       summary: requiredText('Report the evidence or unsuccessful attempts to the operator.'),
     }, async ({ reason, summary }) => {
+      if (task.awaitingSuccessExit) {
+        if (reason !== 'completed') throw new Error('任务已成功完成，请调用 Exit，reason 填 completed。')
+      } else if (task.calls >= config.maxModelCalls) return budgetExit(task, summary)
+      if (reason === limitReason) throw new Error('The model call budget has not been reached.')
       if (!summary.trim()) throw new Error('Exit requires an explanation.')
       return { reason, summary }
     }),

@@ -315,8 +315,9 @@ def _rpc(sock, message, cap, timeout):
 
 
 def install_client(path):
-    """Install *before* importing perception_python or plus_bench_hooks."""
+    """Install before the perception stack. Return the host-stop notification callback."""
     from steward.ego import plugin_worker, python_worker
+    terminal = threading.Event()
 
     def resolve_image():
         with _connect(path) as sock:
@@ -386,8 +387,13 @@ def install_client(path):
         def close(self):
             if self._stream.fileno() != -1:
                 with self._stream, contextlib.suppress(ValueError, RuntimeError, OSError):
-                    _rpc(self._stream, {"op": "close"}, 1024, 15)
+                    # During a live replacement, wait for the previous plugin to release
+                    # its slot. After host stop, EOF already drives _session's finally.
+                    # CellBroker.close joins that cleanup outside the robot exit deadline.
+                    if not terminal.is_set():
+                        _rpc(self._stream, {"op": "close"}, 1024, 15)
 
     plugin_worker.resolve_image = resolve_image
     plugin_worker.PluginProcess = PluginProcess
     python_worker.run_code = run_code
+    return terminal.set

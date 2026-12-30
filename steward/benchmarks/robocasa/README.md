@@ -1,14 +1,15 @@
 # Steward on RoboCasa
 
-`robocasa_port.py` serves Steward's HTTP robot port on one official RoboCasa episode. It only translates between
-Steward and the benchmark; scene, robot, physics, controller, cameras, tasks, seeds and success check are RoboCasa's.
+English | [中文](README.zh.md)
+
+`robocasa_port.py` serves Steward's HTTP robot port on one official RoboCasa episode. It translates robot commands and observations. RoboCasa supplies the scene, robot, physics, controller, cameras, tasks, seeds and success check.
 
 When a task such as DrinkwareConsolidation finishes reset without returning an observation, the port updates kinematics and reads fresh observations without advancing the simulation clock.
 
 | Port endpoint | Benchmark side |
 |---|---|
 | `/identity` | the real robot: generated profile `robocasa-panda-omron` of RoboCasa's PandaOmron |
-| `/sensors`, `/sensors/rgbd`, `/camera/rgb` | the official observation: `robot0_agentview_left`, `robot0_agentview_right`, `robot0_eye_in_hand` at `create_env`'s size (128x128), RGB and depth; depth is enabled through the official flag (`create_env(..., camera_depths=True)`) on the official cameras; nothing else changes |
+| `/sensors`, `/sensors/rgbd`, `/camera/rgb` | the official observation: `robot0_agentview_left`, `robot0_agentview_right`, `robot0_eye_in_hand` at `RC_CAMERA_SIZE` (default 640x480; `create_env`'s own is 128x128), RGB and depth; depth is enabled through the official flag (`create_env(..., camera_depths=True)`) on the official cameras; nothing else changes |
 | `/sensors/kinematics` | joint encoders and the official cameras' poses relative to the reference camera `robot0_agentview_left` (the profile's first camera), OpenCV axes |
 | `/command` | RoboCasa's 12-D action (OSC delta pose, gripper, base velocity, torso, base mode), one `env.step` per control period (20 Hz); commands with no translation get HTTP 400 |
 | `/clock/wait` | whole `env.step` calls; HTTP 409 at the official episode end: the horizon `get_task_horizon(task)` or the first success (`robocasa/utils/eval_utils.py`) |
@@ -17,6 +18,12 @@ When a task such as DrinkwareConsolidation finishes reset without returning an o
 `../ADAPTER_AUDIT.md` lists each translation and the Steward-side gaps.
 
 ## Episodes
+
+If a PandaOmron task finishes positioning fixtures and returns no observation from `reset()`, the port refreshes the sensors from the resulting simulation state. This captures the initial frame without another reset or a control step.
+
+In every RSI v11 PandaOmron benchmark episode, the first success freezes the official `steps`, `success_step` and `sim_t` in `eval.json`. The port keeps the gripper command and sends zero arm and base deltas for 0.25 to 2 simulated seconds. It returns after three consecutive control intervals in which each body moves at most 1 mm and rotates at most 0.5 degrees. This requires no model calls or task-specific state. Reaching the time limit sets `settling_complete=false` and preserves the score. Invalid measurements abort export.
+
+In a saved episode, `metadata.json` records the scored count in `evaluator_steps`, the additional count in `settling_steps` and their sum in `steps`. In `trajectory.npz`, `settling` marks the additional frames. Each row in `settling_motion` records the maximum translation in metres and rotation in radians during one additional interval. Use `action[:evaluator_steps]` to select only scored controls.
 
 Official evaluation set: `--split target` with the target50 tasks (`TARGET_TASKS` in
 `robocasa/utils/dataset_registry.py`: atomic_seen, composite_seen, composite_unseen). RoboCasa reports 50 sampled
@@ -48,7 +55,7 @@ seed 0 gave the same placement in 12 of 12 processes on aarch64 and x86_64; with
 MUJOCO_GL=egl python robocasa_port.py --task PickPlaceCounterToCabinet --split target --seed 0 --port 20941 --out runs/pp0
 ```
 
-Then start Steward with the body `robocasa-panda-omron` against `http://127.0.0.1:20941`.
+Then start Steward with the body `robocasa-panda-omron` against `http://127.0.0.1:20941`. For parallel runs, pass `--port 0` and use the address in the startup log.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -58,7 +65,7 @@ Then start Steward with the body `robocasa-panda-omron` against `http://127.0.0.
 | `STEWARD_EVAL_FD` | unset | evaluator pipe; unset writes `<out>/eval.json` |
 | `RC_FRAME_DT` | `0.25` | sim seconds between evaluation frames (official cameras) in `<out>/frames`; `0` off |
 | `RC_STEP_COUNT` | `all` | `all`: every `env.step` counts against the horizon, as in RoboCasa's rollout. `motion`: only the steps in which the robot is commanded to move count (Steward's runtime keeps the simulator running while the model thinks); results under it are marked `official_comparable: false` |
-| `RC_CAMERA_SIZE` | unset (128) | square image size passed to `create_env` (`camera_widths`, `camera_heights`); the record states it |
+| `RC_CAMERA_SIZE` | `640x480` | image size passed to `create_env` (`camera_widths`, `camera_heights`): `N`, `WxH`, or `0` for `create_env`'s own 128x128; the record states it (`camera_size`, `official_camera_size`) |
 | `MUJOCO_GL` | `egl` in `run_smoke.sh` | `egl` (GPU) or `osmesa` (CPU, NPU host) |
 
 ## Backends

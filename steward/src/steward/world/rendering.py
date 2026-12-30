@@ -81,7 +81,7 @@ def world_renderer(model: mujoco.MjModel, height: int, width: int, *, scene: Sce
     backend = world_backend()
     if backend == "mujoco":
         return mujoco.Renderer(model, height, width)
-    if backend not in {"npu_hybrid", "npu_tex", "npu_dynamic", "t4"}:
+    if backend not in {"npu_hybrid", "npu_tex", "t4"}:
         raise ValueError(f"Unknown STEWARD_RENDER_BACKEND {backend!r}")
     device = os.environ.get("NPU_DEVICE", "")
     if not device.isdecimal():
@@ -106,10 +106,6 @@ def world_renderer(model: mujoco.MjModel, height: int, width: int, *, scene: Sce
                 _warn_fallback(exc)
                 return native()
             return _AutoCamera(renderer, native) if fallback else renderer
-        if backend == "npu_dynamic":
-            from steward_npu.renderer.dynamic_renderer import DynamicNpuRenderer
-
-            return DynamicNpuRenderer(model, height, width)
         from steward_npu.renderer_hybrid import HybridNpuRenderer
 
         return HybridNpuRenderer(model, height, width)

@@ -1,4 +1,4 @@
-"""One local worker per allocated physical NPU. Run from the episode root."""
+"""Per-NPU supervisor, optionally with a second worker sharing its SAM service."""
 
 import json, os, subprocess, sys, time, urllib.request
 from pathlib import Path
@@ -18,6 +18,8 @@ def stage():
         raise RuntimeError("Use a fresh worker directory after the queue drains")
     worker_base(ROOT)
     source = os.getenv("RSI_CONTROL_ARCHIVE")
+    if source and os.getenv("RSI_WORLD_ICL", "off") != "off":
+        raise ValueError("A legacy control archive cannot certify the World-ICL library")
     cache = freeze(ROOT, Path(source)) if source else lookup(ROOT)
     for n, c in enumerate(read("train_v2.json")["cases"]):
         g, i = c["benchmark"], c["index"]
@@ -100,12 +102,46 @@ def recover_claims(card, owner, rc):
             finish(f, job, rc)
 
 
-def worker(card, baseline, owner, life, guardian):
+def primary_live(card):
+    """A stale marker alone must not let a secondary take jobs."""
+    import fcntl
+
+    try:
+        with open(f"lane-{card}.lock", "r") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return Path(f"lane-{card}.pid").is_file()
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def secondary_ports(card, base):
+    start = base + PORT_BLOCK * card
+    if not 1024 <= start <= 65536 - PORT_BLOCK:
+        raise ValueError("Secondary ports outside usable range")
+    for device in cards():
+        sam = int(os.getenv("SAM_PORT_BASE", "36800")) + device
+        if abs(start - first_port(device)) < PORT_BLOCK or start <= sam < start + PORT_BLOCK:
+            raise ValueError("Secondary ports overlap primary or SAM")
+    config = os.environ.get("STEWARD_AGENT_ENV") or str(ROOT / "agentic.local.sh")
+    os.environ.update(RSI_PRIMARY_CONFIG=config, RSI_SECONDARY_BASE=str(base),
+                      RSI_PORT_BASE=str(base), STEWARD_AGENT_ENV=str(ROOT / "secondary-env.sh"))
+
+
+def worker(card, baseline, owner, life, guardian, secondary=False):
     port = first_port(card)
     idle = time.monotonic()
     while os.getppid() == guardian and not Path("DRAIN").exists() and time.monotonic() - idle < 28800:
+        if secondary and (Path(f"DRAIN-{card}-extra").exists() or not primary_live(card)):
+            return 0
         if not any(Path("queue").glob("*.json")):
             time.sleep(4)
+            continue
+        if secondary and not ready(card):
+            say(card, "waiting for primary SAM")
+            time.sleep(10)
             continue
         selected = port_pair(port, card)
         if selected != port:
@@ -155,6 +191,23 @@ def adopt_children():
         raise OSError(ctypes.get_errno(), "Cannot supervise detached trial processes")
 
 
+def reap_exited_helpers(worker_pid):
+    """Reap exited adoptees between trials, preserving the worker's exit status."""
+    children = Path(f"/proc/self/task/{os.getpid()}/children")
+    try:
+        pids = children.read_text().split()
+    except OSError:
+        # Best effort while the lane is live. Final cleanup still runs at EOF.
+        return
+    for pid in map(int, pids):
+        if pid == worker_pid:
+            continue
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            continue
+
+
 def reap_children():
     """Only signal unreaped direct children. Their PIDs cannot be recycled before waitpid."""
     import signal
@@ -178,7 +231,7 @@ def reap_children():
         time.sleep(0.1)
 
 
-def supervise(card, baseline):
+def supervise(card, baseline, secondary=False):
     import traceback
     import uuid
 
@@ -195,19 +248,20 @@ def supervise(card, baseline):
         if not pid:
             os.close(rd)
             try:
-                code = worker(card, baseline, owner, wr, guardian)
+                code = worker(card, baseline, owner, wr, guardian, secondary)
             except BaseException:
                 traceback.print_exc()
                 code = 1
             os._exit(code)
         os.close(wr)
-        marker = Path(f"lane-{card}.worker.pid")
+        marker = Path(f"lane-{card}{'-extra' if secondary else ''}.worker.pid")
         marker.write_text(str(pid))
         with os.fdopen(rd, "rb", buffering=0) as progress:
             # A live trial also owns the write end. Wait for it to finish before
             # restarting a killed worker, including the interval before run.json.
             while progress.read(1024):
                 failures = 0
+                reap_exited_helpers(pid)
         rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
         marker.unlink(missing_ok=True)
         reap_children()
@@ -222,21 +276,27 @@ def supervise(card, baseline):
         time.sleep(min(2 ** failures, 30))
 
 
-def run(card):
+def run(card, secondary_base=None):
     import fcntl
 
     if card not in cards():
         raise ValueError("NPU is not listed in SAM_CARDS")
     first_port(card)
+    secondary = secondary_base is not None
+    name = f"lane-{card}" + ("-extra" if secondary else "")
     baseline = worker_base(ROOT)
     spawned = False
-    with open(f"lane-{card}.lock", "a") as lock:
+    with open(f"{name}.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        marker = Path(f"lane-{card}.pid")
+        if secondary:
+            if not primary_live(card) or not ready(card):
+                raise RuntimeError("Secondary requires a live primary and a ready SAM")
+            secondary_ports(card, secondary_base)
+        marker = Path(f"{name}.pid")
         marker.write_text(str(os.getpid()))
         try:
             start = time.monotonic()
-            while not ready(card):
+            while not secondary and not ready(card):
                 if Path("DRAIN").exists():
                     return
                 if time.monotonic() - start > 10800:
@@ -250,7 +310,7 @@ def run(card):
                 spawned = spawned or "started " in r.stdout
                 subprocess.run(["bash", "sam/serve.sh", "probe", str(card)], check=True)
             say(card, "ready")
-            supervise(card, baseline)
+            supervise(card, baseline, secondary)
             say(card, "drained")
         finally:
             marker.unlink(missing_ok=True)
@@ -262,7 +322,11 @@ if __name__ == "__main__":
     os.chdir(ROOT)
     os.umask(0o077)
     initialize()
-    if sys.argv[1] == "stage":
+    if len(sys.argv) == 4 and sys.argv[2] == "--secondary":
+        run(int(sys.argv[1]), int(sys.argv[3]))
+    elif len(sys.argv) != 2:
+        raise SystemExit("Usage: lane.py stage | CARD [--secondary PORT_BASE]")
+    elif sys.argv[1] == "stage":
         stage()
     else:
         run(int(sys.argv[1]))

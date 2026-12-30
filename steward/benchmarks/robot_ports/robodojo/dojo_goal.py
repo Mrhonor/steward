@@ -30,7 +30,7 @@ def aligned(a, b, tolerance=.25):
 
 
 class Goal:
-    def __init__(self, task, items):
+    def __init__(self, task, items, *, orders=None, table=None):
         self.task, self.items = task, items
         self.stage = 0
         self.invalid = False
@@ -56,7 +56,15 @@ class Goal:
             self.colors = ["red", "green", "blue"]
             self.order = sorted(self.colors, key=lambda k: items[k].position[0])
         if task == "imitate_sorting_sequence":
-            self.order = sorted(range(5), key=lambda i: items[f"aim{i}"].position[0])
+            self.recorded_order = orders is not None
+            if orders is None:
+                # The metadata-only CPU bundle does not ship demonstration files.
+                by_x = sorted(range(5), key=lambda i: items[f"aim{i}"].position[0])
+                orders = (by_x, by_x)
+            self.order, self.demo_order = orders
+        if task == "pour_balls_into_vase":
+            self.table_center = np.asarray(table["default_pos"])
+            self.table_half = np.asarray(table["scale"])/2
         if task == "make_kong":
             self.discard = min(range(4), key=lambda i: abs(items[f"mahjong{i+5}_0"].position[0]))
 
@@ -87,6 +95,47 @@ class Goal:
         delta = self.local(self.center(k), bin_name)
         half = self.items[bin_name].half
         return np.all(np.abs(delta[:2]) < half[:2]) and -half[2] <= delta[2] <= half[2]+.01
+
+    def z_bounds(self, k):
+        half = abs(self.r(k)[2]) @ self.items[k].half
+        center = self.center(k)[2]
+        return center-half, center+half
+
+    def projects_inside(self, k, container, *, whole=False):
+        """Test the projected box against normals to all nonzero XY edges."""
+        edges = self.r(container)[:2] * self.items[container].half
+        normals = np.column_stack((-edges[1], edges[0]))
+        normals = normals[np.linalg.norm(normals, axis=1) > 1e-12]
+        bounds = np.abs(normals @ edges).sum(axis=1)
+        if whole:
+            bounds -= np.abs(normals @ self.r(k)[:2] * self.items[k].half).sum(axis=1)
+        point = self.center(k) if whole else self.p(k)
+        return np.all(np.abs(normals @ (point-self.center(container))[:2]) < bounds)
+
+    def in_basket(self, k, basket):
+        return self.p(k)[2] > self.z_bounds(basket)[0] and self.projects_inside(k, basket)
+
+    def in_bin(self, k):
+        low, high = self.z_bounds(k)
+        bottom, rim = self.z_bounds("dustbin")
+        return 0 <= low-bottom <= .4 and high < rim and self.projects_inside(k, "dustbin", whole=True)
+
+    def pen_inserted(self, k):
+        holder = "pen_holder"
+        tip = self.items[k].passive["functional"]["check"]["frame"][0][:3]
+        point = self.p(k) + self.r(k) @ tip
+        delta = self.r(holder).T @ (point-self.p(holder))
+        return (np.linalg.norm(delta[:2]) < .035 and point[2] < self.p(k)[2]
+                and self.z_bounds(holder)[1] - self.z_bounds(k)[0] > .035)
+
+    def poured(self):
+        surface = self.table_center[2]+self.table_half[2]
+        if (self.r("cup")[2, 2] < np.cos(np.deg2rad(15))
+                or abs(self.z_bounds("cup")[0]-surface) > .015
+                or np.any(abs(self.p("cup")[:2]-self.table_center[:2]) > self.table_half[:2])):
+            return False
+        return all(self.in_basket(k, "vase") and self.p(k)[2] < self.z_bounds("vase")[1]-.01
+                   and self.center(k)[2] > surface+.015 for k in self.labels("sphere_"))
 
     def above(self, k, base, radius=.024):
         a, b = self.center(k), self.center(base)
@@ -125,7 +174,7 @@ class Goal:
         if self.task == "imitate_sorting_sequence" and self.turn < 5:
             phase = (cpu.steps-10)/30 - self.turn
             if phase >= 0:
-                k = f"aim{self.order[self.turn]}"
+                k = f"aim{self.demo_order[self.turn]}"
                 start = self.items[k].position
                 end = self.center("basket1") + [(self.turn%3-1)*.085, (self.turn//3-.5)*.085, .05]
                 self.move_support(k, start+(end-start)*phase+[0, 0, .17*np.sin(phase*np.pi)])
@@ -240,7 +289,8 @@ class Goal:
             self.invalid |= any(self.raised(k) > .05 for k in self.reset_heights if k != "target1")
             return not self.invalid and self.raised("target1") > .1
         if task == "general_pickup":
-            return self.raised("target") > .1 and all(self.raised(k) < .05 for k in self.items if k != "target")
+            self.invalid |= any(self.raised(k) > .05 for k in self.items if k != "target")
+            return not self.invalid and self.raised("target") > .1
         if task == "pick_from_conveyor_by_image":
             self.invalid |= self.raised("target") > .06 and self.raised("basket") < .08
             return (self.raised("basket") >= .08 and self.raised("target") >= .08 and r("basket")[2, 2] > .95
@@ -261,9 +311,11 @@ class Goal:
             a, b, d = sorted(self.labels("block_"), key=lambda k: p(k)[2])
             return self.above(b, a, self.items[a].half[0]) and self.above(d, b, self.items[b].half[0])
         if task == "stack_bowls":
-            bowls = sorted(self.labels("bowl"), key=lambda k: c(k)[2])
-            return (abs(self.raised(bowls[0])) < .01 and all(r(k)[2, 2] > .95 for k in bowls)
-                    and all(xy(c(a), c(b)) < .04 and .005 < c(b)[2]-c(a)[2] < self.items[a].half[2]*2
+            bowls = sorted(self.labels("bowl"), key=lambda k: p(k)[2])
+            return (r(bowls[0])[2, 2] >= np.cos(np.deg2rad(7))
+                    and all(r(k)[2, 2] >= np.cos(np.deg2rad(45)) for k in bowls)
+                    # Require physical nesting as well, so aligned bowls still in flight cannot pass.
+                    and all(xy(p(a), p(b)) <= .04 and .005 <= p(b)[2]-p(a)[2] < 2*self.items[a].half[2]
                             for a, b in zip(bowls, bowls[1:])))
         if task == "sort_nesting_dolls_by_size":
             dolls = sorted(self.labels("doll"), key=lambda k: c(k)[0])
@@ -294,21 +346,18 @@ class Goal:
             return self.stage == 6
         if task.startswith("classify_objects"):
             choices = permutations(range(3)) if task == "classify_objects" else [(0, 1, 2)]
-            return any(all(self.inside(k, f"basket{order[int(k[3])]}") for k in self.labels("cat")) for order in choices)
+            cats = self.labels("cat")
+            return (all(p(k)[2] < self.z_bounds("basket"+k[3])[1]+.01 for k in cats)
+                    and any(all(self.in_basket(k, f"basket{order[int(k[3])]}") for k in cats) for order in choices))
         if task == "pack_objects_into_box":
             return (r("box")[2, 2]>.95 and abs(r("box")[0, 1])>.93
                     and all(self.inside(k, "box") and (r(k) @ self.items[k].front)[0] < -.5
                             for k in ("car", "electric_toothbrush", "hammer", "shoe")))
         if task == "put_bottles_into_dustbin":
-            return all(self.inside(k, "dustbin") and c(k)[2]+abs(r(k)[2]) @ self.items[k].half < .735
-                       for k in self.labels("bottle"))
+            return all(self.in_bin(k) for k in self.labels("bottle"))
         if task == "fill_pen_holder":
-            for k in self.labels("target"):
-                tip = self.items[k].passive["functional"]["check"]["frame"][0][:3]
-                x, y, z = self.local(p(k)+r(k) @ tip, "pen_holder")
-                if np.hypot(x, y) > .035 or not -.063 <= z < 0:
-                    return False
-            return True
+            return (r("pen_holder")[2, 2] >= np.cos(np.deg2rad(15))
+                    and all(self.pen_inserted(k) for k in self.labels("target")))
         if task == "fill_egg_holder":
             loaded = all(max(abs(self.local(c(k), "egg_holder")[:2])) < .044 and
                          .01 < p(k)[2]-p("egg_holder")[2] < .052 for k in self.labels("target"))
@@ -387,7 +436,7 @@ class Goal:
         if task == "play_Xylophone":
             return self.stage == 8
         if task == "pour_balls_into_vase":
-            return all(self.within_radius(c(k), "vase") for k in self.labels("sphere_"))
+            return self.poured()
         if task in {"pour_by_language", "pour_liquid_into_cup"}:
             pairs = [("", "cup")] if task.endswith("_cup") else [(f"_{i}", f"bowl_{i}") for i in range(3)]
             counts = [sum(self.within_radius(p(f"drop{suffix}_{j}"), bowl) for j in range(9)) for suffix, bowl in pairs]
@@ -397,9 +446,9 @@ class Goal:
                 self.stage += 1
             return min(counts) >= 8
         if task == "imitate_sorting_sequence":
-            if self.turn < 5:
+            if self.turn < 5 or not all(self.in_basket(f"aim{i}", "basket1") for i in self.demo_order):
                 return False
-            inside = {i for i in self.order if self.inside(f"t{i}", "basket0")}
+            inside = {i for i in self.order if self.in_basket(f"t{i}", "basket0")}
             if inside == set(self.order[:self.stage+1]):
                 self.stage = len(inside)
             return self.stage == 5 and len(inside) == 5

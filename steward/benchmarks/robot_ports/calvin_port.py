@@ -14,7 +14,7 @@ Robot routes: as ``libero_port.serve``. ``/command`` {"tcp": 4x4 TCP pose (link 
 (``panda_link0``)} and/or {"gripper": open|close} (CALVIN's gripper action +1 / -1).
 
 Camera (``CV_CAMERAS``, default ``static``): CALVIN's static camera (pose, fov 10 deg, near/far unchanged) at
-``CV_IMG`` (default 200, the config's static camera size), RGB plus metric depth
+``CV_IMG`` (default ``640x480``, as Steward's Cobot cameras; ``200`` is the config's size), RGB plus metric depth
 (``Camera.z_buffer_to_real_distance``), PyBullet TinyRenderer (``use_egl`` off: no GL on the CPU hosts).
 
 Rendering (``STEWARD_BENCH_RENDERER``, default ``native``):
@@ -41,10 +41,12 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import libero_port as lb  # noqa: E402
+import renderer_factory as rf  # noqa: E402
 
 BODY = os.environ.get("STEWARD_BODY", "calvin-panda")
 CAMERAS = tuple(c for c in os.environ.get("CV_CAMERAS", "static").split(",") if c)
-IMG = int(os.environ.get("CV_IMG", "200"))
+OFFICIAL_SIZE = (200, 200)  # merged_config.yaml cameras.static
+IMG_W, IMG_H = rf.camera_size("CV_IMG") or OFFICIAL_SIZE
 EP_LEN = 360
 MAX_REL_POS, MAX_REL_ORN = 0.02, 0.05
 
@@ -104,8 +106,8 @@ class CalvinPort(lb.LiberoPort):
         cfg.show_gui = False
         if "tactile" in cfg.cameras:
             del cfg.cameras["tactile"]
-        cfg.cameras.static.width = IMG
-        cfg.cameras.static.height = IMG
+        cfg.cameras.static.width, cfg.cameras.static.height = IMG_W, IMG_H
+        cfg.cameras.static.aspect = IMG_W / IMG_H  # calvin_env builds the projection from this, not from the size
         self.env = hydra.utils.instantiate(cfg.env, show_gui=False, use_vr=False, use_scene_info=True, use_egl=False)
         self.oracle = hydra.utils.instantiate(OmegaConf.load(os.path.join(base, "calvin_policy_candidate/new_playtable_tasks.yaml")))
         self.env.reset(robot_obs=np.asarray(job["robot_obs"]), scene_obs=np.asarray(job["scene_obs"]))
@@ -115,7 +117,7 @@ class CalvinPort(lb.LiberoPort):
         self.max_steps = EP_LEN
         self.episode = f"calvin-D-{key}"
         self.cams = {c.name: c for c in self.env.cameras}
-        self.cameras = {c: (IMG, IMG) for c in CAMERAS}
+        self.cameras = {c: (IMG_W, IMG_H) for c in CAMERAS}
         names = {p.getJointInfo(self.uid, j, physicsClientId=self.cid)[1].decode(): j
                  for j in range(p.getNumJoints(self.uid, physicsClientId=self.cid))}
         self.jidx = names
@@ -300,7 +302,8 @@ class CalvinPort(lb.LiberoPort):
                "success": self.success_step is not None, "success_step": self.success_step, "n_frames": self.n_frames,
                "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": self.renderer_label,
                "official_comparable": self.renderer_mode == "native",
-               "cameras": list(self.cameras), "image": IMG}
+               "cameras": list(self.cameras), "camera_size": [IMG_W, IMG_H],
+               "official_camera_size": (IMG_W, IMG_H) == OFFICIAL_SIZE}
         tmp = os.path.join(self.out, "eval.json.tmp")
         with open(tmp, "w") as f:
             json.dump(rec, f, indent=1)

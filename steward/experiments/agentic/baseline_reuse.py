@@ -85,13 +85,17 @@ def matches(entry, tag, row, expected):
         and snap["policySha256"] == expected["policy"]
         and snap["sources"] == evidence96.digest(expected["sources"])
         and snap["caseSha256"] == ev["caseSha256"] == evidence96.digest(row)
+        and snap.get("protocol_ok") is True and ev.get("protocol_ok") is True
+        and bool(snap.get("instructionSha256"))
+        and snap.get("instructionSha256") == ev.get("instructionSha256") == evidence96.instruction_hash(ev.get("instruction"))
         and snap.get("cameraCalibration") == expected["cameras"][tag]
         and snap["npu_frames"] > 0
         and type(snap["success"]) is bool
         and snap["success"] is snap["official_success"] is ev["success"] is ev["official_success"]
         and (ev["g"], ev["index"]) == (snap["g"], snap["index"]) == (row["benchmark"], row["index"])
-        and snap["actual_seed"] == ev["actual_seed"]
-        and snap["limit"] == ev["limit"]
+        and (type(snap["actual_seed"]) is int or (row["benchmark"] == "libero" and snap["actual_seed"] is None))
+        and type(snap["actual_seed"]) is type(ev["actual_seed"]) and snap["actual_seed"] == ev["actual_seed"]
+        and type(snap["limit"]) is int and type(ev["limit"]) is int and snap["limit"] > 0 and snap["limit"] == ev["limit"]
     )
 
 
@@ -123,7 +127,9 @@ def archived(old, tag, row, expected, suffix):
         or snap["tag"] != original
         or snap.get("invalid")
         or snap["npu_frames"] <= 0
-        or not snap["limit"]
+        or type(snap["limit"]) is not int or snap["limit"] <= 0
+        or result.get("protocol_ok") is not True or snap.get("protocol_ok", True) is not True
+        or not (type(snap["actual_seed"]) is int or (row["benchmark"] == "libero" and snap["actual_seed"] is None))
         or (snap["g"], snap["index"]) != (row["benchmark"], row["index"])
         or policy["sources"] != expected["sources"]
         or snap["sources"] != evidence96.digest(policy["sources"])
@@ -140,6 +146,15 @@ def archived(old, tag, row, expected, suffix):
     ):
         return None
     summary = evidence96.evidence(original, root=old)
+    port = read(d / "port/eval.json")
+    # Recover legacy instructions only at the trusted control import boundary.
+    prompt = port.get("lang") or port.get("instruction")
+    digest = evidence96.instruction_hash(prompt)
+    if (not digest or result.get("instructionSha256", digest) != digest
+            or snap.get("instructionSha256", digest) != digest
+            or evidence96.operator_text(d, digest) != prompt):
+        return None
+    summary.update(instruction=prompt, instructionSha256=digest)
     success = snap["success"]
     if (
         type(success) is not bool
@@ -148,7 +163,7 @@ def archived(old, tag, row, expected, suffix):
             x.get("official_success") is not success or x.get("success") is not success
             for x in (result, snap, summary)
         )
-        or read(d / "port/eval.json").get("success") is not success
+        or port.get("success") is not success
     ):
         return None
     origin = dict(batch=old.name, tag=original, resultSha256=sha(d / "result.json"))
@@ -156,6 +171,8 @@ def archived(old, tag, row, expected, suffix):
         snapshot=dict(
             snap,
             tag=tag,
+            instructionSha256=summary["instructionSha256"],
+            protocol_ok=True,
             cameraCalibration=sel.get("cameraCalibration"),
             baseline_origin=origin,
             injected_references=telemetry.injected_references(d),
