@@ -22,7 +22,7 @@ from urllib.request import urlopen
 
 from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, retired_world, split_manifest
 from steward.net import HttpError
-from steward.render_policy import VERSIONS, configure
+from steward.render_policy import AUTO_PORTS, VERSIONS, check_render_report, configure
 from steward.trajectory import default_root
 
 SPLITS = ("train", "validation", "test")
@@ -45,7 +45,7 @@ def _interrupt(signum, frame):
 def add_options(parser: argparse.ArgumentParser) -> None:
     """Add external episode options to the existing scenario launcher."""
     group = parser.add_argument_group("external scenarios (--scenario bench:NAME)")
-    parser.add_argument("--renderer", choices=VERSIONS, help="auto prefers T4 on an assigned NPU, explicit versions are strict")
+    parser.add_argument("--renderer", choices=VERSIONS, help="auto prefers T5 for supported MuJoCo ports and T4 for RoboTwin on an assigned NPU, explicit versions are strict")
     parser.add_argument("--bench-root", type=Path, help="trusted asset and adapter root (STEWARD_BENCH_ROOT)")
     group.add_argument("--bench-mode", choices=("smoke", "serve", "ego", "agent"),
                        help="test connectivity (default), serve the robot port, start Ego, or run one task")
@@ -673,7 +673,7 @@ def _episode(args, root, spec, out, result):
                 local = repo / "steward" / arg.removeprefix("adapters/")
                 if local.is_file():
                     command[i] = str(local)
-    result.update(renderer_requested=requested, renderer=name)
+    result.update(renderer_requested=requested, renderer=name, renderer_pipeline=env.get("STEWARD_RENDER_PIPELINE", name))
     timeout = args.bench_timeout if args.bench_timeout is not None else DEFAULT_BENCH_TIMEOUT
     if timeout <= 0:
         raise BenchmarkError("--bench-timeout must be positive")
@@ -716,6 +716,16 @@ def _episode(args, root, spec, out, result):
             score = _score(out)
             if score.get("final") is not True:
                 raise BenchmarkError("missing final evaluator verdict")
+            pipeline = result["renderer_pipeline"]
+            if group.replace("-", "_") in AUTO_PORTS and pipeline in ("t4", "t5"):
+                try:
+                    check_render_report(group, pipeline, score)
+                except ValueError as exc:
+                    if requested != "auto":
+                        raise BenchmarkError(str(exc)) from exc
+                    result.update(renderer_verified=False, official_comparable=False, renderer_error=str(exc))
+                else:
+                    result["renderer_verified"] = True
             if score.get("renderer"):
                 result["renderer"] = score["renderer"]
             outcome.update(status="passed" if score["success"] else "incomplete", eval=score)

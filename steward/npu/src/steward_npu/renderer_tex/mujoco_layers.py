@@ -22,7 +22,8 @@ class MujocoLayers:
                 self.reflector = (params, torch.as_tensor(mask, device=shader.dev),
                                   torch.as_tensor(top, device=shader.dev))
 
-    def compose(self, rgb, triangle, poses, camera, draw):
+    def compose(self, rgb, triangle, poses, camera, draw, *, opacity_override=None, room_msaa4=False,
+                mask_background=False):
         """Draw additional views only for surfaces visible in the foreground pass."""
         if self.alpha is None and self.reflector is None:
             return rgb
@@ -30,9 +31,21 @@ class MujocoLayers:
         hit = (triangle >= 0) & (triangle < shader.num_tris)
         index = torch.where(hit, triangle, 0).long()
         if self.alpha is not None:
-            opacity = torch.where(hit, self.alpha[index], 1.)
+            alpha = self.alpha if opacity_override is None else opacity_override
+            opacity = torch.where(hit, alpha[index], 1.)
             if bool((opacity < 1).any()):
-                background = draw(camera, self.alpha < 1, False)
+                if mask_background:
+                    # The same center background is broadcast over all color samples.
+                    needed = (opacity < 1).any(dim=0, keepdim=True)
+                    background = draw(camera, self.alpha < 1, False, needed)
+                else:
+                    background = draw(camera, self.alpha < 1, False)
+                if room_msaa4:
+                    background, outside = background
+                    # Approximate diffuse light transmitted through clear panes facing the void.
+                    clear = outside & (self.alpha[index] < .15)
+                    fill = (127.5 * opacity)[..., None]
+                    background = torch.where(clear[..., None], fill, background.float())
                 rgb = torch.lerp(background.float(), rgb.float(), opacity[..., None]).round().to(torch.uint8)
         if self.reflector is None:
             return rgb

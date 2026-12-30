@@ -1,5 +1,6 @@
 """CPU-only tests of the T2 texture backend adapter; no accelerator or worker process is started."""
 
+import importlib.util
 import io
 import json
 import os
@@ -390,6 +391,92 @@ class AdapterTests(unittest.TestCase):
         first.owner_pid = -1  # as seen from a forked child
         self.assertIsNot(tex_renderer._get_worker(), first)
 
+    def test_independent_depth_defers_geometry_ids_and_preserves_the_frame(self):
+        model, data = _model()
+        seen = []
+        request = _FakeWorker.request
+
+        def record(worker, message):
+            reply = request(worker, message)
+            if message["op"] == "render":
+                seen.append(message)
+                reply.update(using_ascendc=True, mujoco_modulate=True, timing=dict(
+                    shading="gouraud", coverage="gl8", depth_site_pass=True,
+                    rgb_depth_sample=message["rgb_depth_sample"], supersample_rgb=message["supersample_rgb"]))
+            return reply
+
+        with mock.patch.object(_FakeWorker, "request", record), mock.patch.dict(
+                os.environ, STEWARD_MUJOCO_SHADING="gouraud"), tex_renderer.TexNpuRenderer(
+                model, 48, 64, t4=True) as renderer:
+            renderer.rgb_depth_sample = (.375, .875)
+            renderer.supersample_rgb = True
+            renderer.update_scene(data, camera="cam")
+            rgb = renderer.render()
+            renderer.enable_depth_rendering()
+            depth = renderer.render()
+            self.assertEqual(len(seen), 1)
+            missing = renderer.rgb_depth_misses()
+            self.assertFalse(missing.any())
+            missing[:] = True
+            self.assertFalse(renderer.rgb_depth_misses().any())
+            saved = seen[0]["poses"].copy()
+            data.xpos[:] += 1.
+            renderer.enable_segmentation_rendering()
+            ids = renderer.render()
+            self.assertIsNone(seen[1]["rgb_depth_sample"])
+            self.assertFalse(seen[1]["supersample_rgb"])
+            np.testing.assert_array_equal(seen[1]["poses"], saved)
+            np.testing.assert_array_equal(ids, renderer.render())
+            renderer.disable_segmentation_rendering()
+            np.testing.assert_array_equal(rgb, renderer.render())
+            renderer.enable_depth_rendering()
+            np.testing.assert_array_equal(depth, renderer.render())
+            self.assertEqual(len(seen), 2)
+            renderer.update_scene(data, camera="cam")
+            self.assertIsNone(renderer._pending_ids)
+            with self.assertRaises(RuntimeError):
+                renderer.rgb_depth_misses()
+
+    def test_adaptive_room_needs_room_shadows_and_center_depth(self):
+        model, data = _model()
+        with mock.patch.dict(os.environ, STEWARD_MUJOCO_SHADING="gouraud"), tex_renderer.TexNpuRenderer(
+                model, 48, 64, t4=True) as renderer:
+            renderer.adaptive_room = renderer.supersample_rgb = True
+            renderer.update_scene(data, camera="cam")
+            with self.assertRaisesRegex(ValueError, "room with center depth"):
+                renderer.render()
+
+    def test_msaa4_requires_acknowledgment_and_never_shifts_segmentation(self):
+        model, data = _model()
+        seen = []
+        request = _FakeWorker.request
+
+        def record(worker, message):
+            reply = request(worker, message)
+            if message["op"] == "render":
+                seen.append(message)
+                reply.update(using_ascendc=True, mujoco_modulate=True, timing=dict(
+                    shading="gouraud", coverage="gl8", depth_site_pass=True,
+                    rgb_depth_sample=message["rgb_depth_sample"], supersample_rgb=message["supersample_rgb"]))
+                if len(seen) > 1:
+                    reply["timing"]["msaa4"] = message["msaa4"]
+            return reply
+
+        with mock.patch.object(_FakeWorker, "request", record), mock.patch.dict(
+                os.environ, STEWARD_MUJOCO_SHADING="gouraud"), tex_renderer.TexNpuRenderer(
+                model, 48, 64, t4=True) as renderer:
+            renderer.rgb_depth_sample = (.375, .875)
+            renderer.supersample_rgb = renderer.msaa4 = True
+            renderer.update_scene(data, camera="cam")
+            with self.assertRaisesRegex(RuntimeError, "sample positions"):
+                renderer.render()
+            renderer.update_scene(data, camera="cam")
+            renderer.render()
+            renderer.enable_segmentation_rendering()
+            renderer.render()
+            self.assertEqual([m["msaa4"] for m in seen], [True, True, False])
+            self.assertIsNone(seen[-1]["rgb_depth_sample"])
+
     def test_mujoco_renderer_contract(self):
         model, data = _model()
         renderer = tex_renderer.TexNpuRenderer(model, 48, 64)
@@ -482,6 +569,179 @@ class MemoryFractionTests(unittest.TestCase):
         worker.pin_memory_fraction(npu, 0.4)
         npu.set_per_process_memory_fraction(8 / 64, 0)  # what the T2 Renderer constructor does
         self.assertEqual(calls, [(0.4, 0), (0.4, 0)])
+
+
+class PortSamplingTests(unittest.TestCase):
+    def test_legacy_mesh_uses_unambiguous_opaque_texcoord_binding(self):
+        ids = np.zeros((3, 10), dtype=int)
+        ids[:, int(mujoco.mjtTextureRole.mjTEXROLE_RGB)] = [0, 1, 2]
+        tex = mujoco.mjtTexture
+        model = SimpleNamespace(mat_texid=ids, tex_type=[tex.mjTEXTURE_2D, tex.mjTEXTURE_CUBE, tex.mjTEXTURE_2D])
+
+        def bindings(*items):
+            geoms = [SimpleNamespace(matid=i, texcoord=uv, type=mujoco.mjtGeom.mjGEOM_MESH,
+                                     rgba=(1, 1, 1, a)) for i, uv, a in items]
+            return scene_export.legacy_uv_bindings(model, SimpleNamespace(geoms=geoms, ngeom=len(geoms)))
+
+        old, mesh, new = (0, False, 1), (1, True, 1), (2, False, 1)
+        self.assertEqual(bindings(old, mesh), ((1, 0),))
+        self.assertEqual(bindings(old, (2, False, .9), mesh), ((1, 0),))
+        self.assertEqual(bindings(mesh), ())
+        self.assertEqual(bindings(old, mesh, new, mesh), ())
+        self.assertEqual(bindings(old, mesh, (1, False, 1)), ())
+        self.assertEqual(bindings(old, (1, True, .9)), ())
+        self.assertEqual(ids[1, int(mujoco.mjtTextureRole.mjTEXROLE_RGB)], 1)
+
+    def test_depth_pass_offsets_pixel_excludes_translucency_and_restores_faces_on_failure(self):
+        from dataclasses import dataclass
+
+        @dataclass
+        class View:
+            intrinsics: tuple
+
+        frame = SimpleNamespace(Frame=lambda idx, poses, views: views)
+        view = View((200., 200., 128., 128.))
+        renderer = mock.Mock()
+        faces, source = mock.Mock(), mock.Mock()
+        renderer.scene = {"Fg": faces}
+        renderer.render.side_effect = RuntimeError("raster failed")
+        shader = SimpleNamespace(shader=SimpleNamespace(F=source),
+                                 layers=SimpleNamespace(alpha=np.array([.994, .995, 1.])))
+        with mock.patch.dict(sys.modules, {"proxy2real_render.scene": frame}):
+            with self.assertRaisesRegex(ValueError, "inside the pixel"):
+                worker._opaque_depth(renderer, shader, (), view, (1, .5))
+            with self.assertRaisesRegex(RuntimeError, "raster failed"):
+                worker._opaque_depth(renderer, shader, (), view, (.375, .875))
+        self.assertEqual(renderer.prepare_views.call_args.args[0][0].intrinsics, (200., 200., 128.125, 127.625))
+        self.assertEqual(view.intrinsics, (200., 200., 128., 128.))
+        np.testing.assert_array_equal(source.masked_fill.call_args.args[0][:, 0], [True, False, False])
+        self.assertEqual(faces.copy_.call_args_list, [mock.call(source.masked_fill.return_value), mock.call(source)])
+
+    def test_worker_acknowledges_rgb_depth_only_when_requested(self):
+        reply = dict(using_ascendc=True, mujoco_modulate=True, timing=dict(shading="gouraud", coverage="gl8"))
+        with mock.patch.dict(os.environ, STEWARD_MUJOCO_SHADING="gouraud", STEWARD_MUJOCO_COVERAGE="gl8"):
+            tex_renderer._require_t4(reply)
+            with self.assertRaisesRegex(RuntimeError, "depth sample"):
+                tex_renderer._require_t4(reply, sample=(.375, .875))
+            reply["timing"].update(rgb_depth_sample=(.375, .875), depth_site_pass=False)
+            tex_renderer._require_t4(reply, sample=(.375, .875))
+            with self.assertRaisesRegex(RuntimeError, "depth sample"):
+                tex_renderer._require_t4(reply, sample=(.5, .5))
+
+
+class RGBPassTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
+    def test_depth_reuse_skips_misses_but_rejects_translucent_hits(self):
+        import torch
+
+        alpha = torch.tensor([.994, .995, 1.])
+        self.assertTrue(worker._opaque_sample(torch.tensor([-1, 3, 1, 2]), alpha))
+        self.assertFalse(worker._opaque_sample(torch.tensor([2, 0]), alpha))
+        self.assertTrue(worker._opaque_sample(torch.tensor([0]), None))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
+    def test_shadow_limit_preserves_smaller_maps_and_default_resolution(self):
+        from steward_npu.renderer_tex.mujoco_shadows import ShadowPasses
+
+        settings = dict(quality=dict(shadowsize=8192), stat=dict(extent=1.), headlight=dict(active=False), lights=[])
+        self.assertEqual(ShadowPasses(None, settings).size, 4096)
+        self.assertEqual(ShadowPasses(None, settings, shadow_limit=2048).size, 2048)
+        settings["quality"]["shadowsize"] = 512
+        self.assertEqual(ShadowPasses(None, settings, shadow_limit=2048).size, 512)
+        with self.assertRaises(ValueError):
+            ShadowPasses(None, settings, shadow_limit=0)
+
+    def test_sample_selection_resets_when_switching_to_a_free_camera(self):
+        m = mujoco.MjModel.from_xml_string(XML)
+        data = mujoco.MjData(m)
+        mujoco.mj_forward(m, data)
+        with tex_renderer.TexNpuRenderer(m, height=32, width=32, t4=True) as renderer:
+            renderer.camera_sampling = {"cam": 2}
+            for camera in ("cam", m.cam("cam").id):
+                renderer.update_scene(data, camera=camera)
+                self.assertTrue(renderer.msaa4)
+                renderer.update_scene(data)
+                self.assertFalse(renderer.msaa4)
+                self.assertFalse(renderer.supersample_rgb)
+            renderer.camera_sampling = {"cam": 5}
+            with self.assertRaisesRegex(ValueError, "sample count"):
+                renderer.update_scene(data, camera="cam")
+
+    def test_only_unambiguous_negative_shininess_inherits_an_opaque_predecessor(self):
+        def inherited(*items):
+            geoms = [SimpleNamespace(matid=mat, shininess=exp, rgba=(1, 1, 1, alpha)) for mat, exp, alpha in items]
+            return scene_export.inherited_shininess(SimpleNamespace(geoms=geoms, ngeom=len(geoms)))
+
+        first, cabinet = (0, .125, 1.), (2, -1., 1.)
+        self.assertEqual(inherited(first, cabinet), ((2, .125),))
+        self.assertEqual(inherited(first, (1, .9, .5), cabinet), ((2, .125),))
+        self.assertEqual(inherited(first, cabinet, (1, .9, 1.), cabinet), ())
+        self.assertEqual(inherited(cabinet, first, cabinet), ())
+        self.assertEqual(inherited(first, (2, .0, 1.), cabinet), ((2, .0),))
+        self.assertEqual(inherited(first, (2, -1., .4)), ())
+
+    def test_room_color_supersampling_accepts_unshifted_center_depth(self):
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class View:
+            intrinsics: tuple = (110., 140., 13., 11.)
+            width: int = 31
+            height: int = 19
+
+        view = View()
+        request = dict(supersample_rgb=True, msaa4=True)
+        with self.assertRaisesRegex(ValueError, "independent depth"):
+            worker._color_view(view, request)
+        color, _ = worker._color_view(view, request, room_msaa4=True)
+        self.assertEqual((color.width, color.height), (62, 38))
+        self.assertEqual(view.intrinsics, (110., 140., 13., 11.))
+        self.assertNotIn("rgb_depth_sample", request)
+
+    def test_msaa4_uses_rotated_subpixel_offsets_at_native_resolution(self):
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class View:
+            intrinsics: tuple
+            width: int = 31
+            height: int = 19
+
+        view = View((110., 140., 13., 11.))
+        samples = worker._mesa_views(view)
+        self.assertEqual([v.intrinsics[2:] for v in samples],
+                         [(13.125, 10.625), (12.625, 10.875), (13.375, 11.125), (12.875, 11.375)])
+        self.assertTrue(all((v.width, v.height, *v.intrinsics[:2]) == (31, 19, 110., 140.) for v in samples))
+        self.assertEqual(samples[0], worker._sample_view(view, (.375, .875)))
+
+    def test_color_and_depth_use_the_same_field_of_view(self):
+        from dataclasses import dataclass
+
+        @dataclass
+        class View:
+            height: int
+            width: int
+            intrinsics: tuple
+
+        view = View(2, 3, (2., 1., 1.25, .75))
+        message = {"supersample_rgb": True}
+        self.assertIs(worker._color_view(view, {})[0], view)
+        with self.assertRaisesRegex(ValueError, "independent depth"):
+            worker._color_view(view, message)
+        message["rgb_depth_sample"] = (.375, .875)
+        high, request = worker._color_view(view, message)
+        self.assertEqual(high, View(4, 6, (4., 2., 2.5, 1.5)))
+        self.assertEqual(request["intrinsics"], high.intrinsics)
+        self.assertNotIn("width", message)
+
+    def test_color_average_does_not_overflow_and_rounds_half_up(self):
+        high = np.full((4, 6, 3), 255, np.uint8)
+        high[:2, :2, 0] = [[0, 1], [1, 0]]
+        high[:2, :2, 1] = [[0, 0], [0, 1]]
+        colors = np.empty((2, 3, 3), np.uint8)
+        worker._resolve_rgb(colors, high)
+        np.testing.assert_array_equal(colors[0, 0], [1, 0, 255])
+        np.testing.assert_array_equal(colors[1], 255)
 
 
 if __name__ == "__main__":

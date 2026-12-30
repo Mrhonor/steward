@@ -99,6 +99,14 @@ def _configure_goal_site_visibility(model, data, target_pos=None) -> list[str]:
 class MetaWorldPort(lb.LiberoPort):
     """Reuses the LIBERO port's sensor, imaging and evaluator code paths; the environment is MetaWorld's."""
 
+    project_cubes = True
+    t4_shadow_limit = 2048
+
+    def configure_t4_camera(self, renderer):
+        """Preserve cube texture projection on broad mesh faces."""
+        renderer.project_cubes = self.project_cubes
+        renderer.shadow_limit = self.t4_shadow_limit
+
     def __init__(self, task: str, variant: int, out: str, frame_dt: float):  # noqa: D107  (no super().__init__)
         import mujoco
         import metaworld

@@ -435,7 +435,18 @@ class MolmoSpacesPort(lb.LiberoPort):
         self.eval_sink = EvalSink(out, use_pipe=use_pipe)
 
         self.native = rf.is_native()
-        self.renderer = rf.load_mujoco_renderer(self, hide_groups=(), hide_sites=True)
+        quality = rf.t5_enabled() and rf.renderer_choice() == "t4" and os.environ.get("MS_T4_RGB", "legacy") != "legacy"
+        if quality:
+            if os.environ.get("MS_T4_RGB") not in {"msaa4", "adaptive"}:
+                raise ValueError("MS_T4_RGB must be legacy, msaa4 or adaptive")
+            if os.environ.get("STEWARD_RENDER_SIDECAR") != "0":
+                raise ValueError("Multisample MolmoSpaces RGB requires STEWARD_RENDER_SIDECAR=0")
+        self.renderer = rf.load_mujoco_renderer(
+            self, hide_groups=(), hide_sites=True, native_render=self._native_camera,
+        )
+        if quality and not isinstance(self.renderer, (rf.InProcessMjCameras, rf.RecoveringCameras)):
+            self.renderer.close()
+            raise RuntimeError("Multisample MolmoSpaces RGB requires the in-process T4 adapter")
 
         np.save(os.path.join(out, "state0.npy"), np.asarray(self.d.qpos, dtype=np.float64).copy())
         if self.frame_dt > 0:
@@ -663,6 +674,16 @@ class MolmoSpacesPort(lb.LiberoPort):
             return p_anchor + dir_v * max(0.45, hit_dist - 0.22)
         return pos
 
+    def configure_t4_camera(self, renderer):
+        """Select room RGB sampling independently of center-ray depth."""
+        mode = os.environ.get("MS_T4_RGB", "legacy")
+        if mode not in {"legacy", "msaa4", "adaptive"}:
+            raise ValueError("MS_T4_RGB must be legacy, msaa4 or adaptive")
+        if mode != "legacy":
+            renderer.supersample_rgb = True
+            renderer.msaa4 = mode == "msaa4"
+            renderer.adaptive_room = mode == "adaptive"
+
     def camera_pose(self, cam: str) -> dict:
         self.env.camera_manager.registry.update_all_cameras(self.env)
         c = self.env.camera_manager.registry[cam]
@@ -679,6 +700,7 @@ class MolmoSpacesPort(lb.LiberoPort):
             "fovy": float(c.fov),
             # The port overrides both eye poses *after* updating the default free camera's light.
             "free_camera_headlight": True,
+            "room_shadows": rf.t5_enabled(),
         }
 
     # ---- robot-side state -------------------------------------------------------------------------------------
@@ -806,6 +828,10 @@ class MolmoSpacesPort(lb.LiberoPort):
         if not self.native:
             rgb, metres = self.renderer.render(cam, width, height)
             return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
+        return self._native_camera(cam, width, height, need_depth=need_depth)
+
+    def _native_camera(self, cam: str, width: int, height: int, *, need_depth: bool = True):
+        """MolmoSpaces sets resolution and free-camera poses in the registry."""
         self.env.camera_manager.registry.update_all_cameras(self.env)
         rgb = np.ascontiguousarray(self.env.render_rgb_frame(cam), dtype=np.uint8)
         depth = (
@@ -1455,7 +1481,8 @@ class MolmoSpacesPort(lb.LiberoPort):
             "n_frames": self.n_frames,
             "telemetry_frames": self.telemetry_frames,
             "body": self.body,
-            "renderer": lb.renderer_choice(),
+            "renderer": rf.effective_renderer(self),
+            "renderer_runtime": getattr(self.renderer, "info", None),
             "official_comparable": lb.renderer_choice() == "native",
             "cameras": list(self.cameras),
             "video_cameras": list(self.video_cameras),

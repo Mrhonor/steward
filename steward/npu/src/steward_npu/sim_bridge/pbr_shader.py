@@ -35,6 +35,11 @@ MUJOCO_MODULATE = 64
 MUJOCO_LIGHTS = 32  # Extended rows require matching host tiling and vector kernels.
 
 
+def status_check_enabled():
+    """Whether the fused shader checks device error counters before returning."""
+    return os.environ.get("STEWARD_NPU_PBR_CHECK_STATUS", "1") not in ("", "0", "false", "False")
+
+
 def _pack_mujoco_light(row, light):
     """Append the fixed-function spotlight parameters to a positional light."""
     direction = np.asarray(light["direction_world"], np.float32)
@@ -1041,7 +1046,7 @@ class DeferredPBRShader:
             self._acl_runners[key] = runner
 
         rgb, depth = runner.run(tri_i32, depth_i64, poses16, wfc16, K_batch, sm_t, lvp_t)
-        if os.environ.get("STEWARD_NPU_PBR_CHECK_STATUS", "1") not in ("", "0", "false", "False"):
+        if status_check_enabled():
             stream.synchronize()
             sh_err = int(runner._out_shade_st[:, :, 0].sum().item())
             sm_err = int(runner._out_sample_st[:, :, 0].sum().item())

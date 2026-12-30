@@ -31,6 +31,7 @@ class _BatchInputs:
     camera_offsets: torch.Tensor | None
     far_planes: torch.Tensor | None
     entity_rgb: torch.Tensor | None
+    vertex_key: tuple | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,24 +103,30 @@ class Renderer:
         self._far_planes = {}
         self._stream = torch.npu.current_stream(self.device)
         self._workspace = _StreamWorkspace(self.device, self._stream)
+        self.reuse_vertices = False
+        self.vertex_hits = 0
         self._batch_key = None
         self._batch = None
         self._shadow_batch_key = None
         self._shadow_batch = None
+        self._sample_batch = self._sample_batch_key = None
 
     def close(self):
         with self._lock:
             self._close_batch(shadow=False)
             self._close_batch(shadow=True)
+            self._close_batch(shadow=False, samples=True)
             self._workspace.buffers.clear()
 
-    def _close_batch(self, *, shadow):
-        batch = self._shadow_batch if shadow else self._batch
+    def _close_batch(self, *, shadow, samples=False):
+        batch = self._sample_batch if samples else self._shadow_batch if shadow else self._batch
         if batch is None:
             return
         self.synchronize()
         batch.close()
-        if shadow:
+        if samples:
+            self._sample_batch = self._sample_batch_key = None
+        elif shadow:
             self._shadow_batch = self._shadow_batch_key = None
         else:
             self._batch = self._batch_key = None
@@ -211,9 +218,13 @@ class Renderer:
                                                       device=self.device, dtype=torch.float32)
             far_planes = self._far_planes[key]
             entity_rgb = torch.tensor(frame.entity_rgb, device=self.device, dtype=torch.float32)
+        key = None
+        if self.reuse_vertices and camera_offsets is None and self._geometry_only:
+            # The transform takes only immutable scene vertices, body poses and camera extrinsics.
+            key = (np.asarray(frame.poses, np.float32).tobytes(), matrices.astype(np.float32).tobytes())
         return _BatchInputs(
             tuple(view.name for view in views), width, height, poses, world_from_camera, cameras, rays,
-            cull_exempt_views, camera_offsets, far_planes, entity_rgb,
+            cull_exempt_views, camera_offsets, far_planes, entity_rgb, key,
         )
 
     def _resize_raster(self, slots, entries, packets):
@@ -231,6 +242,11 @@ class Renderer:
                 raise ValueError("Renderer initialized with geometry_only=True requires skip_color=True")
             return self._render(views, skip_color=skip_color, shadow=False)
 
+    def render_samples(self, views: _BatchInputs) -> tuple[DeviceImage, ...]:
+        """Use the auxiliary raster buffers for paired color samples without evicting the depth camera."""
+        with self._lock:
+            return self._render(views, skip_color=True, shadow=False, samples=True)
+
     def render_shadow(self, views: _BatchInputs) -> DeviceImage:
         """Render one depth-only shadow map on the renderer's owning NPU stream."""
         with self._lock:
@@ -238,7 +254,14 @@ class Renderer:
                 raise ValueError("Shadow depth pass requires exactly one directional light camera")
             return self._render(views, skip_color=True, shadow=True)[0]
 
-    def _render(self, views, *, skip_color, shadow):
+    def render_shadow_bits(self, views: _BatchInputs) -> torch.Tensor:
+        """Materialize only the light's FP32 depth bits, without copying IDs and 64-bit depths."""
+        with self._lock:
+            if len(views.cameras) != 1 or not self._geometry_only:
+                raise ValueError("Room shadow depth requires one geometry-only light view")
+            return self._render(views, skip_color=True, shadow=True, depth_bits_only=True)
+
+    def _render(self, views, *, skip_color, shadow, samples=False, depth_bits_only=False):
         self._require_stream()
         while True:
             pool_key = (
@@ -247,15 +270,19 @@ class Renderer:
                 views.cull_exempt_views, views.camera_offsets is not None,
                 views.far_planes is not None, bool(skip_color), self.projection_retries,
             )
-            batch = self._shadow_batch if shadow else self._batch
-            batch_key = self._shadow_batch_key if shadow else self._batch_key
+            if samples:
+                batch, batch_key = self._sample_batch, self._sample_batch_key
+            elif shadow:
+                batch, batch_key = self._shadow_batch, self._shadow_batch_key
+            else:
+                batch, batch_key = self._batch, self._batch_key
             if batch is not None and batch_key == pool_key:
                 batch.update_inputs(
                     views.poses, views.world_from_camera, views.intrinsics, views.rays,
                     camera_offsets=views.camera_offsets, far_planes=views.far_planes, entity_rgb=views.entity_rgb,
                 )
             else:
-                self._close_batch(shadow=shadow)
+                self._close_batch(shadow=shadow, samples=samples)
                 batch = None
                 self._check_hbm_budget(views, skip_color=skip_color)
                 batch = DeviceBatchFrame(
@@ -267,23 +294,29 @@ class Renderer:
                     far_planes=views.far_planes, entity_rgb=views.entity_rgb, skip_color=skip_color,
                     gl8=self.gl8, small_groups=bool(self.projection_retries),
                 )
-                if shadow:
+                if samples:
+                    self._sample_batch, self._sample_batch_key = batch, pool_key
+                elif shadow:
                     self._shadow_batch, self._shadow_batch_key = batch, pool_key
                 else:
                     self._batch, self._batch_key = batch, pool_key
             try:
-                states = batch.launch()
+                if views.vertex_key is None:
+                    states = batch.launch()
+                else:
+                    states = batch.launch(vertex_key=views.vertex_key)
+                    self.vertex_hits += int(batch.reused_vertices)
             except ProjectionOverflow:
                 if not self.gl8 or self.projection_retries:
                     raise
                 batch = None
-                self._close_batch(shadow=shadow)
+                self._close_batch(shadow=shadow, samples=samples)
                 self.projection_retries += 1
                 continue
             if self._resize_raster(max(s.slots for s in states), max(s.entries for s in states),
                                    max(s.packets for s in states)):
                 batch = None
-                self._close_batch(shadow=shadow)
+                self._close_batch(shadow=shadow, samples=samples)
                 continue
             for camera, state in zip(views.cameras, states, strict=True):
                 state.check(camera)
@@ -291,6 +324,8 @@ class Renderer:
         h, w = views.height, views.width
         pixels = h * w
         rgb_h, rgb_w = h // batch.rgb_downsample, w // batch.rgb_downsample
+        if depth_bits_only:
+            return batch.depth[0, :pixels].reshape(h, w).int()
         return tuple(
             DeviceImage(
                 camera,

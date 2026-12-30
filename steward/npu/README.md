@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-This package provides optional Ascend rendering and perception backends. Benchmark launchers select T4 on supported ports with an assigned NPU. Importing `steward_npu` alone does not enable rendering. See the validation directory for the earlier toy assembly measurements. Model weights are distributed separately.
+This package provides optional Ascend rendering and perception backends. With an assigned NPU, benchmark launchers select T5 on eight MuJoCo ports and T4 on RoboTwin and World. Importing `steward_npu` alone does not enable rendering. See the validation directory for the earlier toy assembly measurements. Model weights are distributed separately.
 
 ## Components
 
@@ -106,7 +106,7 @@ progress.
 
 ## T4 selection and evaluation
 
-Supported benchmark and RSI launchers prefer T4 with an assigned Ascend card. MuJoCo uses Gouraud shading and GL8 coverage by default. When viewport rounding brings a pixel into a triangle, Gouraud shading normalizes the interpolation weights to keep texture samples on the edge. Rebuild the operators, including `SapienBatchPbrShade`, before use. Set `STEWARD_MUJOCO_COVERAGE=legacy` for the previous projection. See [version history, recovery and measurements](validation/T4-GL8.md).
+Supported benchmark and RSI launchers prefer T5 on the eight MuJoCo benchmarks with an assigned Ascend card. MuJoCo uses Gouraud shading and GL8 coverage by default. When viewport rounding brings a pixel into a triangle, Gouraud shading normalizes the interpolation weights to keep texture samples on the edge. Rebuild the operators, including `SapienBatchPbrShade`, before use. Set `STEWARD_MUJOCO_COVERAGE=legacy` for the previous projection. See [version history, recovery and measurements](validation/T4-GL8.md).
 
 ## T2 texture renderer (`npu_tex`)
 

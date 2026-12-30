@@ -39,7 +39,7 @@ Environment (defaults in brackets):
   STEWARD_PROFILE_DIR [auto]              directory holding <id>.yaml; auto = the first
                                           ``steward/embodiments/generated`` or ``embodiments/generated``
                                           found walking up from this file
-  STEWARD_BENCH_RENDERER [auto]           auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | torch_render | module:factory
+  STEWARD_BENCH_RENDERER [auto]           auto | native | cpu | t2 | t3 | t4 | t5 | npu_tex | tex_lit | torch_render | module:factory
   STEWARD_EVAL_FD [unset]                 file descriptor of the evaluator pipe; unset = <out>/eval.json
   --replay DIR                            rebuild a recorded episode from DIR/{ep_meta.json,model.xml,state0.npy}, as
                                           RoboCasa's playback_dataset.reset_to does
@@ -234,7 +234,13 @@ class NpuTexCameras:
 
 
 def load_renderer(port):
-    return rf.load_mujoco_renderer(port, hide_groups=(0,), hide_sites=False)
+    cameras = rf.load_mujoco_renderer(port, hide_groups=(0,), hide_sites=False)
+    if os.environ.get("RC_T4_RGB") == "msaa4" and rf.renderer_choice() == "t4":
+        backend = cameras.backend if isinstance(cameras, rf.RecoveringCameras) else cameras
+        if isinstance(backend, rf.SidecarCameras):
+            cameras.close()
+            raise ValueError("RC_T4_RGB=msaa4 requires the in-process T4 renderer")
+    return cameras
 
 
 def make_env(task: str, split: str, seed: int, robot_key: str = "panda_omron"):
@@ -368,6 +374,21 @@ class EvalSink:
             self.f = None
 
 
+def _skybox_depth(metres, missing, intrinsics, pose, far, slices):
+    """Intersect camera rays with MuJoCo's closed regular sky cylinder in world axes."""
+    row, col = np.nonzero(missing)
+    fx, fy, cx, cy = intrinsics
+    rays = np.stack(((col + .5 - cx) / fx, (row + .5 - cy) / fy, np.ones(len(row))))
+    x, y, z = pose[:3, :3] @ rays
+    half = np.pi / slices
+    # Within a polygon sector the side plane is perpendicular to its mid-angle.
+    angle = np.arctan2(y, x) % (2 * half) - half
+    wall = np.hypot(x, y) * np.cos(angle) / np.cos(half)
+    result = metres.copy()
+    result[row, col] = (.70 * far) / np.maximum(np.abs(z), wall)
+    return result
+
+
 class RoboCasaPort:
     """Translator between Steward's robot port and one official RoboCasa episode (official controller, cameras)."""
 
@@ -395,10 +416,10 @@ class RoboCasaPort:
             self.obs = _reset_gr1_env(self.env)
         else:
             self.obs = self.env.reset()
-            if self.obs is None:
-                # Some tasks finish arranging fixtures after reset and omit its return value.
-                self.env.sim.forward()
-                self.obs = self.env._get_observations(force_update=True)
+        if self.obs is None:
+            # Some tasks finish arranging fixtures after reset and omit its return value.
+            self.env.sim.forward()
+            self.obs = self.env._get_observations(force_update=True)
         self.sim = self.env.sim
         self.m, self.d = self.env.sim.model._model, self.env.sim.data._data
         m = self.m
@@ -872,6 +893,57 @@ class RoboCasaPort:
         self.telemetry_frames += 1
 
     # ---- imaging: the official observation ---------------------------------------------------------------------
+    def configure_t4_camera(self, renderer):
+        """Read depth from the opaque pass and select the reference raster sample."""
+        rgb = os.environ.get("RC_T4_RGB", "legacy")
+        if rgb not in {"legacy", "material", "quality", "msaa4"}:
+            raise ValueError("RC_T4_RGB must be legacy, material, quality or msaa4")
+        renderer.resolve_shininess = rgb != "legacy" and bool(np.any(self.m.mat_shininess < 0))
+        renderer.msaa4 = rgb == "msaa4"
+        renderer.supersample_rgb = rgb in {"quality", "msaa4"}
+        if renderer.supersample_rgb and os.environ.get("STEWARD_T4_RGB_SSAA", "1") != "1":
+            raise ValueError("RC_T4_RGB=quality or msaa4 already supersamples the color pass")
+        mode = os.environ.get("RC_T4_DEPTH_SAMPLE", "auto" if renderer.supersample_rgb else "legacy")
+        if renderer.supersample_rgb and mode == "legacy":
+            raise ValueError("RC_T4_RGB=quality or msaa4 needs independent RGB-pass depth")
+        if mode not in {"auto", "legacy", "center", "mesa4"}:
+            raise ValueError("RC_T4_DEPTH_SAMPLE must be auto, legacy, center or mesa4")
+        if mode == "legacy":
+            renderer.rgb_depth_sample = None
+            return
+        from steward_npu.renderer_tex.mujoco_gl import shading_mode
+
+        if shading_mode() != "gouraud":
+            raise ValueError("RC_T4_DEPTH_SAMPLE requires T4 Gouraud")
+        if mode == "auto":
+            mesa = os.environ.get("MUJOCO_GL", "").lower() == "osmesa"
+            mode = "mesa4" if mesa and self.m.vis.quality.offsamples == 4 else "center"
+        renderer.rgb_depth_sample = (.375, .875) if mode == "mesa4" else (.5, .5)
+
+    def adapt_t4_depth(self, renderer, metres):
+        """Intersect only missed depth rays with the sky cylinder."""
+        if not np.any(self.m.tex_type == mujoco.mjtTexture.mjTEXTURE_SKYBOX):
+            return metres
+        if getattr(renderer, "rgb_depth_sample", None) is not None:
+            missing = renderer.rgb_depth_misses()
+        else:
+            renderer.enable_segmentation_rendering()
+            try:
+                missing = renderer.render()[..., 1] == -1
+            finally:
+                renderer.disable_segmentation_rendering()
+        if not missing.any():
+            return metres
+        from steward_npu.renderer_tex.scene_export import camera_from_scene
+
+        h, w = metres.shape
+        intrinsics, pose, _, far = camera_from_scene(renderer.scene, w, h)
+        sample = getattr(renderer, "rgb_depth_sample", None)
+        if sample is not None:
+            fx, fy, cx, cy = intrinsics
+            intrinsics = fx, fy, cx + .5 - sample[0], cy + .5 - sample[1]
+        return _skybox_depth(metres, missing, intrinsics, pose, far, self.m.vis.quality.numslices)
+
     def image(self, cam: str):
         """(rgb uint8 HxWx3 top row first, depth metres HxW) of an official camera at its configured size."""
         if cam not in self.cameras:

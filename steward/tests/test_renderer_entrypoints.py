@@ -16,7 +16,8 @@ PORTS = ROOT / "benchmarks/robot_ports"
 
 @pytest.mark.parametrize(("group", "expected"), [
     ("libero", "t4"), ("libero-plus", "t4"), ("libero_pro", "t4"), ("robocasa", "t4"),
-    ("metaworld", "t4"), ("robotwin", "t4"), ("calvin", "native"),
+    ("metaworld", "t4"), ("aloha", "t4"), ("vlabench", "t4"), ("molmospaces", "t4"),
+    ("robotwin", "t4"), ("calvin", "native"),
 ])
 def test_port_auto_matches_launcher(monkeypatch, tmp_path, group, expected):
     monkeypatch.syspath_prepend(str(PORTS))
@@ -33,6 +34,8 @@ def test_port_auto_matches_launcher(monkeypatch, tmp_path, group, expected):
             rf.configure_port(group)
         assert os.environ["STEWARD_BENCH_RENDERER"] == expected
         assert os.environ["STEWARD_RENDER_REQUESTED"] == "auto"
+        if expected == "t4":
+            assert os.environ["STEWARD_RENDER_PIPELINE"] == ("t4" if group == "robotwin" else "t5")
         assert (os.getenv("STEWARD_RENDER_FALLBACK") == "cpu") == (expected == "t4")
         rf.configure_port(group)
         assert os.environ["STEWARD_RENDER_REQUESTED"] == "auto"
@@ -50,6 +53,16 @@ def test_direct_pins_clear_inherited_recovery(monkeypatch, version, expected):
         rf.configure_port("robotwin")
         assert os.environ["STEWARD_BENCH_RENDERER"] == expected
         assert "STEWARD_RENDER_FALLBACK" not in os.environ
+        assert os.environ["STEWARD_RENDER_PIPELINE"] == version
+
+
+def test_direct_t5_rejects_unsupported_port(monkeypatch):
+    monkeypatch.syspath_prepend(str(PORTS))
+    import renderer_factory as rf
+
+    env = dict(NPU_DEVICE="1", STEWARD_BENCH_RENDERER="t5")
+    with patch.dict(os.environ, env, clear=True), pytest.raises(ValueError, match="No T5"):
+        rf.configure_port("robotwin")
 
 
 def test_direct_missing_device_warns_and_uses_native(monkeypatch):
