@@ -1,5 +1,6 @@
 """CPU-only tests of the T2 texture backend adapter; no accelerator or worker process is started."""
 
+import importlib.util
 import io
 import json
 import os
@@ -629,6 +630,7 @@ class PortSamplingTests(unittest.TestCase):
 
 
 class RGBPassTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
     def test_depth_reuse_skips_misses_but_rejects_translucent_hits(self):
         import torch
 
@@ -637,6 +639,7 @@ class RGBPassTests(unittest.TestCase):
         self.assertFalse(worker._opaque_sample(torch.tensor([2, 0]), alpha))
         self.assertTrue(worker._opaque_sample(torch.tensor([0]), None))
 
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
     def test_shadow_limit_preserves_smaller_maps_and_default_resolution(self):
         from steward_npu.renderer_tex.mujoco_shadows import ShadowPasses
 
