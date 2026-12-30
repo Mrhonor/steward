@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -68,6 +69,25 @@ class TestTrial(unittest.TestCase):
                 self.assertEqual(env["STEWARD_BENCH_RENDERER"], expected)
             with self.assertRaisesRegex(ValueError, "outside the 48-case train panel"):
                 port96.select("libero", 2, card=2, renderer="t4")
+
+    def test_startup_identity_echo_is_retried_without_restarting_or_sending_actions(self):
+        import http.client
+        import port96
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "port").mkdir()
+            (root / "port/eval.json").write_text("{}", encoding="utf8")
+            proc = Mock()
+            proc.poll.return_value = None
+            echo = http.client.BadStatusLine("GET /identity HTTP/1.1")
+            with patch.object(port96, "get", side_effect=[echo, b'{"embodiment":"panda"}']) as get, \
+                 patch.object(port96.time, "sleep"):
+                self.assertEqual(port96.ready(root, proc, 42700), {"embodiment": "panda"})
+                self.assertEqual([c.args for c in get.call_args_list], [(42700, "/identity")]*2)
+            with patch.object(port96, "get", side_effect=echo), patch.object(port96.time, "sleep"), \
+                 patch.object(port96.time, "monotonic", side_effect=[0, 0.1, 1.1]):
+                with self.assertRaises(TimeoutError):
+                    port96.ready(root, proc, 42700, timeout=1)
 
     def test_motion_source_and_independent_import(self):
         import port_motion
@@ -157,10 +177,52 @@ class TestTrial(unittest.TestCase):
 
     def test_dispatch_and_independent_score(self):
         for engine in trial.PROMPTS:
-            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
-                self.simulate(Path(tmp), engine, True)
+            for passed in (True, False):
+                with self.subTest(engine=engine, passed=passed), tempfile.TemporaryDirectory() as tmp:
+                    self.simulate(Path(tmp), engine, passed)
+
+    def test_final_marker_must_be_exact_and_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.simulate(Path(tmp), "bridge", False)
+            root = Path(tmp)
+            for engine in trial.PROMPTS:
+                def check(events, claim, present, status="agent_done", issues=None):
+                    out = trial.evidence(root, events, status, False, True, engine=engine, issues=issues)
+                    self.assertIs(out["completion_claimed"], claim)
+                    self.assertIs(out["final_present"], present)
+                    expected = None if claim is None else claim and status == "agent_done"
+                    self.assertIs(out["false_completion"], expected)
+                    self.assertNotIn("PRIVATE", json.dumps(out))
+
+                check([dict(type="tool_result", text="TASK_COMPLETE")], None, False)
+                check([dict(type="final", text="PRIVATE\nTASK_COMPLETE")], None, True)
+                check([dict(type="final", text="TASK_COMPLETE PRIVATE")], None, True)
+                check([dict(type="final", text="TASK_UNCONFIRMED\nPRIVATE")], False, True)
+                check([dict(type="final", text="TASK_COMPLETE\nPRIVATE")], True, True, "horizon_done")
+                check([dict(type="final", text="TASK_COMPLETE", truncated=True)], None, None)
+                path = root / "actor.jsonl"
+                path.write_bytes(b'{"type":"final","text":"TASK_COMPLETE"}\n{"type":')
+                issues = set()
+                check(trial.rows(path, issues), None, None, issues=issues)
+            self.assertNotIn("final_text", trial.read(root / "outcome-evidence.json"))
+
+    def test_invalid_tool_json_reported_on_all_engines_without_echoing_stderr(self):
+        message = "PRIVATE Tool input is invalid JSON"
+        for engine in trial.PROMPTS:
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                def classify(*events, status="dsh_crash"):
+                    record = trial.evidence(d, list(events), status, False, False, engine=engine)
+                    self.assertNotIn("PRIVATE", json.dumps(record))
+                    return record["invalid_tool_json"]
+
+                self.assertTrue(classify(dict(type="error", message=message)))
+                self.assertFalse(classify(dict(type="tool_result", text=message)))
+                stderr = d / "actor.stderr"
+                stderr.write_bytes(b"invalid JSON in configuration\n")
+                self.assertFalse(classify())
+                stderr.write_bytes(message.encode())
+                self.assertTrue(classify())
+                self.assertFalse(classify(status="timeout"))
 
     def test_managed_trial_rechecks_and_uses_the_replacement_pair(self):
         with tempfile.TemporaryDirectory() as tmp, patch("rsi_worker.port_pair", return_value=18002) as pick:
@@ -170,7 +232,41 @@ class TestTrial(unittest.TestCase):
             run = trial.read(root / "runs/fake/run.json")
             self.assertEqual((run["requested_port"], run["port"]), (18000, 18002))
 
-    def simulate(self, root, engine, passed, managed=False):
+    def test_isolated_terminal_seals_motion_before_log_and_actor_shutdown(self):
+        from research_proxy import ExplorerLaunch
+
+        with patch.dict(os.environ, {"STEWARD_EGO_ENGINE": "universal_lite"}, clear=True):
+            guidance, version = trial.policy()
+        version["researchMode"] = True
+        for failed_log in (False, True):
+            with self.subTest(failed_log=failed_log), tempfile.TemporaryDirectory() as tmp:
+                isolated = Mock()
+                isolated.explorer = ExplorerLaunch(threading.Event())
+                isolated.close.return_value = dict(
+                    native={}, source_hits={}, hooks=dict(on_estimate=1, on_plan=1, on_motion=1))
+                save = trial.save
+
+                def record(path, data):
+                    if path.name == "terminal.json":
+                        isolated.finish.assert_called_once()
+                        isolated.explorer.require_motion(None)
+                        if failed_log:
+                            raise OSError("terminal log failed")
+                    save(path, data)
+
+                with (patch("research_runtime.IsolatedRobot") as runtime,
+                      patch.object(trial, "policy", return_value=(guidance, version)),
+                      patch.object(trial, "explorer_launch", return_value=("synthetic", "e"*64, None)),
+                      patch.object(trial, "save", record)):
+                    runtime.return_value.start.return_value = isolated
+                    if failed_log:
+                        with self.assertRaisesRegex(OSError, "terminal log"):
+                            self.simulate(Path(tmp), "universal_lite", True, isolated=isolated)
+                    else:
+                        self.simulate(Path(tmp), "universal_lite", True, isolated=isolated)
+                isolated.close.assert_called_once()
+
+    def simulate(self, root, engine, passed, managed=False, isolated=None):
         sam = root / "sam" / "0"
         sam.mkdir(parents=True)
         (sam / "services.toml").touch()
@@ -184,6 +280,14 @@ class TestTrial(unittest.TestCase):
 
         def launch(d, *args):
             self.assertEqual(args[0], 18003 if managed else 18001)
+            if isolated is not None:
+                isolated.finish.assert_not_called()
+                from research_proxy import _Denied
+                with self.assertRaises(_Denied):
+                    isolated.explorer.require_motion(None)
+                (d / "task.txt").write_bytes(b"synthetic")
+                trial.save(d / "start.json", dict(prompt=hashlib.sha256(b"synthetic").hexdigest(),
+                                                  templateSha256="e"*64, policySha256=None))
             trial.save(d / "port/eval.json", dict(steps=1, success=passed))
             for name, data in {
                 "actor": [
@@ -198,7 +302,10 @@ class TestTrial(unittest.TestCase):
                 ],
             }.items():
                 (d / (name + ".jsonl")).write_text("".join(json.dumps(row) + "\n" for row in data))
-            return Mock(**{"poll.return_value": 0}), Mock(), 1.0
+            actor = Mock(**{"poll.return_value": 0})
+            if isolated is not None:
+                actor.poll.side_effect = [None, 0]
+            return actor, Mock(), 1.0
 
         rt = Mock(objects={}, segmentation={}, last_error="", engine_name=engine)
         rt.control.return_value = {"engine": engine}
@@ -213,7 +320,8 @@ class TestTrial(unittest.TestCase):
             patch.object(trial.socket, "socket"),
             patch.object(trial, "credential"),
             patch.object(trial, "start", start),
-            patch.object(trial, "stop"),
+            patch.object(trial, "stop", side_effect=lambda _: isolated.finish.assert_called_once()
+                         if isolated is not None else None),
             patch.object(trial, "ready", return_value={"embodiment": "test"}),
             patch.object(trial, "precheck"),
             patch.object(trial, "launch_agent", launch),
@@ -223,12 +331,18 @@ class TestTrial(unittest.TestCase):
         ):
             report = trial.episode("libero", 1, 0, 18000, "fake")
         self.assertEqual(report["engine"], engine)
+        if isolated is not None:
+            self.assertEqual(report["prelaunch_rejected"], 1)
         self.assertEqual(report["tool_clocks"]["recorded"], 1)
         self.assertEqual(trial.read(root / "runs/fake/tool_clocks.json")[0]["trialClock"], {"physicsSteps": 0})
         self.assertEqual(report["success"], passed, report)
+        self.assertEqual(report["official_success"], passed)
+        self.assertTrue(report["completion_claimed"])
+        self.assertTrue(report["final_present"])
         self.assertEqual(report["false_completion"], not passed)
+        self.assertEqual(report["category"], "success" if passed else "false_completion")
         self.assertEqual(bridge.called, engine == "bridge")
-        self.assertEqual(native.called, engine != "bridge")
+        self.assertEqual(native.called, engine != "bridge" and isolated is None)
 
 
 if __name__ == "__main__":

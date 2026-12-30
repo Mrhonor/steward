@@ -32,3 +32,17 @@ def compose(instructions, guidance):
             raise ValueError(f"Changed Lite prompt atom: {name}")
         instructions = instructions.replace(OPTIONAL[name], "")
     return instructions + "\n" + LOCATION + "\n" + body
+
+
+def render(instruction, template, guidance, *, bidirectional):
+    """Render only the editable body and host rules before inserting the port's task verbatim."""
+    suffix = (
+        "\n请在模拟器中实际完成该任务。正式计时 1800 秒，步数上限以 ego_state 和 trialClock 为准。"
+        "你只能使用公开的 Ego 工具。根据自己的传感器观测决定每个动作，不允许查询仿真器内部状态、源码文件或评分信息。"
+        "每次运行图像算法都需要用 result 返回对决策有用的数值、坐标和诊断。请使用当前传感器标定。"
+        "不可把规划可行或技能执行完毕当成任务成功。直到有充分证据为止，继续观测、验证和改进。"
+        "不要直接放弃，不要无限重试无效动作。最终答复第一行单独写 TASK_COMPLETE 或 TASK_UNCONFIRMED，再概述可见证据。\n"
+        + template + "\n"
+    )
+    suffix = compose(suffix, guidance) if bidirectional else suffix + guidance
+    return "操作员任务：" + instruction + suffix

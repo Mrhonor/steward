@@ -7,6 +7,7 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from steward.ego import lite_execution
 from steward.ego.lite_port_motion import DUAL_ARM, ReachabilityError, _tcp_cmd_to_odom_matrix, number, pose, prepare, rotation, xyzq
 from steward.net import call, HttpError
 
@@ -84,6 +85,11 @@ class LiteMotion:
     def __init__(self, runtime):
         self.rt = runtime
         self.receipts, self.jobs = {}, {}
+        self._receipt_seq = 0
+        self.cleanup_failed = False
+        self.closed = False
+        self._stop_lock = threading.Lock()
+        self._committing = False
         self.current = self.worker = None
         self.idle = threading.Event()
         self.idle.set()
@@ -91,14 +97,27 @@ class LiteMotion:
     def busy(self):
         return not self.idle.is_set()
 
+    def require_clean(self):
+        if self.closed:
+            raise ValueError("Motion runtime closed")
+        if self.cleanup_failed:
+            raise ValueError("Post-motion cleanup failed. Restart this runtime before planning.")
+
     def stop(self):
-        self.rt._stop_event.set()
-        return {"stopping": self.busy()}
+        with self._stop_lock:
+            self.rt._stop_event.set()
+            stopping = self.busy() and not self._committing and self.current is not None
+            return {"stopping": stopping, "stopped": self.current["id"] if stopping else None}
 
     def close(self):
-        self.stop()
-        if self.worker and self.worker is not threading.current_thread():
-            self.worker.join(timeout=15)
+        # Shutdown is permanent. A normal stop remains recoverable by a new job.
+        # Never join while holding the lock needed to commit the job's audit.
+        with self._stop_lock:
+            self.closed = True
+            self.rt._stop_event.set()
+            worker = self.worker
+        if worker and worker is not threading.current_thread():
+            worker.join(timeout=15)
 
     def _event(self, skill, phase, params, execution=None):
         if not self.rt.hooks.active:
@@ -108,7 +127,7 @@ class LiteMotion:
         local = self.rt.binding.local
         local.skill = skill
         try:
-            return self.rt.hooks.event(phase, params, execution)
+            return self.rt.hooks.event(phase, deepcopy(params), deepcopy(execution))
         finally:
             del local.skill
 
@@ -120,6 +139,7 @@ class LiteMotion:
         rt = self.rt
         if self.busy():
             raise ValueError("Motion in progress")
+        self.require_clean()
         plan = dict(waypoints=[], commands=[], ticks=0)
         issues = []
         constraints = []
@@ -158,15 +178,19 @@ class LiteMotion:
             constraints = deepcopy(exc.constraints)
         except (TypeError, KeyError, RuntimeError, ValueError, OverflowError) as exc:
             issues.append(str(exc)[:900])
-        key = f"lite-rcpt-{len(self.receipts)+1}"
+        self._receipt_seq += 1
+        key = f"lite-rcpt-{self._receipt_seq}"
         rec = dict(id=key, skill=skill, params=deepcopy(params), used=False,
                    generation=rt.binding.generation, pluginRevision=rt.hooks.revision,
                    trackRevision=rt.corrections.revision, expiresAt=time.time()+180,
                    feasible=not issues, withinRiskLimit=not issues, risk=int(bool(issues)),
                    maxRisk=.35, riskScope="Waypoint checks and plugin veto only. No collision guarantee.",
                    issues=issues, constraints=constraints, blockers=[], plan=plan)
-        self.receipts[key] = rec
+        # Publish only after logging succeeds. An interrupted write must not reuse this ID.
         rt.audit("native_hooks", event="predict", receipt=rec)
+        with self._stop_lock:
+            self.require_clean()
+            self.receipts[key] = rec
         return deepcopy(rec)
 
     def predict(self, params):
@@ -176,7 +200,7 @@ class LiteMotion:
     def receipt(self, receipt_id):
         r = self.receipts[receipt_id]
         now = time.time()
-        stale = (now > r["expiresAt"] or self.rt.binding.generation != r["generation"]
+        stale = (self.closed or now > r["expiresAt"] or self.rt.binding.generation != r["generation"]
                  or self.rt.hooks.revision != r["pluginRevision"]
                  or self.rt.corrections.revision != r["trackRevision"])
         if "waypointVersion" in r["plan"]:
@@ -195,23 +219,35 @@ class LiteMotion:
     def run(self, receipt_id, owner=None):
         with self.rt.binding.serial:
             self.rt._check_control(owner)
+            self.require_clean()
             rec = self.receipt(receipt_id)
             if self.busy() or not rec["feasible"] or rec["used"] or rec["expired"]:
                 raise ValueError("Receipt stale, used, refused or motion still running")
-            self.receipts[receipt_id]["used"] = True
             jid = f"lite-job-{len(self.jobs)+1}"
             job = dict(id=jid, skill=rec["skill"], receipt=receipt_id, log=[], timing=[],
                        state="running", message="", postcondition={})
-            self.current = self.jobs[jid] = job
-            self.rt._stop_event.clear()
-            self.idle.clear()
-            self.worker = threading.Thread(target=self._execute, args=(job, rec["plan"]), daemon=True)
-            self.worker.start()
+            with self._stop_lock:
+                self.require_clean()
+                self.receipts[receipt_id]["used"] = True
+                self.rt._stop_event.clear()
+                self._committing = False
+                self.current = self.jobs[jid] = job
+                self.idle.clear()
+                try:
+                    worker = threading.Thread(target=self._execute, args=(job, rec["plan"]), daemon=True)
+                    worker.start()
+                    self.worker = worker
+                except Exception:
+                    self.rt._stop_event.set()
+                    self.idle.set()
+                    job.update(state="failed", message="Could not start motion worker")
+                    raise
             return self.job(jid)
 
     def atomic(self, verb, body):
         with self.rt.binding.serial:
             self.rt.binding._require()
+            self.require_clean()
             args = dict(body)
             owner = args.pop("owner", None)
             self.rt._check_control(owner)
@@ -239,7 +275,8 @@ class LiteMotion:
         stopped_on_contact = False
         last_ee_contact = None
         sent = ticks = 0
-        intended = None
+        intended = targets = None
+        pending = None
         start = time.monotonic()
         try:
             start_step = self._steps()
@@ -387,8 +424,9 @@ class LiteMotion:
                 gripper_settled_sync = False
                 stalled_exit = False
                 offset = 0
+                previous = {}
                 while offset < total:
-                    if rt._stop_event.is_set():
+                    if self.closed or rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
                     remaining = total - offset
                     count = min(4, remaining)
@@ -396,6 +434,8 @@ class LiteMotion:
                               stage="tracking" if offset else "before_command",
                               base_motion="possible" if rt.robot.group == "robocasa" else "fixed",
                               command=cmd, elapsed_physics_steps=max(0,self._steps()-start_step), clock_ticks=ticks)
+                    if "tcp_targets" in item:
+                        ev["tcp_targets"] = item["tcp_targets"]
                     job["lastMotion"] = ev
                     decision = self._event(job["skill"], "on_motion", params, ev)
                     if decision.get("action", "continue") != "continue":
@@ -405,22 +445,41 @@ class LiteMotion:
                         chunk = min(remaining, _checked_ticks(interval, 4))
                         rt.audit("core", function="execute", before=count, after=chunk)
                         count = chunk
-                    if rt._stop_event.is_set():
+                    if self.closed or rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
                     if offset == 0:
+                        # A port may advance physics inside command() before returning an error.
+                        pending = dict(phase="command", waypoint=i, command=cmd, commandStatus="unconfirmed")
                         result = rt.link.command(cmd)
+                        pending = None
                         if isinstance(result, dict) and result.get("ok") is False:
                             raise ValueError("Robot port declined command")
                         if isinstance(result, dict) and result.get("gripper_steps_consumed") is not None:
                             gripper_settled_sync = True
                         intended = cmd
+                        targets = item.get("tcp_targets")
                         sent += 1
                     if rt.robot.group not in DUAL_ARM:
+                        if self.closed or rt._stop_event.is_set():
+                            # The port acknowledged the command. Preserve the observation
+                            # but never advance simulation after an in-flight stop.
+                            if offset == 0:
+                                rt.audit("actions", execution=ev, measured=rt.robot.state(), clock_ticks=ticks)
+                            raise InterruptedError("Stopped")
+                        pending = dict(phase="clock_wait", waypoint=i, command=cmd,
+                                       commandStatus="acknowledged", ticksRequested=count)
                         call("POST", rt.link.url + "/clock/wait", dict(seconds=.05*count,timeoutS=70),timeout=90)
+                        pending = None
                     offset += count
                     ticks += count
                     measured = rt.robot.state()
                     rt.audit("actions", execution=ev, measured=measured, clock_ticks=ticks)
+                    if self.closed or rt._stop_event.is_set():
+                        raise InterruptedError("Stopped")
+                    gaps = lite_execution.gaps(cmd, measured, targets, require_feedback=rules is not None)
+                    for key, gap in gaps.items():
+                        lite_execution.track(gap, previous.get(key), total - offset, i == len(plan["commands"]) - 1)
+                    previous = gaps
                     if isinstance(measured, dict) and isinstance(measured.get("ee_contact"), dict):
                         ec = measured["ee_contact"]
                         last_ee_contact = ec
@@ -448,6 +507,9 @@ class LiteMotion:
                         if has_motion and isinstance(measured, dict):
                             gripper_ok = ("gripper" not in cmd) or bool(getattr(rt.robot.rig, "mobile", False)) or (offset >= 8)
                             if _is_arrived(measured) and gripper_ok:
+                                if offset < total:
+                                    for gap in gaps.values():
+                                        lite_execution.track(gap, None, 0, i == len(plan["commands"]) - 1)
                                 job["log"].append(f"waypoint {i} arrived")
                                 break
                             # Opt-in 12-tick window stall abort (strict_arrival or abort_on_stall=True ONLY;
@@ -535,6 +597,11 @@ class LiteMotion:
                     rt.link.command({"hold": "all"})
                 except Exception:
                     pass
+        if pending is not None:
+            detail = ("Command unconfirmed" if pending["phase"] == "command"
+                      else "Command acknowledged, clock wait interrupted")
+            # Telemetry recognizes the leading port error and job counters independently.
+            note = f"{note} {detail}. Robot may have moved. Re-observe before retrying."
         try:
             actual = rt.robot.state()
         except Exception:
@@ -570,15 +637,37 @@ class LiteMotion:
                    contact_summary=contact_summary, grasp_summary=grasp_summary,
                    waypoint_residuals=waypoint_residuals, waypoint_budgets=waypoint_budgets,
                    verification="Re-observe all relevant objects after motion"))
+        if pending is not None:
+            # Preserve confirmed counts and the last acknowledged target, including a prior waypoint.
+            job["postcondition"]["interruptedRequest"] = deepcopy(pending)
         job["timing"].append(dict(phase=job["skill"], wallS=round(time.monotonic()-start, 4)))
-        self.current = job
         try:
-            rt.binding.invalidate_receipts()
-            rt.after_motion()
-            rt.audit("native_hooks", event="job", job=job, commands=sent, ticks=ticks)
+            try:
+                rt.binding.invalidate_receipts()
+            finally:
+                rt.after_motion()
         except Exception as exc:
             job["postcondition"]["failure_reason"] = "post_motion_error"
+            # Generation and corrected tracks may disagree. Expiring receipts alone
+            # would still permit a new plan from an old program or measured track.
+            self.cleanup_failed = True
+            for record in self.receipts.values():
+                record["expiresAt"] = 0
+            rt.programs.clear()
             job.update(state="failed", message=f"{note} / post-motion update failed: {exc}")
+        if job["state"] == "succeeded" and not (self.closed or rt._stop_event.is_set()):
+            job["message"] = lite_execution.feedback(intended, actual, note, targets)
+        # Every stop we acknowledge before this point must appear in the audited
+        # outcome. During the audit the job remains busy but can no longer move.
+        with self._stop_lock:
+            self._committing = True
+            if job["state"] == "succeeded" and (self.closed or rt._stop_event.is_set()):
+                job.update(state="stopped", message="Stopped")
+        try:
+            rt.audit("native_hooks", event="job", job=job, commands=sent, ticks=ticks)
+        except Exception as exc:
+            job.update(state="failed", message=f"{job['message']} / audit failed: {exc}")
         finally:
             self.jobs[job["id"]] = job
+            self.current = job
             self.idle.set()

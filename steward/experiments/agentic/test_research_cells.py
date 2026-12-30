@@ -105,7 +105,7 @@ class CellProtocol(unittest.TestCase):
         else:
             stack.enter_context(patch.object(rc, "_connect", self._connect))
             stack.callback(self._join)
-        rc.install_client(self.path)
+        self.end_trial = rc.install_client(self.path)
 
     def _join(self):
         for thread in self.threads:
@@ -199,6 +199,54 @@ class CellProtocol(unittest.TestCase):
             b.close()
         self.assertTrue(all(w.closed.wait(1) for w in self.plugins))
         self.lookup.assert_called_once_with()
+
+    def _delayed_cleanup(self, terminal):
+        plug = plugin_worker.PluginProcess("A", IMAGE)
+        worker = self.plugins[-1]
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_close():
+            entered.set()
+            release.wait(5)
+            worker.closed.set()
+
+        worker.close = slow_close
+        if terminal and self.end_trial:
+            self.end_trial()
+
+        def close_client():
+            plug.close()
+            returned.set()
+
+        drain = None
+        client = threading.Thread(target=close_client, daemon=True)
+        client.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(returned.wait(1 if terminal else .1), terminal)
+            self.assertFalse(worker.closed.is_set())
+            if terminal and self.broker._listener is not None:
+                drain = threading.Thread(target=self.broker.close, daemon=True)
+                drain.start()
+                self.assertTrue(self.broker._stop.wait(1))
+                drain.join(.4)
+                self.assertTrue(drain.is_alive(), "broker returned while plugin was still closing")
+        finally:
+            release.set()
+            client.join(3)
+            if drain is not None:
+                drain.join(3)
+                self.assertFalse(drain.is_alive())
+                self.assertFalse(self.broker._connections)
+        self.assertTrue(worker.closed.wait(2))
+        self.assertTrue(returned.is_set())
+        plug.close()
+
+    def test_terminal_client_exits_during_broker_cleanup(self):
+        self._delayed_cleanup(True)
+
+    def test_active_replacement_still_waits_for_broker_cleanup(self):
+        self._delayed_cleanup(False)
 
     def test_plugin_errors_close_workers(self):
         for meta, pixels, t in [

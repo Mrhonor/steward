@@ -378,6 +378,14 @@ def orient_from_vectors(approach, jaw_axis=None, *, group: str = 'robocasa', bas
     return r_pos
 
 
+def twin_request(value, tracks):
+    '''Resolve the same dual-arm TCP orientation for IK and replay evidence.'''
+    p, r, yaw = request(value, tracks, group='robotwin')
+    if yaw is not None:
+        r = Rotation.from_euler('z', yaw).as_matrix() @ Rotation.from_euler('y', math.pi / 2).as_matrix()
+    return p, r
+
+
 def request(v,tracks,*,group:str='robocasa',base_yaw:float=0.0,ref_rot=None):
     if isinstance(v,list) and len(v)==4 and isinstance(v[0],list):
         t=np.asarray([vector(x,4) for x in v])
@@ -427,6 +435,7 @@ def prepare(robot,waypoints,tracks):
         mode=params.pop('mode','arrival')
         if not isinstance(mode,str) or mode not in VALID_MOTION_MODES:
             raise ValueError(f'invalid mode {mode!r}; expected one of {list(VALID_MOTION_MODES)}')
+        targets={}
         keep_arm=params.pop('keep_arm',False)
         if not isinstance(keep_arm,bool):
             raise ValueError('keep_arm must be a boolean')
@@ -486,8 +495,8 @@ def prepare(robot,waypoints,tracks):
             for side,k in [('L','tcp_left'),('R','tcp_right')]:
                 if k not in params:continue
                 if set(rig.arm['chains'][side])&set(jointcmd):raise ValueError('choose TCP or joints for this arm')
-                p,r,yaw=request(params.pop(k),tracks,group='robotwin')
-                if yaw is not None:r=Rotation.from_euler('z',yaw).as_matrix()@Rotation.from_euler('y',math.pi/2).as_matrix()
+                p,r=twin_request(params.pop(k),tracks)
+                targets[k]=xyzq(rigid(p,r)) if r is not None else dict(p=p.tolist())
                 values,errors[side]=rig.ik(side,q,p,r)
                 jointcmd.update(values)
             if jointcmd:
@@ -516,6 +525,7 @@ def prepare(robot,waypoints,tracks):
                     r_odom=t_bp[:3,:3]@r_in_base
                 else:
                     r_odom=r
+                targets["tcp"]=xyzq(rigid(p,r_odom))
                 t_base=np.linalg.inv(t_bp)@rigid(p,r_odom)
                 bx,by,bz=float(t_base[0,3]),float(t_base[1,3]),float(t_base[2,3])
                 shoulder_x=float(rig.arm.get('tool_offset',0.21))
@@ -594,4 +604,5 @@ def prepare(robot,waypoints,tracks):
             estimated_seconds=estimated_seconds,
             budget_clamped=budget_clamped,
         ))
+        if targets:plans[-1]["tcp_targets"]=targets
     return plans

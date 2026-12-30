@@ -1,4 +1,4 @@
-"""Command line: ``python -m steward_rsi {check,run,score,review,save-start,round,gate,export-sft,proxy,rehearse,bench-driver}``."""
+"""Universal RSI. Rehearse experience, evolve policies and inspect independent verification."""
 
 from __future__ import annotations
 
@@ -740,7 +740,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default=os.environ.get("STEWARD_RSI_CONFIG", "rsi.toml"),
                         help="configuration file (default: ./rsi.toml or $STEWARD_RSI_CONFIG)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    from . import policy
+    from . import evolution, policy
+    evolution.register(sub)
     policy.register_comparison(sub)
     p = sub.add_parser("check", help="validate configuration, keys and the advisor connection")
     p.add_argument("--offline", action="store_true", help="do not send the advisor test request")

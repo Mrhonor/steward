@@ -1,9 +1,10 @@
 """Pair trials by the verified v2 case, initial state, Bridge revision and named policy."""
 
-import hashlib, json, time
+import hashlib, json, os, re, time
+from evidence96 import instruction_hash
 from roles96 import base, note, public
 from baseline96 import policysha
-from link96 import ROOT, STATE, call, load, snapshots
+from link96 import ROOT, STATE, call, load, save, snapshots
 from collections import defaultdict
 from catalog96 import panel as checked_panel
 
@@ -70,21 +71,80 @@ def basename(rev, k, private=False, repeat=False):
 
 
 def compare(a, b):
-    assert a["caseSha256"] and a["caseSha256"] == b["caseSha256"] and a["actual_seed"] == b["actual_seed"]
-    assert a["sources"] == b["sources"] and a["sources"] and a["limit"] == b["limit"]
-    assert a.get("cameraCalibration") == b.get("cameraCalibration")
+    """Fail closed on unverified inputs, even for two equally incomplete snapshots."""
+    if (not a.get("caseSha256") or not a.get("sources") or
+            any(a.get(k) != b.get(k) for k in ("caseSha256", "actual_seed", "sources", "cameraCalibration"))):
+        raise ValueError("Mismatched case, initial state, source or camera")
+    for row in (a, b):
+        if type(row.get("limit")) is not int or row["limit"] <= 0 or row["limit"] != a["limit"]:
+            raise ValueError("Missing or inconsistent action budget")
+        if "actual_seed" not in row or (type(row["actual_seed"]) is not int and
+                                        not (row.get("g") == "libero" and row["actual_seed"] is None)):
+            raise ValueError("Missing or invalid initial state")
+        if row.get("protocol_ok") is not True:
+            raise ValueError("Unverified trial protocol. Preserve the result and do not score the pair.")
+    task = a.get("instructionSha256")
+    if not isinstance(task, str) or not re.fullmatch("[0-9a-f]{64}", task) or task != b.get("instructionSha256"):
+        raise ValueError("Operator tasks differ or one is unverified. Do not score the pair.")
+
+
+def memory_spec():
+    """Allow legacy controllers to run without installing the optional package."""
+    if os.getenv("RSI_WORLD_ICL", "off") == "off":
+        return "off"
+    from steward_rsi.evolution import memory_spec as pinned_memory
+    return pinned_memory()
+
+
+def control_votes():
+    value = os.getenv("RSI_CONTROL_VOTES", "1")
+    if value not in ("1", "3"):
+        raise ValueError("RSI_CONTROL_VOTES must be 1 or 3")
+    return int(value)
+
+
+def majority(start, rows):
+    """Select a real episode in fixed slot order. Never synthesize a trajectory."""
+    if len(rows) != 3 or len({r["tag"] for r in rows}) != 3:
+        raise ValueError("Require three independent controls")
+    for row in rows:
+        compare(rows[0], row)
+        if row.get("promptSha256") != rows[0].get("promptSha256"):
+            raise ValueError("Control prompts differ")
+    passed = sum(row["success"] for row in rows) >= 2
+    selected = next(row for row in rows if row["success"] == passed)
+    receipt = dict(selected=selected["tag"], votes=[
+        dict(tag=r["tag"], success=r["success"], sources=r["sources"], policy=r["policySha256"])
+        for r in rows])
+    path = STATE / "control-votes" / (start + ".json")
+    if path.exists():
+        if load(path) != receipt:
+            raise ValueError("Frozen control votes changed")
+    else:
+        save(path, receipt)
+    return selected
 
 
 def collect(n, versions, targets, label, private=False, repeat=False, early=False):
     if early and (set(versions) != {'base'} or private or repeat):
         raise ValueError('Only public baseline discovery can stream')
+    votes = 1 if private else control_votes()
+    memory = memory_spec()
     source = controls_private() if private else catalog
     required = list(dict.fromkeys(targets))
     assert all(k in source for k in required)
+    templates = {}
+    for rev, payload in versions.items():
+        if "robot" in payload:
+            from research_policy import explorer_text
+            templates[rev] = hashlib.sha256(explorer_text(payload).encode()).hexdigest()
     previous = None
     stalled = {}
     while True:
         snap = latest()
+        for worker in snap.values():
+            if worker.get("world_icl", "off") != memory:
+                raise ValueError("Controller and worker World-ICL libraries differ")
         done = index(snap)
         pending = {t for s in snap.values() for t in s["pending"]}
         waiting = set()
@@ -93,11 +153,21 @@ def collect(n, versions, targets, label, private=False, repeat=False, early=Fals
         for rev, p in versions.items():
             for k in required:
                 start = basename(rev, k, private, repeat)
-                for suffix in ("", "-try2", "-try3"):
+                needed = votes if rev == "base" and not repeat else 1
+                attempts = ("", "-try2", "-try3")
+                if needed == 3:
+                    attempts += ("-repeat", "-repeat-try2", "-repeat-try3")
+                valid, outstanding = [], 0
+                for suffix in attempts:
+                    if len(valid) + outstanding == needed:
+                        break
                     t = start + suffix
                     r = done.get(t)
                     if r and r["state"] == "finished":
                         assert r["policy_revision"] == rev and r["policySha256"] == policysha(p)
+                        if rev in templates and (r.get("templateSha256") != templates[rev]
+                                or not re.fullmatch("[a-f0-9]{64}", r.get("promptSha256") or "")):
+                            raise ValueError("Missing or stale Explorer launch evidence")
                         if "core" in p:
                             from core96 import counters
                             counts = counters(r.get("native_core"))
@@ -109,11 +179,17 @@ def collect(n, versions, targets, label, private=False, repeat=False, early=Fals
                             or r.get("official_success") is not r["success"]
                         ):
                             raise ValueError("A measured pair requires a matching independent port score")
-                        results[rev][k] = r
-                        break
+                        compare(r, r)  # Also applies to streamed controls before the first paired comparison.
+                        if memory != "off" and not re.fullmatch("[a-f0-9]{64}", r.get("promptSha256") or ""):
+                            raise ValueError("Missing memory launch evidence")
+                        if r.get("world_icl", "off") != memory:
+                            raise ValueError("Stale trial memory")
+                        valid.append(r)
+                        continue
                     if t in pending or (r and r["alive"]):
                         waiting.add(host(k))
-                        break
+                        outstanding += 1
+                        continue
                     if r and r["invalid"]:
                         continue
                     if r:
@@ -122,8 +198,10 @@ def collect(n, versions, targets, label, private=False, repeat=False, early=Fals
                     if k not in panel:
                         job["case"] = onlycase(source[k])
                     batch[host(k), rev].append(job)
-                    break
-                else:
+                    outstanding += 1
+                if len(valid) == needed:
+                    results[rev][k] = valid[0] if needed == 1 else majority(start, valid)
+                elif len(valid) + outstanding < needed:
                     raise RuntimeError("infrastructure retry limit for " + start)
         count = sum(map(len, results.values()))
         total = len(versions) * len(required)
@@ -139,8 +217,13 @@ def collect(n, versions, targets, label, private=False, repeat=False, early=Fals
                 policy=files(versions[rev]),
                 baseSha256=policysha(base),
             )
-        if early and {r['success'] for r in results['base'].values()} == {True,False}:
-            return results
+        if early and votes == 1:
+            # The first research draw may need two fallback failures in
+            # addition to its two regular failures. Exhausted panels still
+            # finish below, even when one class has fewer cases than requested.
+            outcomes = [r["success"] for r in results["base"].values()]
+            if any(outcomes) and outcomes.count(False) >= (4 if "robot" in base else 1):
+                return results
         if count == total:
             for k in required:
                 for v in results.values():
@@ -172,9 +255,15 @@ def summarize(rows):
     for k, r in rows.items():
         x = data[r["tag"]]
         assert x["state"] == "finished" and x["success"] == r["success"]
-        x["instruction"] = catalog[k]["instruction"]
+        x["catalog_description"] = catalog[k]["instruction"]
+        if (not r.get("instructionSha256") or r["instructionSha256"] != x.get("instructionSha256")
+                or r["instructionSha256"] != instruction_hash(x.get("instruction")) or x.get("protocol_ok") is not True):
+            raise ValueError("Public operator task cannot be verified against the recorded port and prompt")
         if "source_hits" in r:
             x["source_hits"] = r["source_hits"]
+        for field in ("promptSha256", "templateSha256"):
+            if r.get(field):
+                x[field] = r[field]
     return data
 
 

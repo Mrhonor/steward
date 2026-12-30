@@ -10,7 +10,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from promotion96 import RULESET, pilot_stage, reassess
+from promotion96 import pilot_stage, promotion_rules, reassess
 
 
 def _load(path):
@@ -91,6 +91,15 @@ def _audit_round(folder, n, pairs):
         repeat_count = len(repeats)
 
     stage = pilot_stage(change, replicated, unexposed=skipped)
+    repair = False
+    if decision.get("repair", {}).get("passed") is True:
+        from correctness96 import approved, audit as audit_correction
+        certificate = audit_correction(folder, n)
+        if not pilot.exists() or "recheck" not in data or certificate != decision["repair"]:
+            raise ValueError(f"{prefix}: missing or mismatched repair evidence")
+        repair = approved(certificate, certificate["candidate"], _load(folder / f"{prefix}-verdict.json"), review)
+        if repair:
+            stage = "candidate"
     return {
         "round": n,
         "pairs": len(pairs),
@@ -100,7 +109,8 @@ def _audit_round(folder, n, pairs):
         "counterexamples": {k: checks[k] for k in ("pass", "fail", "unknown")},
         "stage": stage,
         "has_replicated_gain": bool(stable),
-        "eligible_for_expansion": stage == "candidate" and bool(stable),
+        "eligible_for_expansion": stage == "candidate" and (bool(stable) or repair),
+        **({"expansion_route": "correctness"} if repair else {}),
     }
 
 
@@ -114,7 +124,7 @@ def audit(folder):
             raise ValueError(f"Round mismatch between pairs.csv and {suffix} records")
     return {
         "scope": "archived_pilots_only",
-        "ruleset": RULESET,
+        "ruleset": promotion_rules(_load(folder / "protocol.json") if (folder / "protocol.json").exists() else {}),
         "rounds": [_audit_round(folder, n, pairs[n]) for n in sorted(pairs)],
     }
 

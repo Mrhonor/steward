@@ -30,7 +30,9 @@ bash sam/serve.sh stop 0
 
 The [launcher](trial.py) takes a benchmark, split index, physical device, first port and unique tag. Each episode has its own directory, a 1,800-second model budget and a physical step limit.
 
-## Run a three-role RSI campaign
+## Run Universal RSI
+
+Use the [Universal RSI CLI](../../rsi/README.md) to start a campaign, select a baseline, replay public cells and report results. This directory contains its three-role runtime. The original controller scripts remain available for existing configurations.
 
 Explorer runs tasks and writes online Python. Evolver studies failures and proposes changes. Verifier checks whether each change addresses the cause and transfers to other tasks. The [controller](campaign96.py) compares candidates against a fixed baseline and checks the evidence before promotion.
 

@@ -102,11 +102,14 @@ class TestChild(unittest.TestCase):
 
         def stop(s):
             observed.append(json.loads(self.state.read_bytes()))
+            broker.return_value.assert_not_called()
             (self.root / "stop").touch()
 
         with patch.object(child, "time", SimpleNamespace(sleep=stop)):
             self.assertEqual(child.main(self.trace), 0, self.state.read_text())
         broker.assert_called_once_with(str(self.root / "cells"))
+        broker.return_value.assert_called_once_with()
+        self.assertEqual(json.loads((self.root / "shutdown-phase.json").read_bytes()), {"phase":"published"})
         rt.start.assert_called_once()
         api.stop.assert_called_once()
         self.assertEqual({args[0][2] for args in proxy.call_args_list}, {"robot", "sam", "point", "ego"})

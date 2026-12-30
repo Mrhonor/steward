@@ -81,16 +81,18 @@ class OriginalReplay(unittest.TestCase):
         self.assertEqual(image_id, IMAGE[0])
         self.assertEqual({p.name for p in inputs.iterdir()}, {"data", "program.py"})
         self.packets = {}
+        self.packet_keys = {}
         for f in (inputs / "data").iterdir():
             with np.load(f, allow_pickle=False) as packet:
                 self.packets[f.name] = int(packet["depth_mm"][0, 0])
+                self.packet_keys[f.name] = set(packet.files)
         if self.failure:
             return 1, "", self.failure
         return 0, json.dumps(dict(result=self.result)), ""
 
-    def replay(self, *frames, probe=""):
+    def replay(self, *frames, probe="", omit=""):
         (self.bundle / "index.json").write_bytes(json.dumps(dict(cells=self.cells)).encode())
-        q = dict(tag=self.tag, frames=list(frames), probe=probe)
+        q = dict(tag=self.tag, frames=list(frames), probe=probe, omit=omit)
         with patch.object(research_replay, "diagnose") as cpu:
             research_replay.replay(self.root, SOURCE, q)
         self.assertTrue(cpu.call_args.kwargs["replay"])
@@ -101,6 +103,24 @@ class OriginalReplay(unittest.TestCase):
             runpy.run_path(str(script))
         self.assertLessEqual(len(stream.getvalue().encode()), 32768)
         return json.loads(stream.getvalue())
+
+    def test_field_ablation_keeps_original_inputs_and_result_separate(self):
+        reduced = self.folder / "f0.npz"
+        np.savez_compressed(reduced, depth_mm=np.array([[100]]), xyz_odom=np.zeros((1,1,3)))
+        raw = reduced.read_bytes()
+        reply = self.replay(1, omit="xyz_odom")
+        self.assertEqual(self.sent, [self.program, self.program])
+        self.assertEqual(reply["comparison"]["status"], "match")
+        self.assertEqual(reply["ablation"]["packets"], ["f0.npz"])
+        self.assertEqual(reply["ablation"]["comparison"]["status"], "match")
+        self.assertNotIn("xyz_odom", self.packet_keys["f0.npz"])
+        self.assertIn("robot_json", self.packet_keys["f1.npz"])
+        self.assertEqual(reduced.read_bytes(), raw)
+        self.assertEqual(self.replay(1, omit="native_objects_json")["ablation"]["status"], "absent")
+        self.assertEqual(len(self.sent), 3)
+        for frames, field in (((1,2), "xyz_odom"), ((1,), "depth_mm")):
+            with self.assertRaises(ValueError):
+                self.replay(*frames, omit=field)
 
     def test_source_bytes_and_packet_names_are_preserved(self):
         self.cells[0]["inputs"] = [1, 2]
@@ -172,6 +192,34 @@ class OriginalReplay(unittest.TestCase):
         reply = self.replay(1)
         self.assertIn("result_omitted", reply)
         self.assertEqual(reply["comparison"]["status"], "mismatch")
+
+    def test_filtered_fields_cannot_hide_numeric_drift(self):
+        # Public replays may retain position while dropping metadata from a track.
+        self.reference.write_bytes(json.dumps({"tracks": [
+            {"position": [0.5, 0.25, 1.0], "categories": {}, "prompts": ["discarded"]}
+        ]}).encode())
+        self.result = {"tracks": [{"position": [0.5, 0.25, 1.0]}]}
+        result = self.replay(1)["comparison"]
+        self.assertEqual(result["status"], "mismatch")
+        self.assertEqual(result["missing_keys"], 2)
+        self.assertEqual(result["extra_keys"], 0)
+        self.assertEqual(result["numbers"], 3)
+        self.assertEqual(result["max_abs_error"], 0)
+        self.assertNotIn("discarded", json.dumps(result))
+        self.result["tracks"][0].update(position=[0.55, 0.25, 1.0], added=True)
+        result = self.replay(1)["comparison"]
+        self.assertEqual(result["status"], "mismatch")
+        self.assertEqual(result["missing_keys"], 2)
+        self.assertEqual(result["extra_keys"], 1)
+        self.assertAlmostEqual(result["max_abs_error"], 0.05)
+
+    def test_different_length_sequences_do_not_invent_correspondences(self):
+        self.result = {"depth": [500], "added": 10}
+        result = self.replay(1)["comparison"]
+        self.assertEqual(result["status"], "mismatch")
+        self.assertEqual(result["numbers"], 0)
+        self.assertIsNone(result["max_abs_error"])
+        self.assertEqual(result["extra_keys"], 1)
 
     def test_bool_is_not_a_number_and_numeric_overflow_is_reported(self):
         self.result = True

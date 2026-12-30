@@ -22,6 +22,7 @@ _ROOT = Path("/work")
 _PY = re.compile(r"src/steward/ego/(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py")
 _SEG = "config/segmentation.toml"
 _CONSUMER = "src/steward/ego/segmenter.py"
+_EXECUTION = "src/steward/ego/lite_execution_policy.py"
 _counts = Counter()
 _lines = {}
 _lock = threading.Lock()
@@ -120,6 +121,9 @@ def build(source: Path, before: dict[str, str], after: dict[str, str]) -> dict:
                 if tag in {"replace", "insert"}:
                     changed.update(span for _, span in live[begin:end])
             entry = result.setdefault(name, {}).setdefault(method, {})
+            if name == _EXECUTION:
+                entry["reference"] = old
+                continue
             if changed:
                 entry["spans"] = [list(span) for span in sorted(changed)]
             elif prior:
@@ -157,6 +161,11 @@ def _record(key):
 
 def _tracer(config, root, *, capture=False):
     files = {str(root / name): (name, plans) for name, plans in config.items()}
+    reference = {}
+    if _EXECUTION in config:
+        from core96 import validate_execution_policy
+        for method, plan in config[_EXECUTION].items():
+            reference[method] = validate_execution_policy(plan["reference"])[method]
     cached = {}
     record = {}
     if capture:
@@ -185,6 +194,23 @@ def _tracer(config, root, *, capture=False):
         if not plan:
             return watch
         key = name + "@" + method
+        if name == _EXECUTION:
+            # A rule that evaluates to the old value is not a changed decision.
+            names, fn = reference[method]
+            def observe_return(frame, event, arg):
+                if watch:
+                    watch(frame, event, arg)
+                if event == "return" and type(arg) is bool:
+                    _record(key + "[evaluated]")
+                    try:
+                        old = fn(tuple(frame.f_locals[k] for k in names))
+                    except (ArithmeticError, KeyError, TypeError, ValueError):
+                        _record(key + "[uncomparable]")
+                        return None
+                    if type(old) is bool and old != arg:
+                        _record(key)
+                return observe_return
+            return observe_return
         if plan.get("usage"):
             _record(_SEG + "@Segmenter.segment[usage]")
         if plan.get("deletion"):
@@ -232,7 +258,7 @@ def hits():
 
 
 def coverage():
-    # Only used by the controller for retrospective removal tests. Missing
-    # evidence stays unknown, never guess whether a removed line was run.
+    # Controls support removal checks. Public candidates also keep line
+    # evidence for executed changes. Missing coverage remains unknown.
     data = {k: sorted(v.copy()) for k, v in _lines.items() if v}
     return data if len(json.dumps(data)) < 65000 else {}
