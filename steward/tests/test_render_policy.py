@@ -350,14 +350,12 @@ def test_robocasa_quality_mode_scopes_sampling_to_its_color_pass(monkeypatch):
 
 
 @pytest.mark.parametrize("group", [
-    "libero", "libero_plus", "libero_pro", "metaworld", "aloha", "robocasa", "molmospaces", "vlabench", "robotwin",
+    "libero", "libero_plus", "libero_pro", "metaworld", "aloha", "robocasa", "molmospaces", "vlabench",
 ])
 @pytest.mark.skipif(sys.platform != "linux", reason="OSMesa is a Linux backend")
-def test_nine_port_pipeline_selection(tmp_path, group):
-    icd = tmp_path / "icd.json"
-    icd.write_text('{"ICD":{"library_path":"libvulkan_lvp.so"}}')
+def test_mujoco_pipeline_selection(group):
     for request, pipeline in (("auto", "t5"), ("t5", "t5"), ("t4", "t4")):
-        env = dict(NPU_DEVICE="0", STEWARD_LAVAPIPE_ICD=str(icd))
+        env = dict(NPU_DEVICE="0")
         assert configure(group, request, env, ROOT) == "t4"
         assert env["STEWARD_RENDER_PIPELINE"] == pipeline
         assert env["STEWARD_RENDER_REQUESTED"] == request

@@ -152,16 +152,9 @@ class BaselineTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 baseline._check_renderer(group, "t4", mj)
 
-    def test_t5_requires_pipeline_and_independent_fused_captures(self):
-        rt = {"using_ascendc": True, "ascendc_captures": 3}
-        report = {"renderer": {"renderer": "t4", "runtime": rt}}
-        with self.assertRaisesRegex(ValueError, "pipeline"):
-            baseline._check_renderer("robotwin", "t5", report)
-        report["renderer"]["pipeline"] = "t5"
-        baseline._check_renderer("robotwin", "t5", report)
-        for key, value in (("using_ascendc", False), ("other_captures", 1), ("ascendc_captures", 0)):
-            with self.assertRaises(ValueError), patch.dict(rt, {key: value}):
-                baseline._check_renderer("robotwin", "t5", report)
+    def test_t5_requires_a_mujoco_pipeline(self):
+        with self.assertRaisesRegex(ValueError, "No T5"):
+            baseline._check_renderer("robotwin", "t5", {"renderer": {"renderer": "t4"}})
         runtime = {"mode": "t4", "captures": 2}
         report = {"renderer": "t4", "renderer_runtime": runtime}
         with self.assertRaisesRegex(ValueError, "pipeline"):

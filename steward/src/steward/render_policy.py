@@ -28,12 +28,12 @@ def configure(group: str, requested: str, env: dict[str, str], repo: Path) -> st
                 warnings.warn(f"{group}: no automatic NPU path, using native rendering", RuntimeWarning)
             mode = "native"
         elif card.isdecimal():
-            mode = "t4" if group == WORLD else "t5"
+            mode = "t5" if group in MUJOCO_PORTS else "t4"
             env["STEWARD_RENDER_FALLBACK"] = "cpu"
         else:
             warnings.warn(f"{group}: NPU rendering needs NPU_DEVICE, using native rendering", RuntimeWarning)
             mode = "native"
-    if mode == "t5" and group not in AUTO_PORTS:
+    if mode == "t5" and group not in MUJOCO_PORTS:
         raise ValueError(f"No T5 renderer for {group}")
     if mode in ("t2", "t3", "t4", "t5"):
         if not card.isdecimal():

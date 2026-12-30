@@ -32,6 +32,8 @@ _PORTS = {
 
 
 def _renderer(group, mode):
+    if mode == "t5" and group == "robotwin":
+        raise ValueError("No T5 renderer for robotwin")
     return {"native": "native", "t2": "npu_tex", "t3": "t3_pre93" if group == "robotwin" else "tex_lit",
             "t4": "t4", "t5": "t4"}[mode]
 
@@ -65,11 +67,9 @@ def _check_renderer(group, mode, report):
             raise ValueError("Missing RoboTwin renderer report")
         runtime = actual.get("runtime") or {}
         actual = actual.get("renderer")
-        if mode == "t5" and report["renderer"].get("pipeline") != "t5":
-            raise ValueError("Missing RoboTwin T5 pipeline evidence")
         if mode == "t3" and not runtime.get("t3_blob"):
             raise ValueError("Missing pre-fusion T3 source identifier")
-        if mode in ("t4", "t5") and (runtime.get("using_ascendc") is not True or runtime.get("other_captures")
+        if mode == "t4" and (runtime.get("using_ascendc") is not True or runtime.get("other_captures")
                              or runtime.get("ascendc_captures", 0) < 1):
             raise ValueError("Missing continuous T4 Ascend C capture evidence")
     elif mode != "native":

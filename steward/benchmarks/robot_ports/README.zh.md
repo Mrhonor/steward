@@ -24,9 +24,9 @@
 
 ## 运行方式
 
-直接启动端口脚本和 `planar_bridge.py` 时默认使用 `STEWARD_BENCH_RENDERER=auto`。分配单张 `NPU_DEVICE` 后，LIBERO（含 Plus 和 PRO）、RoboCasa、MetaWorld、ALOHA、VLABench、MolmoSpaces 和 RoboTwin 优先 T5。遇到可恢复的渲染错误时告警并切换到 CPU。其余基准在自动模式下使用原生渲染。在 RoboTwin、ManiSkill3 或使用 MuJoCo 公共工厂的端口进程中设置 `STEWARD_BENCH_RENDERER=t4` 可请求 Ascend C 融合 PBR。CALVIN、ManiSkill2 和 SimplerEnv 会拒绝 T4。[评测与自进化入口](../../npu/validation/T4-GL8.md)、三个八卡配置与 `launch_npu_8card.sh` 使用同一默认策略。显式指定版本时禁止自动切换到 CPU。RoboTwin 的 `t3` 固定使用 #93 前的着色器，`tex_lit` 沿用历史选择逻辑。
+直接启动端口脚本和 `planar_bridge.py` 时默认使用 `STEWARD_BENCH_RENDERER=auto`。分配单张 `NPU_DEVICE` 后，LIBERO（含 Plus 和 PRO）、RoboCasa、MetaWorld、ALOHA、VLABench 和 MolmoSpaces 优先 T5。RoboTwin 继续优先 T4。遇到可恢复的渲染错误时告警并切换到 CPU。其余基准在自动模式下使用原生渲染。在 RoboTwin、ManiSkill3 或使用 MuJoCo 公共工厂的端口进程中设置 `STEWARD_BENCH_RENDERER=t4` 可请求 Ascend C 融合 PBR。CALVIN、ManiSkill2 和 SimplerEnv 会拒绝 T4。[评测与自进化入口](../../npu/validation/T4-GL8.md)、三个八卡配置与 `launch_npu_8card.sh` 使用同一默认策略。显式指定版本时禁止自动切换到 CPU。RoboTwin 的 `t3` 固定使用 #93 前的着色器，`tex_lit` 沿用历史选择逻辑。
 
-显式 `STEWARD_BENCH_RENDERER=t5` 禁止自动回退。`STEWARD_RENDER_PIPELINE` 记录所选管线。T5 使用 T4 的 Ascend C 通信协议，并在 RoboTwin 上沿用 SAPIEN 3 渲染实现。显式 `t4` 保留旧版 MuJoCo 采样策略。
+显式 `STEWARD_BENCH_RENDERER=t5` 禁止自动回退。`STEWARD_RENDER_PIPELINE` 记录所选管线。T5 仅支持这八套 MuJoCo 基准，使用 T4 的 Ascend C 通信协议。显式 `t4` 保留旧版 MuJoCo 采样策略。
 
 T5 在 LIBERO-Plus 的原始传感器方向施加噪声，再转换回顶行在前的图像。VLABench 自动模式优先直接使用进程内的 MuJoCo 模型，显式设置的独立渲染选项仍然有效。较新的独立渲染进程可能拒绝原生模拟器接受的网格。固定 T4 并继承了 `LB_SIDE_PY` 时可设置 `STEWARD_RENDER_SIDECAR=0`。ALOHA 和 VLABench 通过 dm_control 回退，MolmoSpaces 通过自身相机注册表回退。检查 `renderer_runtime` 可识别部分使用 T4 的局次。
 
