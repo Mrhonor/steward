@@ -117,8 +117,8 @@ export function shaftInHand(hand, load) {
   const pinch = hand.pinch
   if (!point(pinch?.mapM) || !Number.isFinite(pinch.baseYaw)) return { status: 'unknown' }
   const radius = Math.max(load.belowM, (pinch.jawOpeningM ?? 0) / 2)
-  const candidates = hand.surfaceLandmarks?.regions?.filter(r => !r.clipped && r.ends?.length === 2 &&
-    point(r.centreM) && Math.hypot(...r.centreM.map((v, i) => v - pinch.mapM[i])) < radius) ?? []
+  const candidates = hand.objects?.filter(r => !r.clipped && r.ends?.length === 2 &&
+    point(r.centerM) && Math.hypot(...r.centerM.map((v, i) => v - pinch.mapM[i])) < radius) ?? []
   if (candidates.length !== 1) return { status: 'unknown', reason: 'No unique shaft at the pinch. Inspect the held part.' }
   const [tip, tail] = candidates[0].ends.map(e => ({ ...e, centre: e.capM ?? e.mapM })).sort((a, b) => a.centre[2] - b.centre[2])
   const low = tip.centre, high = tail.centre

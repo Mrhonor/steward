@@ -1,4 +1,4 @@
-"""Held-out visual reporting task and independent scoring for Doro comparisons."""
+"""Held-out visual reporting task and independent scoring for RSI comparisons."""
 
 import json
 import math
@@ -30,6 +30,11 @@ def prepare_report_task(root):
     author.save_scenario(scenario)
 
 
+def episode_outcome(row):
+    """Read the decision under the name used by the recorded controller generation."""
+    return row.get("rsiOutcome", row.get("doroOutcome")) or {}
+
+
 def score_report(row, world):
     """Compare the terminal answer with the protected object's World position."""
     if row["status"] not in {"passed", "incomplete", "violated"}:
@@ -39,7 +44,7 @@ def score_report(row, world):
     author = AuthoringService(world)
     scene = author.load_scene(author.load_scenario(REPORT_TASK)["scene"])
     reference = next(e["pose"]["value"]["p"][:2] for e in scene["entities"] if e["id"] == "w:test-marker")
-    outcome = row["doroOutcome"]
+    outcome = episode_outcome(row)
     try:
         point = json.loads(outcome["summary"])
     except ValueError:
@@ -57,7 +62,7 @@ def score_report(row, world):
 
 
 def feedback_json(text: str) -> dict | None:
-    """Read an archived Doro result. A retained preview cannot establish an action or measurement."""
+    """Read an archived RSI result. A retained preview cannot establish an action or measurement."""
     try:
         value = json.loads(text)
     except json.JSONDecodeError:
@@ -67,7 +72,7 @@ def feedback_json(text: str) -> dict | None:
             return None
         raise
     if not isinstance(value, dict):
-        raise ValueError("Doro tool feedback must be a JSON object")
+        raise ValueError("RSI tool feedback must be a JSON object")
     return value
 
 
@@ -280,7 +285,7 @@ def cross_body_verdict(before, after, bodies, seeds, limit):
         trials = {}
         for row in rows:
             key = (row.get("body"), row.get("seed"))
-            calls = row.get("doroOutcome", {}).get("modelCalls")
+            calls = episode_outcome(row).get("modelCalls")
             if key in trials or key not in expected:
                 raise ConfigError(f"duplicate or unexpected body and seed: {key}")
             if type(calls) is not int or not 1 <= calls <= limit:

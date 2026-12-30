@@ -52,6 +52,8 @@ class TestResearchWorkspace(unittest.TestCase):
             EGO + "python_worker.py",
             EGO + "lite_core_rules.py",
             EGO + "plus_bench_hooks.py",
+            EGO + "rsi_runtime.py",
+            EGO + "rsi_objects.py",
             "config/segmentation.toml",
         }
         for p in allowed - {SAM}:
@@ -61,6 +63,7 @@ class TestResearchWorkspace(unittest.TestCase):
             "src/steward/benchmark.py",
             "src/steward/assets/payload",
             EGO + "secret.py",
+            EGO + "doro_runtime.py",
             "experiments/agentic/verifier_only_v2.json",
             "experiments/agentic/trial.py",
             "config/perception-services.toml",
@@ -140,6 +143,7 @@ class TestResearchWorkspace(unittest.TestCase):
             JS,
             EGO + "server.py",
             EGO + "plugin_worker.py",
+            EGO + "rsi_objects.py",
             EGO + "lite_policy_core.py",
             EGO + "lite_core_rules.py",
             "experiments/agentic/campaign96.py",

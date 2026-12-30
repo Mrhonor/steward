@@ -1,4 +1,4 @@
-"""Compare a baseline Doro policy with one verifier revision on matching seeds."""
+"""Compare a baseline RSI policy with one verifier revision on matching seeds."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import time
 
 from .config import ConfigError, Secret, provider_config
 from .providers import make
-from .doro_evaluation import cross_body_verdict, feedback_json, goal_groups, toy_efficiency, toy_evidence, trajectory_metrics
+from .evaluation import episode_outcome, cross_body_verdict, feedback_json, goal_groups, toy_efficiency, toy_evidence, trajectory_metrics
 
 
 EXPERIENCE_SCOPE = (
@@ -51,37 +51,42 @@ CROSS_BODY_SCOPE = (
 )
 
 
-def register_doro_round(subparsers) -> None:
-    """Add a Phase 1 prompt comparison independent of the toy assembly experiment."""
-    parser = subparsers.add_parser("doro-round", help="evaluate, revise and replay a Doro policy")
-    parser.add_argument("--scenario", default="test-size-select")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[17])
+def round_options(parser):
+    """A scenario selects a matched policy comparison within the round command."""
+    parser.add_argument("--scenario", help="evaluate, revise and replay a policy in this scenario")
+    parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--bodies", nargs="+", help="compare one shared v9 candidate on two or more bodies")
-    parser.add_argument("--max-model-calls", type=int, help="per-episode model call budget")
-    parser.add_argument("--policy", type=Path, help="starting policy; defaults to the shipped Doro brief")
+    parser.add_argument("--max-model-calls", type=int, help="per-episode RSI model call budget (default 100)")
+    parser.add_argument("--policy", type=Path, help="starting policy; defaults to the shipped RSI brief")
     parser.add_argument("--experience", type=Path, help="initial cross-task experience from the verifier")
-    parser.add_argument("--harness", type=Path, help="installed Doro DSH home")
+    parser.add_argument("--harness", type=Path, help="installed RSI DSH home")
     parser.add_argument("--output", type=Path, help="parent directory for unique round directories")
-    parser.add_argument("--timeout-s", type=float, default=900, help="wall-clock budget per episode")
-    parser.set_defaults(fn=run_round)
-    review = subparsers.add_parser("doro-review", help="derive candidate Experience from archived World verdicts and Memory")
-    review.add_argument("episodes", type=Path, nargs="+", help="console verdict or scored batch episode JSON")
+    parser.add_argument("--timeout-s", type=float, help="wall-clock budget per episode")
+
+
+def review_options(review):
+    """Accept either a score directory or recorded episode verdicts."""
+
+    review.add_argument("episodes", type=Path, nargs="+", help="one score directory or one or more episode JSON files")
     source = review.add_mutually_exclusive_group()
     source.add_argument("--experience", type=Path, help="previous Experience to revise")
-    source.add_argument("--publish-home", type=Path, help="revise and publish the shared Experience in this Doro home")
-    review.add_argument("--harness", type=Path, help="Doro home for candidate iterations (default: var/dsh/doro-bot)")
+    source.add_argument("--publish-home", type=Path, help="revise and publish the shared Experience in this RSI home")
+    review.add_argument("--harness", type=Path, help="RSI home for candidate iterations (default: var/dsh/rsi)")
     review.add_argument("--output", type=Path, help="parent of the new candidate directory")
-    review.set_defaults(fn=review_experience)
-    compare = subparsers.add_parser("doro-compare", help="compare frozen Harness and Experience versions on matched tasks")
+
+
+def register_comparison(subparsers):
+    """Compare the two installations without modifying either profile."""
+    compare = subparsers.add_parser("compare", help="compare frozen Harness and Experience versions on matched tasks")
     compare.add_argument("--baseline-steward", type=Path, required=True, help="separate baseline steward/ installation")
     compare.add_argument("--candidate-steward", type=Path, help="candidate steward/ installation, defaults to current")
     compare.add_argument("--experience", type=Path, required=True, help="Verifier-authored candidate lessons")
     compare.add_argument("--baseline-experience", type=Path, help="original lessons, defaults to empty")
     compare.add_argument("--policy", type=Path, help="one fixed policy for all four groups")
-    compare.add_argument("--model", required=True, help="one Doro model for all episodes")
+    compare.add_argument("--model", required=True, help="one RSI model for all episodes")
     compare.add_argument("--scenarios", nargs="+", default=["test-size-select", "test-protected-glass", "report-blue-bowl"])
     compare.add_argument("--seeds", type=int, nargs="+", default=[17])
-    compare.add_argument("--max-model-calls", type=int, help="per-task Doro budget, defaults to the selected profile")
+    compare.add_argument("--max-model-calls", type=int, help="per-task RSI model call budget (default 100)")
     compare.add_argument("--timeout-s", type=float, default=900)
     compare.add_argument("--output", type=Path)
     compare.set_defaults(fn=run_comparison)
@@ -98,7 +103,12 @@ def _toy_feedback(value):
     for field in ("currentSkill", "dropped", "timing", "phaseTiming", "log", "scope", "perception",
                   "observationAccounting", "predictedTcpInBase"):
         value.pop(field, None)
-    if "objects" in value:
+    if "objects" in value and ("camera" in value or "views" in value):
+        objects = value.pop("objects")
+        value["visibleCategories"] = [o["category"] for o in objects]
+        value["measuredFaces"] = [{k: obj[k] for k in ("id", "regionIndex", "sizeM", "clipped", "rimPair")
+                                   if k in obj} for obj in objects if obj.get("rimPair")]
+    elif "objects" in value:
         value["observedTracks"] = {o["id"]: [o.get("category"), o.get("on")] for o in value.pop("objects")
                                    if o.get("observedAt") == value.get("cameraSnapshot", {}).get("t") and "id" in o}
     if "visible" in value:
@@ -111,7 +121,7 @@ def _toy_feedback(value):
 
 def _verifier_evidence(row: dict, directory: Path | None = None) -> dict:
     """Read the agent's decisions and tool feedback alongside the independent World checks."""
-    outcome = row["doroOutcome"]
+    outcome = episode_outcome(row)
     with Path(outcome["memoryFile"]).open(encoding="utf-8") as stream:
         trajectory = []
         capabilities = None
@@ -207,19 +217,24 @@ def _episode(directory, policy, home, scenario, seed, timeout, *, environment=No
     if prepare_world is not None:
         prepare_world(directory / "world")
     local_home = directory / "harness"
-    _copy_harness(home, local_home, "doro")
+    legacy = not (home / "profiles/rsi/package.json").is_file() and (home / "profiles/doro/package.json").is_file()
+    _copy_harness(home, local_home, "doro" if legacy else "rsi")
     report = directory / "episode.json"
     command = [sys.executable, "-m", "steward.cli", "--root", str(directory / "world"), "up",
-               "--controller", "doro-bot", "--doro-harness", str(local_home), "--doro-policy", str(policy),
-               "--doro-experience", str(policy.with_suffix(".experience.txt")),
-               "--scenario", scenario, "--seed", str(seed), "--phase", "phase1",
+               "--controller", "rsi", "--rsi-harness", str(local_home), "--rsi-policy", str(policy),
+               "--rsi-experience", str(policy.with_suffix(".experience.txt")),
+               "--scenario", scenario, "--seed", str(seed),
                "--wca-port", "0", "--robot-port", "0", "--api-port", "0", "--world-harness", "",
                "--no-pause-on-perception-fault", "--batch-report", str(report), "--turn-budget-s", str(timeout)]
     if body is not None:
         command.extend(["--body", body])
     if limit is not None:
-        command.extend(["--doro-max-model-calls", str(limit)])
+        command.extend(["--rsi-max-model-calls", str(limit)])
     env = os.environ.copy() | (environment or {})
+    if legacy:
+        command[command.index("--controller") + 1] = "doro-bot"
+        command = [arg.replace("--rsi-", "--doro-", 1) if arg.startswith("--rsi-") else arg for arg in command]
+        env.update({"DORO_" + key[4:]: value for key, value in env.items() if key.startswith("RSI_")})
     bypass = ",".join(filter(None, (env.get("no_proxy") or env.get("NO_PROXY"), "localhost", "127.0.0.1")))
     env.update(NO_PROXY=bypass, no_proxy=bypass)
     with (directory / "run.log").open("wb") as log:
@@ -244,11 +259,11 @@ def _episode(directory, policy, home, scenario, seed, timeout, *, environment=No
 
 
 def _verifier(steward_dir):
-    from steward.doro import DEEPSEEK_MODELS, DEFAULT_MODEL, GEMINI_MODELS, api_key_env
-    from steward.world.chat import load_env_file
+    from steward.rsi import DEEPSEEK_MODELS, DEFAULT_MODEL, GEMINI_MODELS, api_key_env
+    from steward.world.chat import robot_settings
 
-    env = load_env_file(steward_dir / ".env") | os.environ
-    model = env.get("DORO_MODEL") or DEFAULT_MODEL
+    env = robot_settings(steward_dir / ".env")
+    model = env.get("RSI_MODEL") or DEFAULT_MODEL
     key_env = api_key_env(model, env)
     key = env.get(key_env)
     if not key:
@@ -259,9 +274,9 @@ def _verifier(steward_dir):
         base = (env.get("DEEPSEEK_BASE_URL") or "https://api.deepseek.com/anthropic").rstrip("/").removesuffix("/v1")
     elif model in GEMINI_MODELS:
         # The text-only verifier uses Google's Chat Completions compatibility endpoint.
-        base = (env.get("DORO_GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/") + "/openai"
+        base = (env.get("RSI_GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/") + "/openai"
     else:
-        base = env.get("DORO_OPENAI_BASE_URL") or "https://api.openai.com/v1"
+        base = env.get("RSI_OPENAI_BASE_URL") or "https://api.openai.com/v1"
     advisor = make(provider_config({protocol: {"model": model, "base_url": base, "api_key_env": key_env, "effort": ""}}, protocol),
                    Secret(key))
     return model, advisor
@@ -270,9 +285,9 @@ def _verifier(steward_dir):
 def review_experience(args):
     """Keep the prior experience and emit a separate candidate derived from scored episodes."""
     from steward.cli import STEWARD_DIR
-    from steward.doro import experience_options, publish_experience, register_candidate, task_outcome
+    from steward.rsi import experience_options, publish_experience, register_candidate, task_outcome
 
-    home = args.publish_home or args.harness or STEWARD_DIR / "var/dsh/doro-bot"
+    home = args.publish_home or args.harness or STEWARD_DIR / "var/dsh/rsi"
     options = experience_options(home)
     previous_publication = max((src.revision or 0 for src in options.values()), default=0)
     prior_path = args.experience or options["default"].path
@@ -280,9 +295,9 @@ def review_experience(args):
     episodes = []
     for path in args.episodes:
         row = json.loads(path.read_text(encoding="utf-8"))
-        if row.get("controller") != "doro-bot" or not row.get("goal") or row.get("status") not in ("passed", "incomplete", "violated"):
-            raise ConfigError(f"{path}: expected a scored Doro episode")
-        outcome = row.get("doroOutcome") or {}
+        if row.get("controller") not in ("rsi", "doro-bot") or not row.get("goal") or row.get("status") not in ("passed", "incomplete", "violated"):
+            raise ConfigError(f"{path}: expected a scored RSI episode")
+        outcome = episode_outcome(row)
         try:
             matched = bool(outcome.get("memoryFile")) and task_outcome(Path(outcome["memoryFile"])) == outcome
         except (ValueError, OSError) as error:
@@ -324,7 +339,8 @@ def review_experience(args):
 def run_round(args: argparse.Namespace) -> int:
     """Keep both policies, the independent World verdicts, and the complete comparison on disk."""
     from steward.cli import STEWARD_DIR
-    from steward.doro import DEFAULT_MAX_MODEL_CALLS, experience_options, read_policy, register_candidate
+    from steward.rsi import DEFAULT_MAX_MODEL_CALLS, experience_options, read_policy, register_candidate
+    from steward.phases import RSI_DEFAULT_PHASE
 
     bodies = getattr(args, "bodies", None)
     limit = getattr(args, "max_model_calls", None)
@@ -338,9 +354,9 @@ def run_round(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout_s) or args.timeout_s <= 0 or len(set(args.seeds)) != len(args.seeds):
         raise ConfigError("supply unique seeds and a positive finite timeout")
     model, advisor = _verifier(STEWARD_DIR)
-    home = (args.harness or STEWARD_DIR / "var/dsh/doro-bot").resolve()
-    if not (home / "profiles/doro/package.json").is_file():
-        raise ConfigError(f"Doro profile missing in {home}; run setup-dsh-profiles")
+    home = (args.harness or STEWARD_DIR / "var/dsh/rsi").resolve()
+    if not (home / "profiles/rsi/package.json").is_file():
+        raise ConfigError(f"RSI profile missing in {home}; run setup-dsh-profiles")
     try:
         policy = read_policy(args.policy)
         experience = (args.experience.read_text(encoding="utf-8") if args.experience
@@ -351,7 +367,7 @@ def run_round(args: argparse.Namespace) -> int:
     root = Path(tempfile.mkdtemp(dir=parent, prefix=time.strftime("%Y%m%d-%H%M%S-")))
     summary = root / "comparison.json"
     print(summary, flush=True)
-    data = {"controller": "doro-bot", "model": model, "phase": "phase1", "scenario": args.scenario,
+    data = {"controller": "rsi", "model": model, "phase": RSI_DEFAULT_PHASE, "scenario": args.scenario,
             "seeds": args.seeds, "versions": {}, "status": "running"}
     if bodies:
         data.update(bodies=bodies, harnessVersion="v9", objective="maximize_minimum_pass_rate")
@@ -374,7 +390,7 @@ def run_round(args: argparse.Namespace) -> int:
                 prefix = version
                 if bodies:
                     prefix += f"-body{index}"
-                    options.update(body=body, environment={"DORO_VERSION": "v9", "DORO_MODEL": model})
+                    options.update(body=body, environment={"RSI_VERSION": "v9", "RSI_MODEL": model})
                 for seed in args.seeds:
                     row = _episode(root / f"{prefix}-seed{seed}", path, home, args.scenario, seed, args.timeout_s, **options)
                     if bodies:
@@ -384,11 +400,11 @@ def run_round(args: argparse.Namespace) -> int:
                     if row["status"] not in ("passed", "incomplete", "violated"):
                         raise ConfigError(f"{prefix}, seed {seed}: {row['status']}; see {summary}")
                     if bodies:
-                        with Path(row["doroOutcome"]["memoryFile"]).open(encoding="utf-8") as stream:
+                        with Path(episode_outcome(row)["memoryFile"]).open(encoding="utf-8") as stream:
                             header = json.loads(stream.readline())
                         if (header.get("capabilities", {}).get("embodiment") != body
                                 or header.get("version") != "v9" or header.get("maxModelCalls") != limit):
-                            raise ConfigError(f"unexpected Doro body, version or budget in {prefix}, seed {seed}")
+                            raise ConfigError(f"unexpected RSI body, version or budget in {prefix}, seed {seed}")
             if version == "v0":
                 evidence = [_verifier_evidence(row) for row in rows]
                 if bodies:
@@ -435,9 +451,9 @@ def run_round(args: argparse.Namespace) -> int:
 
 
 def _harness_digest(checkout, bundle):
-    """Identify the Python controller, installed Doro tools and profile configuration used in a comparison."""
+    """Identify the Python controller, installed RSI tools and profile configuration used in a comparison."""
     digest = hashlib.sha256()
-    profile = checkout / "var/dsh/doro-bot/profiles/doro"
+    profile = bundle.parents[2]
     for label, root, files in (
         ("controller", checkout / "src", (checkout / "src/steward").rglob("*.py")),
         ("tools", bundle, (p for p in bundle.iterdir() if p.suffix in {".js", ".json", ".yml"})),
@@ -452,8 +468,8 @@ def _harness_digest(checkout, bundle):
 def run_comparison(args):
     """Cross two frozen Steward installations with two experience files on matched tasks."""
     from steward.cli import STEWARD_DIR
-    from steward.doro import DEFAULT_MAX_MODEL_CALLS, read_policy
-    from .doro_evaluation import REPORT_TASK, prepare_report_task, score_report
+    from steward.rsi import DEFAULT_MAX_MODEL_CALLS, read_policy
+    from .evaluation import REPORT_TASK, prepare_report_task, score_report
 
     limit = DEFAULT_MAX_MODEL_CALLS if args.max_model_calls is None else args.max_model_calls
     if (len(set(args.seeds)) != len(args.seeds) or len(set(args.scenarios)) != len(args.scenarios)
@@ -462,12 +478,18 @@ def run_comparison(args):
     old, new = args.baseline_steward.resolve(), (args.candidate_steward or STEWARD_DIR).resolve()
     if old == new:
         raise ConfigError("use separate frozen baseline and candidate installations")
+    bundles = []
     for checkout in (old, new):
-        if not (checkout / "src/steward/cli.py").is_file() or not (checkout / "var/dsh/doro-bot/profiles/doro/package.json").is_file():
-            raise ConfigError(f"expected Steward source and an installed Doro profile in {checkout}")
-    bundles = [checkout / "var/dsh/doro-bot/profiles/doro/node_modules/@steward/dsh-bundle-doro" for checkout in (old, new)]
+        directory = checkout / "var/dsh"
+        profile = directory / "rsi/profiles/rsi"
+        if not (profile / "package.json").is_file():
+            profile = directory / "doro-bot/profiles/doro"
+        bundle = profile / "node_modules/@steward/dsh-bundle-doro"
+        if not (checkout / "src/steward/cli.py").is_file() or not (profile / "package.json").is_file() or not bundle.is_dir():
+            raise ConfigError(f"expected Steward source and an installed native profile in {checkout}")
+        bundles.append(bundle)
     if bundles[0].resolve() == bundles[1].resolve():
-        raise ConfigError("the two profiles resolve the same Doro bundle; freeze separate installations")
+        raise ConfigError("the two profiles resolve the same RSI bundle; freeze separate installations")
     harnesses = {checkout: (bundle, _harness_digest(checkout, bundle)) for checkout, bundle in zip((old, new), bundles, strict=True)}
     root = Path(tempfile.mkdtemp(prefix="ablation-", dir=_output_parent(args.output, STEWARD_DIR)))
     path = root / "comparison.json"
@@ -493,9 +515,9 @@ def run_comparison(args):
                     raise ConfigError(f"invalid scenario name {scenario!r}")
                 for seed in args.seeds:
                     directory = root / f"{group}-{scenario}-{seed}"
-                    env = {"PYTHONPATH": str(checkout / "src"), "DORO_MODEL": args.model,
-                           "DORO_MAX_MODEL_CALLS": str(limit)}
-                    row = _episode(directory, policy_file, checkout / "var/dsh/doro-bot", scenario, seed,
+                    env = {"PYTHONPATH": str(checkout / "src"), "RSI_MODEL": args.model,
+                           "RSI_MAX_MODEL_CALLS": str(limit)}
+                    row = _episode(directory, policy_file, bundle.parents[4], scenario, seed,
                                    args.timeout_s, environment=env,
                                    prepare_world=prepare_report_task if scenario == REPORT_TASK else None)
                     if scenario == REPORT_TASK:
@@ -521,8 +543,8 @@ def evaluation_record(row, scenario, world):
     """Summarize independent goals and the strongest effect recorded in this task's Memory."""
     record = {k: row[k] for k in ("directory", "seed", "status", "error", "reportErrorM") if k in row}
     record["scenario"] = scenario
-    if row.get("doroOutcome"):
-        outcome = row["doroOutcome"]
+    if episode_outcome(row):
+        outcome = episode_outcome(row)
         with Path(outcome["memoryFile"]).open(encoding="utf-8") as stream:
             record.update(trajectory_metrics([json.loads(line) for line in stream]))
         definition = json.loads((world / "scenarios" / (scenario + ".json")).read_text(encoding="utf-8"))["goal"]
@@ -532,6 +554,6 @@ def evaluation_record(row, scenario, world):
 
 
 def _output_parent(output, steward_dir):
-    parent = (output or steward_dir / "var/doro-rounds").resolve()
+    parent = (output or steward_dir / "var/rsi-rounds").resolve()
     parent.mkdir(parents=True, exist_ok=True)
     return parent

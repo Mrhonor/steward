@@ -28,7 +28,7 @@ assembly_precision assembly_quick assembly_release_height assembly_session assem
 axial_release bodies box_placement classify cobot_arm
 cobot_mission cobot_runtime cobot_skills component_alignment component_measurement
 component_measurement_admission component_registration component_report current_entry
-decision_observation directed_orientation distance_localization doro_runtime driver_batch
+decision_observation directed_orientation distance_localization driver_batch
 driver_contact driver_pose driver_view edge_face edge_geometry edge_result edge_retention
 entry_layout estimator fasten fasten_accounting fasten_align fasten_completion fasten_delivery
 fasten_driver fasten_efficiency fasten_geometry fasten_identity fasten_landing fasten_lower
@@ -44,7 +44,7 @@ planar_tcp planner point_location pose_ekf postflip_destination precision_probe 
 preconditions preplace_relocalization prerelease_tip print_grid priors procedure_advice
 program_tracks recording_evidence reflection registered_alignment
 relative_entrance_servo release_conditions release_height release_observation release_plane
-released_object roles runtime seating_geometry segmenter selfmask session_faces
+released_object roles rsi_runtime runtime seating_geometry segmenter selfmask session_faces
 session_identity session_initial session_inventory session_observation skill_catalog skills
 slender_tool stationary_assembly stationary_entrance_layers
 stationary_reacquisition supply_pregrasp supply_reliability support_hole_edges support_holes
@@ -57,7 +57,7 @@ _INTERFACES = """
 __init__ action_budget base_command_ledger capabilities capability_usage
 collision_policy identity lite_core_rules lite_policy_core lite_execution lite_motion
 lite_port_motion plugin_boot plugin_worker plus_bench_hooks public python_worker
-receipt_log seat_safety server universal_hooks
+receipt_log rsi_objects seat_safety server universal_hooks
 providers/__init__ providers/geometric_masks providers/novelanything_client
 providers/nvs_client providers/slarm_client
 """.split()

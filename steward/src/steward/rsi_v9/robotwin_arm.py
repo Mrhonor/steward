@@ -1,4 +1,4 @@
-"""Fixed-base RoboTwin kinematics for Doro feedback, block previews and execution."""
+"""Fixed-base RoboTwin kinematics for RSI feedback, block previews and execution."""
 
 from functools import cache
 import xml.etree.ElementTree as xml
@@ -8,7 +8,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from steward.doro_v9 import ROBOTWIN
+from steward.rsi_v9 import ROBOTWIN
 from steward.embodiments import generated_profile
 
 

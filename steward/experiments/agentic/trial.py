@@ -148,7 +148,7 @@ def profile(d, gate):
     bundles = [
         "@deepseek-ai/dsh-base",
         "@deepseek-ai/dsh-headless",
-        "@steward/dsh-bundle-ego",
+        "@steward/dsh-bundle-doro",
         "@steward/dsh-bundle-rgbd-video-gen",
         "@steward/dsh-bundle-novelanything",
     ]

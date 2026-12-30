@@ -29,8 +29,14 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Unable to initialize the ego profile.' }
     }
     $egoPackages = Get-Content -LiteralPath $egoManifest -Raw | ConvertFrom-Json
-    if (-not $egoPackages.dependencies.'@steward/dsh-bundle-ego') {
-        & $dshLauncher plugin --profile ego add (Join-Path $stewardRoot 'dsh/packages/dsh-bundle-ego')
+    foreach ($package in @('@steward/dsh-bundle-ego', '@steward/dsh-bundle-rsi')) {
+        if ($egoPackages.dependencies.$package) {
+            & $dshLauncher plugin --profile ego remove $package
+            if ($LASTEXITCODE -ne 0) { throw "Unable to remove $package from ego." }
+        }
+    }
+    if (-not $egoPackages.dependencies.'@steward/dsh-bundle-doro') {
+        & $dshLauncher plugin --profile ego add (Join-Path $stewardRoot 'dsh/packages/dsh-bundle-doro')
         if ($LASTEXITCODE -ne 0) { throw 'Unable to install Ego tools.' }
     }
     & $dshLauncher plugin --profile ego add $novelBundle

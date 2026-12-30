@@ -1,4 +1,4 @@
-"""Doro's Phase 1 RGB-D snapshots at episode start and completed robot motions."""
+"""RSI's synchronized RGB-D snapshots at episode start and completed robot motions."""
 
 from __future__ import annotations
 
@@ -8,14 +8,16 @@ import threading
 from PIL import Image
 
 from steward.assembly_profile import enabled as assembly_enabled
+from steward.ego.rsi_objects import add_view
 from steward.ego.motion_errors import SkillFailed
 from steward.ego.perception import decimated, decode_rgbd
 from steward.ego.print_grid import read_grid
 from steward.ego.runtime import EgoRuntime
 from steward.ego.surface_landmarks import surface_landmarks
+from steward.math3d import pose_compose, pose_inverse
 
 
-class DoroEgoRuntime(EgoRuntime):
+class RSIEgoRuntime(EgoRuntime):
     """Keep live proprioception between camera snapshots shared by Observe and Plan."""
 
     surface_landmarks = staticmethod(surface_landmarks)
@@ -25,10 +27,12 @@ class DoroEgoRuntime(EgoRuntime):
         self.perception_mode = "rgbd"
         self._camera_lock = threading.Lock()
         self._snapshot = None
+        self._sensor_masks = None
         self._snapshot_id = 0
         self._capture_error = None
         self._observed = None
         self._print_reference = None
+        self.measure_in_base = False
         self.executor.capture_after_motion = self._after_motion
 
     def _poll_once(self, decision=None):
@@ -42,7 +46,8 @@ class DoroEgoRuntime(EgoRuntime):
                     self._restart()
                     self._snapshot = self._capture_error = None
                     self._print_reference = None
-            if self._snapshot is None and self._capture_error is None:
+            if (body.get("masks") != self._sensor_masks
+                    or (self._snapshot is None and self._capture_error is None)):
                 self._capture(body)
                 return
             with self._lock:
@@ -76,7 +81,10 @@ class DoroEgoRuntime(EgoRuntime):
                     raise SkillFailed("The scene changed. Inspect the hand and work surface again.")
             full = self._frame_at("entry_camera", body)
             if full["mask"] is None:
-                raise SkillFailed("Shaft alignment needs a masked entry camera view.")
+                if self.segmenter is None:
+                    raise SkillFailed("Shaft alignment needs a masked entry camera view or a configured segmenter.")
+                if not self._segment([(full, full)]):
+                    raise SkillFailed(f"Entry camera segmentation failed: {self.segmentation['lastError']}")
             # The mount is upstream of both wrist joints and its origin is relative to the pinch.
             mount = self.estimator.cameras["entry_camera"][1]["mount"]
             regions = self.surface_landmarks(full, mount)["regions"]
@@ -88,35 +96,53 @@ class DoroEgoRuntime(EgoRuntime):
             return {"stamp": body["stamp"], "centreFromPinchM": shaft["centreM"],
                     "towardWideInBase": shaft["restingAxis"]["towardWide"]}
 
-    def _capture(self, body=None, *, generation=None, requested=None):
+    def _capture(self, body=None, *, generation=None, requested=()):
         self._snapshot = self._observed = self._latest_frame = None
         try:
             if body is None:
                 body = self.link.sensors()
             if generation is not None and not self._same_episode(generation, body):
                 return
+            self._sensor_masks = body.get("masks")
             cameras = self._cameras(body)
-            if requested is not None and requested not in cameras:
-                if requested not in {c["id"] for c in body.get("cameras", [])}:
-                    raise ValueError(f"Camera {requested!r} is unavailable on this robot")
-                cameras.append(requested)
+            for name in requested:
+                if name not in cameras:
+                    if name not in {c["id"] for c in body.get("cameras", [])}:
+                        raise ValueError(f"Camera {name!r} is unavailable on this robot")
+                    cameras.append(name)
             regular, closeups = [], []
             for camera in cameras:
                 full = self._frame_at(camera, body)
-                frame = decimated(full, self._perception_rows(full), self.config.depth_join)
-                if frame["mask"] is None:
-                    raise RuntimeError(f"Doro requires Phase 1 instance masks for {camera}")
+                rows = self._perception_rows(full)
+                frame = decimated(full, rows, self.config.depth_join)
+                if self.capture_observation:
+                    frame["_stride"] = -(-full["depth"].shape[0] // rows)
                 # Keep close-up crops out of the room-scale tracker.
                 batch = closeups if self.estimator.cameras[camera][1].get("onDemand") else regular
                 batch.append((frame, full))
             if not regular and not closeups:
-                raise RuntimeError("Doro has no camera available")
+                raise RuntimeError("RSI has no camera available")
+            unmasked = [(frame, full) for frame, full in regular + closeups if frame["mask"] is None]
+            mode = "rgbd-segmenter" if unmasked else "rgbd"
+            if mode != self.perception_mode:
+                with self._lock:
+                    self.estimator.forget_objects()
+                    self.perception_mode = mode
+                    self.segmentation_preview.clear()
+                    self._keyframe.clear()
+            if unmasked and not self._segment(unmasked):
+                raise RuntimeError(f"RSI camera segmentation failed: {self.segmentation['lastError']}")
             pairs = self._fuse_camera_frames(body, regular)
             if pairs is None:
                 raise RuntimeError("Camera snapshot is older than the current Ego state")
             pairs += closeups
             self._latest_frame = pairs[0][1]
             poses = {f["camera"]: self.estimator.camera_pose(camera=f["camera"]) for f, _ in pairs}
+            if self.measure_in_base:
+                # Wrist mounts change on every motion. Use the encoders from this exposure.
+                to_base = pose_inverse(self.estimator.base_pose())
+                for frame, _ in pairs:
+                    frame["_mount_in_base"] = pose_compose(to_base, poses[frame["camera"]])
             if closeups and not self.selectable_arms:
                 self._pinch = {"mapM": self.estimator.gripper_position().round(5).tolist(),
                                "jawOpeningM": self.arm.geometry.jaw_opening,
@@ -130,6 +156,10 @@ class DoroEgoRuntime(EgoRuntime):
             raise
 
     def _after_motion(self, job):
+        if job.postcondition and job.postcondition.get("taskCompleted"):
+            # Expose the final control timestamp to waiters without another camera capture.
+            job.finished = job.postcondition.get("bodyFeedback", {}).get("stamp")
+            return
         # The skill owns the clock until this callback returns and waiters see its result.
         hold = f"skill/{job.id}"
         # A stop can wake the skill by releasing its clock hold.
@@ -167,7 +197,13 @@ class DoroEgoRuntime(EgoRuntime):
         return self._fresh_look_latest(target_id, track, poses[frames[0][0]["camera"]])
 
     def _observe_decision(self, reason, skill=None):
-        """Doro samples at Execute completion across runtime profiles."""
+        """RSI samples at Execute completion across runtime profiles."""
+
+    def _camera_objects(self, frame, full, pose=None):
+        """The snapshot owns its measurements until the next motion, refresh or episode."""
+        if "_objects" not in frame:
+            frame["_objects"] = super()._camera_objects(frame, full, pose)
+        return frame["_objects"]
 
     def observe(self):
         """Read the most recent synchronized frames, retrying a missing snapshot on request."""
@@ -178,10 +214,10 @@ class DoroEgoRuntime(EgoRuntime):
             if self._observed is not None:
                 return self._observed
             stamp, pairs, poses, _ = self._snapshot
-            result = {"t": stamp, "visible": []}
+            result = {"t": stamp, "objects": [], "views": {}}
             for frame, full in pairs:
                 camera = frame["camera"]
-                result["visible"].extend(self._visible_segments(frame, camera, poses[camera]))
+                add_view(result, camera, self._camera_objects(frame, full, poses[camera]), stamp)
                 if self.out_dir is not None:
                     self.out_dir.mkdir(parents=True, exist_ok=True)
                     path = self.out_dir / f"observe-{stamp:.2f}-{camera}.png"
@@ -204,7 +240,8 @@ class DoroEgoRuntime(EgoRuntime):
             if self._snapshot is None:
                 raise ValueError("No camera snapshot. Read sensors before matching the print.")
             stamp, pairs, poses, _ = self._snapshot
-            frames = [(full, poses[full["camera"]]) for _, full in pairs]
+            frames = [(full if full["mask"] is not None else frame, poses[frame["camera"]])
+                      for frame, full in pairs]
             result, self._print_reference = read_grid(frames, self._print_reference, side, width)
             return result | {"stamp": stamp}
 
@@ -213,32 +250,44 @@ class DoroEgoRuntime(EgoRuntime):
         return self.observe_camera(camera, refresh=True)
 
     def observe_camera(self, camera, *, refresh=False):
-        """Include the requested close-up in a synchronized batch, cached until motion or refresh."""
+        """Read one view of the shared snapshot."""
+        return self.observe_cameras([camera], refresh=refresh)["views"][0]
+
+    def observe_cameras(self, cameras, *, refresh=False):
+        """Resolve all views under one snapshot lock and refresh at most once, including close-ups."""
+        self._validate_cameras(cameras, refresh)
         with self._camera_lock:
             previous = self._snapshot
             configured = self.config.cameras
-            sensor = self.estimator.cameras.get(camera)
-            if not sensor or (configured is not None and camera not in configured):
-                raise ValueError(f"Camera {camera!r} is unavailable in this snapshot")
-            demand = sensor[1].get("onDemand") and (previous is None or camera not in previous[2])
+            demand = False
+            for camera in cameras:
+                sensor = self.estimator.cameras.get(camera)
+                if not sensor or (configured is not None and camera not in configured):
+                    raise ValueError(f"Camera {camera!r} is unavailable in this snapshot")
+                if sensor[1].get("onDemand") and (previous is None or camera not in previous[2]):
+                    demand = True
             if refresh or previous is None or demand:
                 with self._holding("input"):
-                    self._capture(requested=camera)
+                    self._capture(requested=cameras)
             stamp, pairs, poses, snapshot_id = self._snapshot
-            for frame, full in pairs:
-                if frame["camera"] == camera:
-                    sample = self._camera_observation(frame, full, poses[camera]) | {
-                        "snapshotId": snapshot_id, "surfaceLandmarks": self.surface_landmarks(full, poses[camera]),
-                    }
-                    if assembly_enabled() and camera == "head_camera":
-                        sample["baseYaw"] = self._snapshot_base_yaw
-                    if self.estimator.cameras[camera][1].get("onDemand") and not self.selectable_arms:
-                        sample["pinch"] = self._pinch
-                    if refresh or demand:
-                        same_episode = previous and previous[1][0][1]["header"].get("episode") == full["header"].get("episode")
-                        sample["elapsedSinceSnapshotS"] = stamp - previous[0] if same_episode else None
-                    return sample
-            raise ValueError(f"Camera {camera!r} is unavailable in this snapshot")
+            by_camera = {frame["camera"]: (frame, full) for frame, full in pairs}
+            views = []
+            for camera in cameras:
+                if camera not in by_camera:
+                    raise ValueError(f"Camera {camera!r} is unavailable in this snapshot")
+                frame, full = by_camera[camera]
+                sample = self._camera_observation(frame, full, poses[camera]) | {"snapshotId": snapshot_id}
+                if assembly_enabled() and camera == "head_camera":
+                    sample["baseYaw"] = self._snapshot_base_yaw
+                if self.estimator.cameras[camera][1].get("onDemand") and not self.selectable_arms:
+                    sample["pinch"] = self._pinch
+                if refresh or demand:
+                    same_episode = previous and previous[1][0][1]["header"].get("episode") == full["header"].get("episode")
+                    sample["elapsedSinceSnapshotS"] = stamp - previous[0] if same_episode else None
+                if self.capture_observation:
+                    sample["trajectoryCapture"] = self.capture_observation(sample, frame, full)
+                views.append(sample)
+            return {"views": views}
 
     def predict(self, skill, params):
         with self._camera_lock:

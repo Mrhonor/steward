@@ -1,4 +1,4 @@
-"""Doro v9 resources for the fixed-base RoboTwin ALOHA body."""
+"""RSI v9 resources for the fixed-base RoboTwin ALOHA body."""
 
 from pathlib import Path
 

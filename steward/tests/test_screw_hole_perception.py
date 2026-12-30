@@ -74,18 +74,15 @@ def test_prior_holes_appear_until_a_detection_reports_them():
 def test_observe_forwards_detection_screw_holes():
     sensors = {
         "stamp": 2.0,
+        "cameras": [{"id": "head_camera"}],
         "detections": [
             {"category": "car_wheel", "range": 0.6, "camera": "head_camera",
              "screwHoles": [{"id": "hub", "p": [0.0, 0.0, 0.008]}]},
             {"category": "table", "range": 1.2, "camera": "head_camera"},
         ],
     }
-    runtime = EgoRuntime.__new__(EgoRuntime)
-    runtime.link = _Link(lambda: sensors)
-    runtime.out_dir = None
-    runtime.perception_mode = "detections"
-    runtime._cameras = lambda _frame: ["head_camera"]
-    out = EgoRuntime.observe(runtime)
+    runtime = EgoRuntime(_Link(lambda: sensors), steward_bot().to_dict())
+    out = runtime.observe()
     wheel = next(v for v in out["visible"] if v["category"] == "car_wheel")
     assert wheel["screwHoles"] == [{"id": "hub", "p": [0.0, 0.0, 0.008]}]
     assert "screwHoles" not in next(v for v in out["visible"] if v["category"] == "table")
