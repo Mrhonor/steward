@@ -127,7 +127,7 @@ def _block(pixels):
     return block
 
 
-def _scene_for(model, option, *, t4=False):
+def _scene_for(model, option, *, t4=False, bindings=(), shininess=(), project_cubes=False):
     entry = _models.get(id(model))
     if entry is None or entry[0] is not model:
         if t4:
@@ -137,18 +137,19 @@ def _scene_for(model, option, *, t4=False):
     _, static_key, exports = entry
     mode = shading_mode() if t4 else None
     gl8 = t4 and gl8_enabled()
-    dynamic = (mode, gl8, scene_export.dynamic_signature(model, option, lighting=t4))
+    dynamic = (mode, gl8, bindings, shininess, project_cubes, scene_export.dynamic_signature(model, option, lighting=t4))
     export = exports.get(dynamic)
     if export is None:
         export = scene_export.export_model(model, option, static_key=static_key, gouraud=mode == "gouraud",
-                                           deferred=t4, gl8=gl8)
+                                           deferred=t4, gl8=gl8, bindings=bindings, shininess=shininess,
+                                           project_cubes=project_cubes)
         if t4:
             exports.clear()
         exports[dynamic] = export
     return export
 
 
-def _load_scene(worker, key, pack, texpack, entities, *, t4):
+def _load_scene(worker, key, pack, texpack, entities, *, t4, room_shadows=False, room_msaa4=False, shadow_limit=4096):
     """Called under _lock. Release the previous T4 geometry before uploading its replacement."""
     if key in _loaded:
         return None
@@ -159,12 +160,19 @@ def _load_scene(worker, key, pack, texpack, entities, *, t4):
         # The controller and the benchmark port can have different working directories.
         pack, texpack = Path(pack).resolve(), Path(texpack).resolve()
     reply = worker.request(dict(op="load", key=key, t4=t4, gl8=t4 and gl8_enabled(), shading=shading_mode() if t4 else None,
-                                pack=str(pack), texpack=str(texpack), entities=entities))
+                                pack=str(pack), texpack=str(texpack), entities=entities, room_shadows=room_shadows,
+                                room_msaa4=room_msaa4, shadow_limit=shadow_limit))
+    if shadow_limit != reply.get("shadow_limit", 4096):
+        raise RuntimeError("The T4 worker did not confirm the requested shadow resolution limit")
+    if room_msaa4 and not reply.get("room_msaa4"):
+        raise RuntimeError("The T4 worker does not support room MSAA4")
+    if room_shadows and not reply.get("room_shadows"):
+        raise RuntimeError("The T4 worker does not support room shadows")
     _loaded.add(key)
     return reply["timing"]
 
 
-def _require_t4(reply, *, depth_sites=False):
+def _require_t4(reply, *, depth_sites=False, sample=None):
     """Reject older workers that cannot confirm MuJoCo texture modulation."""
     if reply.get("using_ascendc") is not True or reply.get("mujoco_modulate") is not True:
         raise RuntimeError("T4 requires confirmed fused PBR with MuJoCo modulation. Rebuild the worker and operators.")
@@ -172,6 +180,8 @@ def _require_t4(reply, *, depth_sites=False):
         raise RuntimeError("T4 worker did not confirm the requested MuJoCo shading mode")
     if gl8_enabled() and reply["timing"].get("coverage") != "gl8":
         raise RuntimeError("T4 worker did not confirm GL8 coverage")
+    if reply["timing"].get("rgb_depth_sample") != sample:
+        raise RuntimeError("The T4 worker did not confirm the requested RGB-pass depth sample")
     if depth_sites and reply["timing"].get("depth_site_pass") is not True:
         raise RuntimeError("T4 worker did not confirm the MuJoCo depth site pass")
 
@@ -219,6 +229,16 @@ class TexNpuRenderer:
     def __init__(self, model, height=240, width=320, max_geom=10000, font_scale=None, *, t4=False):
         self._t4 = t4
         self._model = model
+        self.project_cubes = False
+        self.shadow_limit = 4096
+        self.legacy_uv_binding = False
+        self.resolve_shininess = False
+        self.supersample_rgb = False
+        self.msaa4 = False
+        self.camera_sampling = {}
+        self._samples = 0
+        self.adaptive_room = False
+        self.rgb_depth_sample = None
         self._height = int(height)
         self._width = int(width)
         self._scene = mujoco.MjvScene(model, maxgeom=max_geom)
@@ -227,6 +247,8 @@ class TexNpuRenderer:
         self._data = None
         self._option = self._scene_option
         self._buffers = None
+        self._rgb_misses = None
+        self._pending_ids = None
         self._handed_out = set()
         self._closed = False
         self.last_timing = None
@@ -249,11 +271,22 @@ class TexNpuRenderer:
 
     def update_scene(self, data, camera=-1, scene_option=None):
         _ORIGINAL.update_scene(self, data, camera, scene_option)
+        if self.camera_sampling:
+            name = camera
+            if isinstance(camera, (int, np.integer)) and camera >= 0:
+                name = self._model.cam(int(camera)).name
+            self._samples = self.camera_sampling.get(name, 0) if isinstance(name, str) else 0
+            if self._samples not in (0, 1, 2, 3, 4):
+                raise ValueError("Unsupported T4 color sample count")
+            self.supersample_rgb = self.msaa4 = self._samples > 1
         self._port_camera = None
         self._free_camera_headlight = False
+        self._room_shadows = False
         self._data = data
         self._option = scene_option or self._scene_option
         self._buffers = None
+        self._rgb_misses = None
+        self._pending_ids = None
 
     def update_from_pose(self, data, pose, scene_option=None):
         """Use a port camera in MuJoCo axes without modifying model cameras or simulation data."""
@@ -271,6 +304,7 @@ class TexNpuRenderer:
         focal = .5 * self._height / np.tan(np.deg2rad(fovy) / 2.)
         self._port_camera = (focal, focal, self._width / 2., self._height / 2.), transform
         self._free_camera_headlight = pose.get("free_camera_headlight", False)
+        self._room_shadows = pose.get("room_shadows", False)
         for eye in self.scene.camera:
             eye.pos = position
             eye.up = rotation[:, 1]
@@ -301,6 +335,10 @@ class TexNpuRenderer:
             if self._buffers is None:
                 self._buffers = self._render_all()
                 self._handed_out = set()
+            if self._mode == 2 and self._pending_ids is not None:
+                ids = self._geometry_ids(*self._pending_ids)
+                self._buffers = (*self._buffers[:2], ids)
+                self._pending_ids = None
             result = self._buffers[self._mode]
             if out is not None:
                 np.copyto(out, result)
@@ -312,17 +350,54 @@ class TexNpuRenderer:
             self._handed_out.add(self._mode)
             return result
 
+    def rgb_depth_misses(self):
+        """Return background pixels of the independent opaque depth sample before sky fill."""
+        if self._rgb_misses is None:
+            raise RuntimeError("Render RGB with an independent depth sample before reading misses")
+        return self._rgb_misses.copy()
+
+    def _geometry_ids(self, message, export, room_shadows):
+        """Render object IDs at the pixel center, including transparent objects and sites."""
+        worker = _get_worker(t4=True)
+        _load_scene(worker, message["key"], export.pack, export.texpack, len(export.ent_bodies),
+                    t4=True, room_shadows=room_shadows, shadow_limit=self.shadow_limit)
+        h, w = self._height, self._width
+        block = _block(h * w)
+        reply = worker.request(dict(message, supersample_rgb=False, msaa4=False, rgb_depth_sample=None, shm=block.name))
+        _require_t4(reply, depth_sites=message["site_poses"] is not None)
+        if reply["timing"].get("supersample_rgb"):
+            raise RuntimeError("T4 object IDs require the output resolution")
+        self.last_timing["segmentation_worker"] = reply["timing"]
+        return np.ndarray((h, w, 2), np.int32, block.buf, h * w * 7).copy()
+
     def _render_all(self):
         started = time.perf_counter()
         # Start CANN imports before CPU scene conversion on a standalone T4 launch.
         worker = _get_worker(t4=True) if self._t4 else None
         exporting = time.perf_counter()
-        export = _scene_for(self._model, self._option, t4=self._t4)
+        bindings = ()
+        if self._t4 and self.legacy_uv_binding:
+            bindings = scene_export.legacy_uv_bindings(self._model, self._scene)
+        shininess = scene_export.inherited_shininess(self._scene) if self.resolve_shininess else ()
+        export = _scene_for(self._model, self._option, t4=self._t4, bindings=bindings, shininess=shininess,
+                            project_cubes=self.project_cubes)
         exported = time.perf_counter()
         if worker is None:
             worker = _get_worker()
         key = "t4:" + export.key if self._t4 else export.key
-        load = _load_scene(worker, key, export.pack, export.texpack, len(export.ent_bodies), t4=self._t4)
+        room_shadows = self._t4 and self._room_shadows and shading_mode() == "gouraud"
+        if self.adaptive_room and (not room_shadows or self.msaa4 or self.rgb_depth_sample is not None):
+            raise ValueError("Adaptive RGB requires a T4 Gouraud room with center depth")
+        room_msaa4 = room_shadows and (self.msaa4 or self.adaptive_room) and self.rgb_depth_sample is None
+        if self.msaa4 and self.rgb_depth_sample is None and not (room_msaa4 or self._samples):
+            raise ValueError("Center-depth MSAA4 requires a T4 Gouraud room camera")
+        if room_shadows:
+            key = ("t4:room-msaa4:" if room_msaa4 else "t4:room:") + export.key
+        if self._t4 and self.shadow_limit != 4096:
+            key = f"t4:shadow-{self.shadow_limit}:" + key
+        load = _load_scene(worker, key, export.pack, export.texpack, len(export.ent_bodies),
+                           t4=self._t4, room_shadows=room_shadows, room_msaa4=room_msaa4,
+                           shadow_limit=self.shadow_limit if self._t4 else 4096)
         loaded = time.perf_counter()
         intrinsics, world_from_camera, near, far = scene_export.camera_from_scene(self._scene, self._width, self._height)
         if self._port_camera is not None:
@@ -334,20 +409,40 @@ class TexNpuRenderer:
             from .mujoco_sites import site_transforms
 
             site_poses = site_transforms(self._data, export.depth_sites)
-        reply = worker.request({"op": "render", "key": key,
-                                "site_poses": site_poses,
-                                "poses": scene_export.entity_poses(self._data, export.ent_bodies),
-                                "intrinsics": intrinsics, "world_from_camera": world_from_camera,
-                                "headlight_dir": _headlight_dir(self._free_camera_headlight),
-                                "near": near, "far": far, "width": self._width, "height": self._height,
-                                "cull": _cull(),
-                                "shm": block.name})
+        message = {"op": "render", "key": key,
+                   "adaptive_room": self.adaptive_room, "center_msaa": self._samples if self.msaa4 else 0,
+                   "supersample_rgb": self.supersample_rgb, "msaa4": self.msaa4,
+                   "site_poses": site_poses, "rgb_depth_sample": self.rgb_depth_sample,
+                   "poses": scene_export.entity_poses(self._data, export.ent_bodies),
+                   "intrinsics": intrinsics, "world_from_camera": world_from_camera,
+                   "headlight_dir": _headlight_dir(self._free_camera_headlight),
+                   "near": near, "far": far, "width": self._width, "height": self._height,
+                   "cull": _cull(),
+                   "shm": block.name}
+        reply = worker.request(message)
         if self._t4:
-            _require_t4(reply, depth_sites=site_poses is not None)
+            _require_t4(reply, depth_sites=site_poses is not None and self.rgb_depth_sample is None,
+                        sample=self.rgb_depth_sample)
+            if reply["timing"].get("supersample_rgb", False) != self.supersample_rgb:
+                raise RuntimeError("T4 worker did not confirm RGB supersampling")
+            if self._samples and reply["timing"].get("rgb_samples") != self._samples:
+                raise RuntimeError("T4 worker did not confirm the requested camera sample count")
+            if reply["timing"].get("adaptive_room", False) != self.adaptive_room:
+                raise RuntimeError("T4 worker did not confirm adaptive room sampling")
+            if reply["timing"].get("msaa4", False) != self.msaa4:
+                raise RuntimeError("T4 worker did not confirm the requested RGB sample positions")
         h, w = self._height, self._width
         rgb = np.ndarray((h, w, 3), np.uint8, block.buf, 0).copy()
         depth = np.ndarray((h, w), np.float32, block.buf, pixels * 3).copy()
-        seg = np.ndarray((h, w, 2), np.int32, block.buf, pixels * 7).copy()
+        # A shifted opaque depth sample cannot identify all visible MuJoCo objects.
+        # The request owns the pose arrays, even if the simulator advances before IDs are read.
+        if self._t4 and self.rgb_depth_sample is not None:
+            self._pending_ids = (message, export, room_shadows)
+            indices = np.ndarray((h, w, 2), np.int32, block.buf, pixels * 7)
+            self._rgb_misses = indices[..., 1] == -1
+            seg = None
+        else:
+            seg = np.ndarray((h, w, 2), np.int32, block.buf, pixels * 7).copy()
         done = time.perf_counter()
         self.last_timing = {"export_s": exported - exporting, "export_from_cache": export.from_cache,
                             "worker_start_s": exporting - started, "load_wait_s": loaded - exported,
@@ -358,11 +453,20 @@ class TexNpuRenderer:
         if recording:
             with (Path(recording).parent / "npu_tex_render_timing.jsonl").open("a") as f:
                 f.write(json.dumps(self.last_timing) + "\n")
+        if self._samples == 1:
+            # Mild four-neighbor reconstruction for fine edges at the native resolution.
+            center = rgb[1:-1, 1:-1].astype(np.uint16)
+            total = rgb[1:-1, :-2].astype(np.uint16) + rgb[1:-1, 2:]
+            total += rgb[:-2, 1:-1]
+            total += rgb[2:, 1:-1]
+            rgb[1:-1, 1:-1] = (28 * center + total + 16) >> 5
         return rgb, depth, seg
 
     def close(self):
         self._closed = True
         self._buffers = None
+        self._rgb_misses = None
+        self._pending_ids = None
 
     def __enter__(self):
         return self

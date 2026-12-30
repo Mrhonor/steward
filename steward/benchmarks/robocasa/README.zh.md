@@ -7,7 +7,7 @@
 | 端口接口 | 对应的基准功能 |
 |---|---|
 | `/identity` | 返回根据 RoboCasa 的 PandaOmron 生成的机体配置 `robocasa-panda-omron` |
-| `/sensors`、`/sensors/rgbd`、`/camera/rgb` | 使用官方相机 `robot0_agentview_left`、`robot0_agentview_right`、`robot0_eye_in_hand`。通过 `create_env(..., camera_depths=True)` 启用深度图，保留默认的 128×128 分辨率和 RGB 图像 |
+| `/sensors`、`/sensors/rgbd`、`/camera/rgb` | 使用官方相机 `robot0_agentview_left`、`robot0_agentview_right`、`robot0_eye_in_hand`。通过 `create_env(..., camera_depths=True)` 启用深度图，默认提供 640×480 的 RGB 和深度图，`create_env` 自身的默认尺寸为 128×128 |
 | `/sensors/kinematics` | 关节编码器读数，以及官方相机相对于配置中第一台相机 `robot0_agentview_left` 的位姿，使用 OpenCV 坐标轴 |
 | `/command` | 转换成 RoboCasa 的 12 维动作，包括 OSC 位姿增量、夹爪、底盘速度、躯干和底盘模式。每个控制周期执行一次 `env.step`，频率为 20 Hz。无法转换的指令返回 HTTP 400 |
 | `/clock/wait` | 按完整的 `env.step` 步进。到达 `get_task_horizon(task)` 规定的步数或首次成功时，按 `robocasa/utils/eval_utils.py` 的规则结束回合并返回 HTTP 409 |
@@ -17,7 +17,7 @@
 
 ## 回合
 
-部分 PandaOmron 任务在 `reset()` 中完成设施摆放后没有返回观测。此时端口从当前仿真状态刷新传感器以获取首帧，无需再次重置或执行动作。
+当 DrinkwareConsolidation 等任务完成重置却没有返回观测时，端口更新运动学并获取当前观测，仿真时钟保持不变。
 
 在 RSI v11 的所有 PandaOmron 基准任务中，首次判定成功后，`eval.json` 的 `steps`、`success_step` 和 `sim_t` 保留判定时的数值。端口保持夹爪指令，将机械臂和底盘的控制增量置零，继续仿真 0.25 至 2 秒。连续三个控制周期内，每个物体在每个周期的位移均不超过 1 毫米、转角均不超过 0.5 度时结束等待。此过程不调用模型，也不依赖具体任务的状态字段。达到时限仍有运动时，设置 `settling_complete=false` 并保留原判定。测量出错时终止导出。
 
@@ -53,7 +53,7 @@ MUJOCO_GL=egl python robocasa_port.py --task PickPlaceCounterToCabinet --split t
 | `STEWARD_EVAL_FD` | 未设置 | 评测管道，未设置时写入 `<out>/eval.json` |
 | `RC_FRAME_DT` | `0.25` | `<out>/frames` 中官方相机评测帧之间的仿真秒数，设为 `0` 关闭 |
 | `RC_STEP_COUNT` | `all` | `all` 和 RoboCasa 一样计入每次 `env.step`。`motion` 仅统计机器人受令运动的步数，排除模型思考期间的仿真步，此时结果标记为 `official_comparable: false` |
-| `RC_CAMERA_SIZE` | 未设置（128） | 传给 `create_env` 的方形图像边长，决定 `camera_widths`、`camera_heights`，同时写入记录 |
+| `RC_CAMERA_SIZE` | `640x480` | 传给 `create_env` 的图像尺寸，支持正方形边长 `N`、宽高 `WxH` 或 `0`（恢复 128×128）。端口记录 `camera_size` 和 `official_camera_size` |
 | `MUJOCO_GL` | `run_smoke.sh` 使用 `egl` | `egl` 用于 GPU，`osmesa` 用于 CPU 或 NPU 主机 |
 
 ## 渲染后端
@@ -69,3 +69,5 @@ MUJOCO_GL=egl python robocasa_port.py --task PickPlaceCounterToCabinet --split t
 ## 冒烟测试
 
 运行 `./run_smoke.sh` 启动端口，检查 `/identity`，读取每台官方相机的 RGB 和深度。脚本通过官方动作分别发送手臂、腕部俯仰和底盘指令并确认移动，空手闭合夹爪后检查 `holding` 为假，最后检查无法转换的指令返回 HTTP 400。安装方法见 `setup.md`。
+
+T5 在进程内使用 Gouraud 着色。RGB 使用四个旋转采样点，深度取 Mesa 从像素左上角起的第一个采样点 (0.375, 0.875)。未命中几何体的射线与天空圆柱求交。颜色通道中，透明表面和只影响深度的站点不写入深度。实例 ID 按需单独渲染，使用中心射线并包含站点。端口与工作进程应使用同一版本。显式 T4 保留原有相机采样策略。

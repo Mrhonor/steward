@@ -214,6 +214,40 @@ class DeferredCameras:
         return self._frames[cam]
 
 
+def t5_enabled():
+    """The wire protocol and fused shader are shared with T4."""
+    return os.getenv("STEWARD_RENDER_PIPELINE") == "t5"
+
+
+def _camera_sampling(port):
+    policy = getattr(type(port), "t4_camera_sampling", None)
+    return policy(port) if policy else {}
+
+
+def _record_capture(renderer, cam, width, height, worker):
+    """Count distinct camera settings, retaining evidence across changes and cache hits."""
+    info = renderer.info
+    info["captures"] += 1
+    if info["mode"] != "t4" or not isinstance(worker, dict) or worker.get("ascendc_batches", 0) < 1:
+        return
+    # The worker reply already passed _require_t4. Missing evidence leaves a gap in the total.
+    profile = {k: worker[k] for k in (
+        "operator", "status_checked", "shading", "coverage", "rgb_samples", "msaa4",
+        "adaptive_room", "rgb_depth_sample",
+    ) if k in worker}
+    if isinstance(profile.get("rgb_depth_sample"), tuple):
+        profile["rgb_depth_sample"] = list(profile["rgb_depth_sample"])
+    sampling = _camera_sampling(renderer.port) if t5_enabled() else {}
+    profile.update(camera=str(cam), width=int(width), height=int(height), camera_samples=sampling.get(cam, 1))
+    profiles = info.setdefault("camera_profiles", [])
+    for row in profiles:
+        if row == {**profile, "captures": row["captures"]}:
+            row["captures"] += 1
+            break
+    else:
+        profiles.append(dict(profile, captures=1))
+
+
 class InProcessMjCameras:
     """In-process wrapper around a ``mujoco.Renderer``-compatible class (such as ``TexNpuRenderer``)."""
 
@@ -221,6 +255,8 @@ class InProcessMjCameras:
         self.port = port
         self.renderer_cls = renderer_cls
         self.info = dict(mode=renderer_choice(), captures=0)
+        if self.info["mode"] == "t4":
+            self.info["pipeline"] = "t5" if t5_enabled() else "t4"
         self.renderers: dict[tuple[int, int], Any] = {}
         self.option = _make_mj_option(hide_groups=hide_groups, hide_sites=hide_sites)
 
@@ -228,7 +264,21 @@ class InProcessMjCameras:
         key = (int(width), int(height))
         r = self.renderers.get(key)
         if r is None:
-            r = self.renderers[key] = self.renderer_cls(self.port.m, height=key[1], width=key[0])
+            r = self.renderer_cls(self.port.m, height=key[1], width=key[0])
+            if self.info["mode"] == "t4" and t5_enabled():
+                if hasattr(type(self.port), "t4_shadow_limit"):
+                    r.shadow_limit = self.port.t4_shadow_limit
+                sampling = _camera_sampling(self.port)
+                if sampling:
+                    r.camera_sampling = sampling
+            configure = getattr(type(self.port), "configure_t4_camera", None)
+            if self.info["mode"] == "t4" and t5_enabled() and configure is not None:
+                try:
+                    configure(self.port, r)
+                except Exception:
+                    r.close()
+                    raise
+            self.renderers[key] = r
         if self.info["mode"] == "t4" and hasattr(self.port, "camera_pose"):
             r.update_from_pose(self.port.d, self.port.camera_pose(cam), scene_option=self.option)
         else:
@@ -237,7 +287,12 @@ class InProcessMjCameras:
         rgb = r.render()
         r.enable_depth_rendering()
         metres = r.render()
-        self.info["captures"] += 1
+        if self.info["mode"] == "t4" and t5_enabled():
+            adapt = getattr(self.port, "adapt_t4_depth", None)
+            if adapt is not None:
+                metres = adapt(r, metres)
+        timing = getattr(r, "last_timing", None)
+        _record_capture(self, cam, width, height, timing.get("worker") if isinstance(timing, dict) else None)
         r.disable_depth_rendering()
         return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
 
@@ -445,6 +500,8 @@ class SidecarCameras:
                 f"render sidecar model differs: {info} vs nq={port.m.nq} nmocap={port.m.nmocap}"
             )
         self.info = dict(info, captures=0)
+        if self.info["mode"] == "t4":
+            self.info["pipeline"] = "t5" if t5_enabled() else "t4"
         print("render sidecar:", json.dumps(info), flush=True)
 
     def _init_model(self, port, *, mode: str, hide_groups, hide_sites: bool) -> dict:
@@ -526,8 +583,16 @@ class SidecarCameras:
             }
             if cam_pose is not None:
                 req["cam_pose"] = cam_pose
+        if self.mode == "t4" and t5_enabled():
+            if hasattr(type(self.port), "t4_shadow_limit"):
+                req["shadow_limit"] = self.port.t4_shadow_limit
+            sampling = _camera_sampling(self.port)
+            if sampling:
+                req["camera_sampling"] = sampling
+        if self.mode == "t4" and t5_enabled() and getattr(type(self.port), "project_cubes", False):
+            req["project_cubes"] = True
         rep = self._call(req)
-        self.info["captures"] += 1
+        _record_capture(self, cam, width, height, rep.get("worker"))
 
         def _arr(v):
             return np.frombuffer(v[0], dtype=np.dtype(v[1])).reshape(v[2]).copy() if isinstance(v, tuple) else v
@@ -603,9 +668,33 @@ def _try_import_npu_tex():
         return None
 
 
-def load_mujoco_renderer(port, *, hide_groups=(0,), hide_sites: bool = False):
+def dm_control_rgbd(physics, cam, width, height):
+    """Read the named model camera with dm_control's native depth conversion."""
+    rgb = physics.render(camera_id=cam, height=height, width=width, depth=False)
+    depth = physics.render(camera_id=cam, height=height, width=width, depth=True)
+    return np.ascontiguousarray(rgb, dtype=np.uint8), np.ascontiguousarray(depth, dtype=np.float64)
+
+
+class _NativeCameras:
+    """Use the simulator's own camera mapping after an automatic T4 failure."""
+
+    def __init__(self, capture):
+        self.capture = capture
+        self.info = dict(mode="cpu", captures=0)
+
+    def render(self, cam, width, height):
+        frame = self.capture(cam, width, height)
+        self.info["captures"] += 1
+        return frame
+
+    def close(self):
+        """The port owns the simulator and its cameras."""
+
+
+def load_mujoco_renderer(port, *, hide_groups=(0,), hide_sites: bool = False, native_render=None):
     """Shared renderer entrypoint for MuJoCo benchmark ports.
 
+    The optional native_render(cam, width, height) handles CPU recovery for simulator-specific cameras.
     Returns ``None`` for ``native``; otherwise returns an object providing
     ``.render(cam, width, height) -> (rgb_u8, depth_f64)``.
     """
@@ -616,14 +705,15 @@ def load_mujoco_renderer(port, *, hide_groups=(0,), hide_sites: bool = False):
         return load_plugin(spec, port, hide_groups=hide_groups, hide_sites=hide_sites)
     options = dict(hide_groups=hide_groups, hide_sites=hide_sites)
     if kind == "t4" and os.getenv("STEWARD_RENDER_FALLBACK") == "cpu":
-        return RecoveringCameras(port, options)
+        return RecoveringCameras(port, options, native_render)
     return _accelerated(port, kind, **options)
 
 
 class RecoveringCameras:
     """Keep the live model and data when an automatic T4 camera fails."""
 
-    def __init__(self, port, options):
+    def __init__(self, port, options, native_render=None):
+        self.native_render = native_render
         self.port, self.options = port, options
         self.backend = None
         try:
@@ -636,8 +726,6 @@ class RecoveringCameras:
         return self.backend.info
 
     def _recover(self, exc):
-        import mujoco
-
         previous = self.info["captures"] if self.backend else 0
         if self.backend:
             self.backend.close()
@@ -645,8 +733,13 @@ class RecoveringCameras:
             raise RuntimeError("CPU fallback requires MUJOCO_GL=osmesa before startup") from exc
         warnings.warn(f"T4 failed ({exc}), switching to CPU MuJoCo", RuntimeWarning)
         record_cpu_recovery(exc)
-        self.backend = InProcessMjCameras(self.port, mujoco.Renderer, **self.options)
-        self.info.update(mode="cpu", requested="t4", fallback=type(exc).__name__, t4_captures=previous)
+        if self.native_render is None:
+            import mujoco
+
+            self.backend = InProcessMjCameras(self.port, mujoco.Renderer, **self.options)
+        else:
+            self.backend = _NativeCameras(self.native_render)
+        self.info.update(mode="cpu", requested=os.getenv("STEWARD_RENDER_PIPELINE", "t4"), fallback=type(exc).__name__, t4_captures=previous)
 
     def render(self, cam, width, height):
         if self.info["mode"] == "t4":
@@ -680,6 +773,8 @@ def _accelerated(port, kind, *, hide_groups, hide_sites):
                 if kind == "t4":
                     tex_cls = partial(tex_cls, t4=True)
                 return InProcessMjCameras(port, tex_cls, hide_groups=hide_groups, hide_sites=hide_sites)
+        if kind == "t4" and t5_enabled() and (os.getenv("MS_T4_RGB") == "adaptive" or os.getenv("RC_T4_RGB") == "msaa4"):
+            raise RuntimeError("T5 room and kitchen cameras require the in-process MuJoCo renderer")
         return SidecarCameras(port, mode=kind, hide_groups=hide_groups, hide_sites=hide_sites)
     if kind == "tex_lit":
         return SidecarCameras(port, mode="tex_lit", hide_groups=hide_groups, hide_sites=hide_sites)

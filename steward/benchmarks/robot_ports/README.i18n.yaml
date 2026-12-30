@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write steward/benchmarks/robot_ports/README.md
 /steward-robot-ports:
-  en: 672141dd48f11168
-  zh: f36847fd78762468
+  en: 9116a2cb08d9e544
+  zh: 92c0e765d3012264
 /steward-robot-ports/running:
-  en: 1f9eb942195c5d20
-  zh: 2dc9d896bd50f4ed
+  en: 6b9f90c42a24f92c
+  zh: 12f9d91f948fb63c
 /steward-robot-ports/planar-bridge:
   en: ca50ea904a2946e0
   zh: bc3a6f22be8a48ef
 /steward-robot-ports/bodies:
-  en: c831a6c3e5e84aec
-  zh: 66957df5a1463632
+  en: 7d9769cae2eb76be
+  zh: fa6d68195a94188f

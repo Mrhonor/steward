@@ -94,10 +94,15 @@ def snapshot(geometry, textures, *, gouraud=False):
     return scene, headlight
 
 
+def _shell_opacity(alpha):
+    """Approximate two alpha blends through the near and far sides of a glass shell."""
+    return 1. - (1. - alpha).square()
+
+
 class MujocoPBR:
     """One fused shader per exported scene. The camera headlight follows each view."""
 
-    def __init__(self, geometry, textures, vendor, shading):
+    def __init__(self, geometry, textures, vendor, shading, *, room_shadows=False, room_msaa4=False, shadow_limit=4096):
         from steward_npu.sim_bridge import DeferredPBRShader, SceneCache
         from steward_npu.sim_bridge.pbr_shader import MAX_PBR_LIGHTS
 
@@ -119,6 +124,11 @@ class MujocoPBR:
         if not self.shader.using_ascendc:
             raise RuntimeError("T4 requires SapienBatchPbrShade")
 
+        self.room_msaa4 = room_msaa4
+        self.glass_masks = None
+        self.opaque_faces = None
+        self.shell_alpha = None
+        self.geometry = geometry
         self.layers = None
         self.skybox = None
         if gouraud:
@@ -129,7 +139,12 @@ class MujocoPBR:
 
             self.layers = MujocoLayers(self.shader, geometry, textures)
             with np.load(textures) as tex:
-                self.shadows = ShadowPasses(self.shader, json.loads(str(tex["lights"])))
+                self.shadows = ShadowPasses(self.shader, json.loads(str(tex["lights"])),
+                                            shadow_limit=shadow_limit,
+                                            room_geometry=geometry if room_shadows else None,
+                                            room_msaa4=room_msaa4,
+                                            room_materials=(tex["tri_matid"], tex["tri_rgba"][:, 3])
+                                            if room_shadows else None)
                 if "sky_cube" in tex:
                     self.skybox = tex["sky_cube"]
                 self.sky = torch.as_tensor(tex["sky_rgb"], device=self.shader.dev) if "sky_rgb" in tex else None
@@ -169,13 +184,204 @@ class MujocoPBR:
                 faces.copy_(self.shader.F)
             return shade(layer, eye[None])
 
-        rgb = self.layers.compose(rgb, image.triangle_raw, poses, camera[0], draw)
+        opacity = self.shadows.opacity
+        if view.get("msaa4") and self.layers.alpha is not None:
+            opacity = _shell_opacity(self.layers.alpha)
+        rgb = self.layers.compose(rgb, image.triangle_raw, poses, camera[0], draw, opacity_override=opacity)
         if self.sky is not None:
             import torch
 
             miss = (image.triangle_raw < 0) | (image.triangle_raw >= self.shader.num_tris)
             rgb = torch.where(miss[..., None], self.sky, rgb)
         return rgb
+
+    def sample_images(self, renderer, poses, views):
+        """Rasterize neighboring samples with a batch separate from depth and shadow maps."""
+        from proxy2real_render.scene import Frame
+
+        images = []
+        for start in range(0, len(views), 2):
+            pair = views[start:start + 2]
+            if self.room_msaa4 and self.shadows.split is not None:
+                images.extend(self.shadows.split.render(renderer, poses, pair))
+                continue
+            batch = renderer.prepare_views(Frame(0, poses, pair))
+            if len(pair) == 2:
+                images.extend(renderer.render_samples(batch))
+            else:
+                images.extend(renderer.render(batch, skip_color=True))
+        return images
+
+    def shade_samples(self, renderer, poses, views, message, opaque, *, center=None, front_images=None):
+        """Shade RGB samples together, reusing center geometry when it is also a color sample."""
+        import torch
+        from proxy2real_render.scene import Frame
+
+        camera = np.asarray(message["world_from_camera"], np.float32)
+        # GL multisampling evaluates lighting at the pixel center for each covered primitive.
+        # Keep MolmoSpaces on its independently calibrated room rays.
+        intrinsics = (tuple(view.intrinsics for view in views) if self.room_msaa4
+                      else (tuple(message["intrinsics"]),) * len(views))
+        if self.room_msaa4:
+            self.shadows.update(renderer, poses)
+        elif self.shadows.casters:
+            results, ids, passes = [], [], []
+            for view in views:
+                image = renderer.render(renderer.prepare_views(Frame(0, poses, (view,))), skip_color=True)[0]
+                results.append(self.shade(renderer, image, poses, dict(message, intrinsics=view.intrinsics)))
+                ids.append(image.triangle_raw)
+                passes.extend(self.passes)
+            self.passes = passes
+            return torch.stack(results), torch.stack(ids)
+
+        if self.headlight:
+            direction = message.get("headlight_dir")
+            self.shader.set_headlight(-camera[:3, 2] if direction is None else -np.asarray(direction, np.float32))
+        self.passes = ["front"]
+
+        sparse_room = self.room_msaa4 and message.get("adaptive_room", False) and renderer.gl8
+
+        def raster(eye, mirror, *, front=False, needed=None):
+            from dataclasses import replace
+
+            # Use one center sample behind glass. Keep mirrors at full color resolution.
+            group = (center[0],) if center is not None and not front and not mirror else views
+            images = [center[1]] if center is not None and front and views[0] is center[0] else []
+            remaining = group[len(images):]
+            if mirror:
+                remaining = tuple(replace(v, world_from_camera=eye, cull=-v.cull) for v in remaining)
+            if front and front_images is not None:
+                images = front_images
+            elif front and sparse_room:
+                images.extend(self.sample_images(renderer, poses, remaining))
+            elif sparse_room and not mirror and self.shadows.split is not None:
+                images.extend(self.shadows.split.render(renderer, poses, remaining, layer="opaque"))
+            elif self.room_msaa4 or len(views) < 3:
+                for v in remaining:
+                    images.extend(renderer.render(renderer.prepare_views(Frame(0, poses, (v,))), skip_color=True))
+            else:
+                images.extend(self.sample_images(renderer, poses, remaining))
+            ids = torch.stack([frame.triangle_raw for frame in images])
+            depths = torch.stack([frame.depth_raw_bits for frame in images])
+            eyes = np.repeat(eye[None], len(group), axis=0)
+            rays = intrinsics if group is views else (group[0].intrinsics,)
+
+            def draw_batch(lit=None):
+                # The fused shader uses analytic texture derivatives. A missing
+                # neighbor cannot change the LOD of a retained sample.
+                active = needed
+                if lit is not None:
+                    active = lit if active is None else lit & active
+                shade_ids = ids if active is None else ids.masked_fill(~active, 2147483647)
+                before = self.shader.ascendc_batches
+                rgb, _ = self.shader.shade_batch(depths, shade_ids, poses, eyes, rays,
+                                                 message["height"], message["width"])
+                if self.shader.ascendc_batches != before + 1:
+                    raise RuntimeError("T4 did not run the fused multisample shader")
+                return rgb
+
+            if self.room_msaa4:
+                from types import SimpleNamespace
+
+                batch = SimpleNamespace(depth_raw_bits=depths, triangle_raw=ids)
+                return self.shadows.apply(batch, eye, rays, draw_batch, self.passes,
+                                          mask_light=sparse_room), ids
+            return draw_batch(), ids
+
+        background_rgb = None
+
+        def draw(eye, drop, mirror, needed=None):
+            nonlocal background_rgb
+            self.passes.append("mirror" if mirror else "opaque")
+            if not mirror and opaque is not None:
+                background, _ = opaque
+                background_rgb = self._shade_pass(background, poses, eye[None], message)
+                return background_rgb
+            faces = renderer.scene["Fg"]
+            try:
+                if needed is not None:
+                    if self.opaque_faces is None:
+                        self.opaque_faces = self.shader.F.masked_fill(drop[:, None], 0)
+                    faces.copy_(self.opaque_faces)
+                else:
+                    faces.copy_(self.shader.F.masked_fill(drop[:, None], 0))
+                color, ids = raster(eye, mirror, needed=needed)
+                if self.room_msaa4 and not mirror:
+                    return color, (ids < 0) | (ids >= self.shader.num_tris)
+                return color
+            finally:
+                faces.copy_(self.shader.F)
+
+        rgb, ids = raster(camera, False, front=True)
+        alpha = self.layers.alpha
+        opacity = self.shadows.opacity if self.room_msaa4 else None
+        if alpha is not None and opacity is None:
+            if self.shell_alpha is None:
+                self.shell_alpha = _shell_opacity(alpha)
+            opacity = self.shell_alpha
+        rgb = self.layers.compose(rgb, ids, poses, camera, draw, opacity_override=opacity,
+                                  room_msaa4=self.room_msaa4, mask_background=sparse_room)
+        if background_rgb is not None and alpha is not None:
+            weights = alpha[ids.long().clamp(0, len(alpha) - 1)]
+            glass = (weights > .15) & (weights < .4) & (ids >= 0) & (ids < len(alpha))
+            # Reserve extra passes for close-ups where tinted shells cover over one eighth of the view.
+            if bool(glass.sum() * 8 > ids.numel()):
+                rgb = self._glass(renderer, poses, views, message, opaque[0], background_rgb, rgb, glass, camera)
+        if self.sky is not None:
+            misses = (ids < 0) | (ids >= self.shader.num_tris)
+            rgb = torch.where(misses[..., None], self.sky, rgb)
+        return rgb, ids
+
+    def _glass(self, renderer, poses, views, message, opaque, background, rgb, glass, camera):
+        """Composite overlapping translucent shells against opaque visibility, back faces first."""
+        from dataclasses import replace
+        import torch
+        from proxy2real_render.scene import Frame
+
+        if self.glass_masks is None:
+            with np.load(self.geometry) as pack:
+                geom = pack["tri_geom"]
+            alpha = self.layers.alpha.cpu().numpy()
+            self.glass_masks = []
+            for part in np.unique(geom[(alpha > .15) & (alpha < .4)]):
+                keep = geom == part
+                opacity = float(alpha[keep][0])
+                # Omit chunks containing no faces from this pane. Mixed chunks
+                # still pass through the original culler and the exact face mask.
+                radii = renderer.scene["cr"]
+                active = np.logical_or.reduceat(keep, np.arange(0, len(keep), 64))
+                if len(active) != len(radii):
+                    raise ValueError("Unexpected GL8 chunk layout")
+                inactive = torch.as_tensor(~active, device=self.shader.dev)
+                pane = radii.masked_fill(inactive, -1e30)
+                self.glass_masks.append((torch.as_tensor(~keep, device=self.shader.dev), opacity, pane))
+        if len(self.glass_masks) < 2:
+            return rgb
+        faces = renderer.scene["Fg"]
+        view = replace(views[0], intrinsics=tuple(message["intrinsics"]))
+        result = background.float()
+        self.passes.append("glass")
+        radii = renderer.scene["cr"]
+        original = radii.clone()
+        try:
+            for back in (True, False):
+                for drop, opacity, pane in self.glass_masks:
+                    radii.copy_(pane)
+                    faces.copy_(self.shader.F.masked_fill(drop[:, None], 0))
+                    v = replace(view, cull=-view.cull) if back else view
+                    batch = renderer.prepare_views(Frame(0, poses, (v,)))
+                    layer = renderer.render(batch, skip_color=True)[0]
+                    vis = layer.depth_raw_bits[None] < opaque.depth_raw_bits
+                    if not bool(vis.any()):
+                        continue
+                    color = self._shade_pass(layer, poses, camera[None], message)
+                    # Approximate repeated draws through nested walls with a fractional extra layer.
+                    mix = 1. - (1. - opacity) ** (4. / 3.)
+                    result = torch.where(vis[..., None], torch.lerp(result, color.float(), mix), result)
+        finally:
+            radii.copy_(original)
+            faces.copy_(self.shader.F)
+        return torch.where(glass[..., None], result.round().to(torch.uint8), rgb)
 
     def _shade_pass(self, image, poses, camera, view):
         before = self.shader.ascendc_batches

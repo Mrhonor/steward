@@ -155,6 +155,7 @@ def select(g, i, card=None, renderer=None):
     if card is not None:
         env["NPU_DEVICE"] = str(card)
         row["renderer"] = configure(g, requested, env, SRC.parent)
+        row["renderer_pipeline"] = env["STEWARD_RENDER_PIPELINE"]
         # The asset catalog may still contain adapters from before the T4 changes.
         for pos, arg in enumerate(argv):
             if arg.startswith("adapters/benchmarks/") and arg.endswith(".py"):

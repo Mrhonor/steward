@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-本包提供可选的昇腾渲染与感知后端。分配昇腾卡后，评测入口在支持的端口默认选择 T4。仅导入 `steward_npu` 不会开启渲染。早期 toy 装配测试见 validation 目录。模型权重需单独准备。
+本包提供可选的昇腾渲染与感知后端。分配昇腾卡后，评测入口在八套 MuJoCo 端口默认选择 T5，在 RoboTwin 和内置 World 默认选择 T4。仅导入 `steward_npu` 不会开启渲染。早期 toy 装配测试见 validation 目录。模型权重需单独准备。
 
 ## 组成
 
@@ -72,7 +72,7 @@ NPU 在头部大图上比 CPU 快，小图更慢；三种画面均比 A800 慢�
 
 ## T4 版本选择与评测
 
-分配昇腾卡后，支持的评测与自进化入口默认优先使用 T4。MuJoCo 默认 Gouraud 着色与 GL8 覆盖规则。视口量化使三角形额外覆盖像素时，Gouraud 着色会归一化插值权重，避免纹理采样越过边缘。使用前需重新构建包括 `SapienBatchPbrShade` 在内的算子。`STEWARD_MUJOCO_COVERAGE=legacy` 可恢复旧投影。详见[版本与 PR 对照、回退规则、逐场景数据和测量方式](validation/T4-GL8.md)。
+分配昇腾卡后，八套 MuJoCo 基准的评测与自进化入口默认优先使用 T5。MuJoCo 默认 Gouraud 着色与 GL8 覆盖规则。视口量化使三角形额外覆盖像素时，Gouraud 着色会归一化插值权重，避免纹理采样越过边缘。使用前需重新构建包括 `SapienBatchPbrShade` 在内的算子。`STEWARD_MUJOCO_COVERAGE=legacy` 可恢复旧投影。详见[版本与 PR 对照、回退规则、逐场景数据和测量方式](validation/T4-GL8.md)。
 
 ## T2 贴图白模渲染（`npu_tex`）
 
