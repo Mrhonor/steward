@@ -5,51 +5,57 @@
 /universal-rsi:
   en: 31db735591b1e210
   zh: e332a7096cf5eab4
+/universal-rsi/roles-and-authentication-for-evolve:
+  en: d49bb16095b7341a
+  zh: ccfc3879d9a12152
 /universal-rsi/start-a-universal-rsi-campaign:
-  en: a6929d6560cf25df
-  zh: 21f2e9df22d5c51e
-/universal-rsi/what-you-can-do-with-it:
-  en: 581126759db5b037
-  zh: d5c91c5fb5bf6e96
-/universal-rsi/two-models-two-keys:
-  en: a8f4f407c267f747
-  zh: efe503eaf2dbde8d
-/universal-rsi/prerequisites:
-  en: 984438e8a22685ed
-  zh: 08b10ca6b8e8695f
-/universal-rsi/step-1-install-steward:
-  en: 824d80062254c6ce
-  zh: 3b2c3b3a341949de
-/universal-rsi/step-2-controller-key-and-model:
-  en: 24e7399ea612f869
-  zh: d31a5c6e8ba41074
-/universal-rsi/step-3-advisor-key:
-  en: f71f061d394f9ba0
-  zh: 37d1eca02d51b7e7
-/universal-rsi/step-4-install-this-package:
-  en: b1d6c00732add83b
-  zh: 018e4edad736cef9
-/universal-rsi/five-minute-start-check-then-a-round:
-  en: dc40f2f26bdea242
-  zh: 05d598da513da0b2
-/universal-rsi/one-improvement-iteration:
-  en: f80ead6cd74df63f
-  zh: 94d605198a69c245
-/universal-rsi/scoring:
-  en: e3c14cbf25d0bd8c
-  zh: 4c8100efd6f067d6
-/universal-rsi/running-episodes-by-hand:
-  en: c3ccc652d558bb45
-  zh: 09b82b64832f4a40
-/universal-rsi/task-texts:
-  en: 046865819bdd9b34
-  zh: 5c6a7c2de5dd1928
-/universal-rsi/notes:
-  en: 8478cd785ca38aed
-  zh: 1170914764b86aad
-/universal-rsi/universal-rsi-extensions-model-agnostic-controller-multi-benchmark-verifier-gate-sft-export:
-  en: 5614d004b732bd49
-  zh: 0b93c41f86926043
+  en: 81413c831647172d
+  zh: c0107b162406a344
+/universal-rsi/run-assembly-episodes-with-round:
+  en: efba870206f0e63b
+  zh: 3dc23a9146cfd54c
+/universal-rsi/run-assembly-episodes-with-round/choose-an-assembly-task:
+  en: b973ba3d8555e785
+  zh: 784a9d7881b1f7ee
+/universal-rsi/run-assembly-episodes-with-round/model-settings-for-the-assembly-example:
+  en: 181a7f552248b907
+  zh: 9c35c193fd52840b
+/universal-rsi/run-assembly-episodes-with-round/prerequisites:
+  en: 090c511824067a5e
+  zh: fd4c1ef9f9b80aa5
+/universal-rsi/run-assembly-episodes-with-round/step-1-install-steward:
+  en: 1f6253e1f9efd1e9
+  zh: 56d58238ce545747
+/universal-rsi/run-assembly-episodes-with-round/step-2-controller-key-and-model:
+  en: b4360993d453aca8
+  zh: e951b6b7688573c2
+/universal-rsi/run-assembly-episodes-with-round/step-3-advisor-key:
+  en: 65955a48b35c48db
+  zh: 3900d30333e57c65
+/universal-rsi/run-assembly-episodes-with-round/step-4-install-this-package:
+  en: 52a7ab9b69d03ae0
+  zh: 3ca4a73e3e55d097
+/universal-rsi/run-assembly-episodes-with-round/five-minute-start-check-then-a-round:
+  en: bbbc5b8d1aa2f991
+  zh: 267a6bfb1ad8989c
+/universal-rsi/run-assembly-episodes-with-round/one-improvement-iteration:
+  en: fb2fd8113f347fd2
+  zh: c1d57c5c40680069
+/universal-rsi/run-assembly-episodes-with-round/scoring:
+  en: e1e5ba11e524e8ff
+  zh: 696edea619e2548a
+/universal-rsi/run-assembly-episodes-with-round/running-episodes-by-hand:
+  en: 4930da2264e478c2
+  zh: 29d54b5ad6aab20f
+/universal-rsi/run-assembly-episodes-with-round/task-texts:
+  en: 9a140d8154d92b26
+  zh: 7ff7cff9d9394071
+/universal-rsi/run-assembly-episodes-with-round/notes:
+  en: 1928abb187311b58
+  zh: 9ec445de7b01a468
+/universal-rsi/benchmarks-paired-acceptance-checks-and-sft-export:
+  en: 3175d867b91fc548
+  zh: 29a602bd675d3b2c
 /universal-rsi/steward-performance-baseline-v0:
   en: f5b82da8efffd3cf
   zh: f5d85d631141ce99
