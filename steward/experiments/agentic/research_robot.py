@@ -44,6 +44,7 @@ _SCHEMA = {
     "tcp": _TCP,
     "tcp_left": _TCP,
     "tcp_right": _TCP,
+    "jawAxisOdom": _vector(3),
 }
 
 
@@ -130,12 +131,40 @@ def _packet(value, limit, name):
     return data
 
 
+def _jaw_axis_matches(robot):
+    """The single-arm packet reports rotation(tcp.q)[:, 0], in odometry coordinates."""
+    q = robot.get("tcp", {}).get("q")
+    if not q or "tcp_left" in robot or "tcp_right" in robot:
+        return False
+    norm = math.hypot(*q)
+    if not math.isclose(norm, 1.0, rel_tol=1e-6):
+        return False
+    # Lite serializes [w, x, y, z]. Check the signed column actually sent,
+    # even though grasp alignment treats opposite axes as equivalent.
+    w, x, y, z = (v / norm for v in q)
+    axis = (1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y))
+    return math.dist(axis, robot["jawAxisOdom"]) <= 1e-6
+
+
 def sanitize_robot(value: str) -> dict:
     """Filter one packet in its original field order. Never derive missing fields."""
     robot = _select(_packet(value, MAX_BYTES, "robot_json"), _SCHEMA)
+    if "jawAxisOdom" in robot and not _jaw_axis_matches(robot):
+        del robot["jawAxisOdom"]
     if not robot:
         raise ValueError("missing public robot readings")
     return robot
+
+
+def public_motion(value: str) -> dict:
+    """A closed Lite skill's public outcome only. No account, ID, receipt or free text."""
+    data = _packet(value, MAX_BYTES, "last_motion_json")
+    if data == {}:
+        return {}
+    if (not isinstance(data, dict) or data.get("state") not in ("failed", "stopped", "succeeded")
+            or data.get("skill") not in ("gripper", "move_tcp_delta", "base_delta", "move_arms")):
+        raise ValueError("unknown motion")
+    return {k:v for k,v in data.items() if k in ("state", "skill")}
 
 
 def sanitize_objects(value: str) -> list[dict]:

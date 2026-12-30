@@ -35,6 +35,15 @@ class TestResearchWorkspace(unittest.TestCase):
         self.body = 'def prompts():\n    return ["cup", "plate"]\n'
         put(self.source, SAM, self.body.replace("\n", "\r\n"))
 
+    def test_missing_optional_schema_and_unfetched_cells_have_distinct_diagnostics(self):
+        ws = Workspace(self.source, self.root)
+        with self.assertRaisesRegex(ValueError, "Optional tool schema absent"):
+            ws.read(CONF)
+        with self.assertRaisesRegex(ValueError, "Fetch this tag and cell"):
+            ws.read(TRACE + "program.py")
+        ws.write(CONF, "{}")
+        self.assertEqual(ws.read(CONF), "{}")
+
     def test_projection_and_line_numbers(self):
         allowed = {
             SAM,
@@ -189,13 +198,47 @@ class TestResearchWorkspace(unittest.TestCase):
         with self.assertRaises(ValueError):
             ws.read(SAM, limit=501)
 
+    def test_execution_policy_is_editable_but_not_the_dispatch_or_measurement(self):
+        policy = EGO + "lite_execution_policy.py"
+        fixed = EGO + "lite_execution.py"
+        kernel = EGO + "lite_motion.py"
+        for name in (policy, fixed, kernel):
+            put(self.source, name, (Path(__file__).resolve().parents[2] / name).read_text(encoding="utf8"))
+        src = (self.source / policy).read_text()
+        edited = src.rsplit("return False", 1)[0] + "return distance_mm > 30 or angle_deg > 15\n"
+        ws = Workspace(self.source, self.root)
+        ws.write(policy, edited)
+        self.assertEqual(ws.changes(), {policy: edited})
+        with self.assertRaises(ValueError):
+            validate_patch(self.source, {policy: edited + "import os\n"})
+        with self.assertRaises(ValueError):
+            validate_patch(self.source, {fixed: "pass"})
+        original = (self.source / kernel).read_text(encoding="utf8")
+        self.assertIn("class LiteMotion", ws.read(kernel))
+        with self.assertRaisesRegex(ValueError, "lite_execution_policy"):
+            ws.write(kernel, original + "\n")
+        for edit in (original.replace("rt.after_motion()", "pass"),
+                     original.replace("rt._stop_event.is_set()", "False"),
+                     original.replace("def _predict(", "def _new("),
+                     original + "\nLiteMotion.busy = lambda self: False\n"):
+            with self.assertRaisesRegex(ValueError, "lite_execution_policy"):
+                validate_patch(self.source, {kernel: edit})
+
+    def test_measured_body_is_not_a_policy_output(self):
+        name = EGO + "universal_lite.py"
+        original = ("class _MeasuredBody:\n    def body(self, sensors): return sensors['joints']\n"
+                    "    def state(self): return self.body(self.read())\n")
+        put(self.source, name, original)
+        for changed in (original.replace("sensors['joints']", "{}"), original.replace("self.read()", "{}")):
+            with self.assertRaisesRegex(ValueError, "measured body"):
+                validate_patch(self.source, {name: changed})
+
     def test_runtime_algorithms_change_without_replacing_protected_methods(self):
         for mod in (
             "universal_runtime",
             "universal_lite",
             "universal_plus",
             "universal_objects",
-            "lite_motion",
         ):
             name = EGO + mod + ".py"
             original = "class Robot:\n    def stop(self): return True\n    def bias(self): return 2\n"

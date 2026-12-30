@@ -4,13 +4,36 @@ import os, json, sys, time, re
 from pathlib import Path
 import telemetry, evidence96
 from port96 import ROOT, save, read, fingerprint
-from rsi_worker import initialize, validate, pending
+from rsi_worker import JOB, initialize, validate, pending
 from actors96 import _component
 from baseline96 import worker_base, policy_files
 from baseline_reuse import lookup
 
 
+def _candidate_lines(tag, result):
+    """Keep line evidence for public, executed changes outside the model summaries.
+
+    A changed function can run without taking the branch that writes its output.
+    A missing file or an empty trace cannot establish non-execution.
+    """
+    match = JOB.fullmatch(tag)
+    if (not match or match[1] or not match[2].startswith("r")
+            or match[2] != result.get("policy_revision") or result.get("protocol_ok") is not True
+            or result.get("infra_error") is not False):
+        return {}
+    hits, lines = result.get("source_hits"), result.get("source_lines")
+    if not isinstance(hits, dict) or not isinstance(lines, dict):
+        return {}
+    names = {key.partition("@")[0] for key, value in hits.items()
+             if isinstance(key, str) and "@" in key and type(value) is int and value > 0}
+    return {name: seen for name, seen in lines.items()
+            if name in names and re.fullmatch(r"src/steward/ego/(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py", name)
+            and isinstance(seen, list) and seen and all(type(v) is int and v > 0 for v in seen)
+            and seen == sorted(set(seen))}
+
+
 def snapshot():
+    from steward_rsi.evolution import memory_spec
     now = time.time()
     data = []
     for d in Path("runs").iterdir():
@@ -19,6 +42,17 @@ def snapshot():
         cached = d / "snapshot.closed.json"
         if cached.is_file():
             r = read(cached)
+            # Legacy snapshots put the live port flag in official_success.
+            # Finished rows already verified equality. For invalid rows recover
+            # only the recorded boolean, leaving the closed cache untouched.
+            if "port_success" not in r and "official_success" in r:
+                r["port_success"] = telemetry.flag(r["official_success"])
+                if r["state"] == "invalid":
+                    issues = set(r.get("read_issues", []))
+                    report = telemetry.read(d / "result.json", issues)
+                    r["official_success"] = telemetry.flag(report.get("official_success"))
+                    if issues:
+                        r["read_issues"] = sorted(issues)
         else:
             r = telemetry.episode(d, now)
             if (d / "result.json").exists():
@@ -31,6 +65,10 @@ def snapshot():
                             "policy_revision",
                             "policySha256",
                             "caseSha256",
+                            "instructionSha256",
+                            "templateSha256",
+                            "promptSha256",
+                            "protocol_ok",
                             "category",
                         )
                     }
@@ -40,10 +78,14 @@ def snapshot():
                     if (d / "policy.json").exists()
                     else None
                 )
+                if result.get("world_icl"):
+                    r["world_icl"] = result["world_icl"]
                 if "source_hits" in result:
                     r["source_hits"] = result["source_hits"]
                     if result.get("policy_revision") == "base":
                         r["source_lines"] = result.get("source_lines",{})
+                    elif lines := _candidate_lines(d.name, result):
+                        r["source_lines"] = lines
                 if "native_core" in result:
                     from core96 import counters
                     r["native_core"] = counters(result["native_core"])
@@ -88,6 +130,7 @@ def snapshot():
             lanes.setdefault(card, "waiting")
     return dict(
         ts=now,
+        world_icl=memory_spec(),
         counts=dict(telemetry.Counter(r["state"] for r in data)),
         runs=data,
         lanes=lanes,

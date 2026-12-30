@@ -36,9 +36,14 @@ def compare(expected, observed):
             if a == b:
                 continue
         elif type(a) is type(b):
-            if isinstance(a, dict) and a.keys() == b.keys():
-                todo.extend(((path + '.' + k)[:160], a[k], b[k]) for k in a)
-                continue
+            if isinstance(a, dict):
+                # A filtered sibling must not hide measurement drift. Count
+                # asymmetric keys without copying omitted names or values.
+                todo.extend(((path + '.' + k)[:160], a[k], b[k]) for k in a if k in b)
+                if a.keys() == b.keys():
+                    continue
+                summary['missing_keys'] = summary.get('missing_keys', 0) + len(a.keys() - b.keys())
+                summary['extra_keys'] = summary.get('extra_keys', 0) + len(b.keys() - a.keys())
             if isinstance(a, list) and len(a) == len(b):
                 todo.extend((f'{path}[{i}]'[:160], x, y) for i, (x, y) in enumerate(zip(a, b)))
                 continue
@@ -49,6 +54,39 @@ def compare(expected, observed):
     if summary.get('overflow'):
         summary['max_abs_error'] = None
     return summary
+
+
+def remove_field(raw, packet, names, work, case, result):
+    # Run an unedited program with one optional field omitted from the verified packets.
+    from PIL import Image
+    key = OMIT
+    reduced = work / 'reduced'
+    reduced.mkdir()
+    changed = []
+    for name in names:
+        with np.load(packet / name, allow_pickle=False) as f:
+            if key in f.files:
+                changed.append(name)
+                np.savez_compressed(reduced / name, **{k: f[k] for k in f.files if k != key})
+            else:
+                (reduced / name).write_bytes((packet / name).read_bytes())
+    out = dict(field=key, packets=changed, status='absent')
+    if not changed:
+        return out
+    target = work / 'second'
+    try:
+        other = run_code(raw.decode('utf8'), reduced, target, names=names)
+        out.update(status='completed', comparison=compare(result, other))
+        a, b = case / 'view.png', target / 'view.png'
+        if a.is_file() and b.is_file():
+            with Image.open(a) as before, Image.open(b) as after:
+                out['view_pixels_match'] = np.array_equal(np.asarray(before.convert('RGB')),
+                                                         np.asarray(after.convert('RGB')))
+        elif a.is_file() or b.is_file():
+            out['view_pixels_match'] = False
+    except (OSError, ValueError, RuntimeError) as exc:
+        out.update(status='cell_failed', error=str(exc)[:320].splitlines()[-2:])
+    return out
 
 
 def main():
@@ -88,6 +126,9 @@ def main():
                 coverage['fields'][name] = sorted(frame.files)
             meta = sample.get('packets', {}).get(name, {})
             coverage['robot_json'][name] = meta.get('robot_json', 'unknown')
+            for optional in ('native_objects_json', 'program_tracks_json', 'last_motion_json'):
+                if optional in meta:
+                    coverage.setdefault(optional, {})[name] = meta[optional]
         reply['input_fields'] = coverage['fields'].get('f0.npz', [])
         if not CUSTOM and not (program / 'program.py').is_file():
             raise ValueError('archived program unavailable')
@@ -115,6 +156,8 @@ def main():
                 if manifest.is_file() and not CUSTOM and record.get('worker_image'):
                     image = json.loads(manifest.read_bytes()).get('image')
                     reply['worker_image_match'] = image == record['worker_image']
+            if OMIT:
+                reply['ablation'] = remove_field(raw, packet, names, Path(tmp), case, result)
         reply.update(cell_ok=True, result=result)
     except (ValueError, RuntimeError, OSError) as exc:
         reply['error'] = str(exc)[:2400].splitlines()[-3:]
@@ -152,7 +195,10 @@ def replay(root: Path, source: Path, q: dict):
     custom = q.get("probe", "")
     if type(custom) is not str or len(custom.encode()) > 16000 or (custom and len(frames) != 1):
         raise ValueError("Use one packet and at most 16KB for a counterexample cell")
-    code = f"PROGRAM_CELL={frames[0]}\nPACKET_CELL={frames[-1]}\nCUSTOM={custom!r}\n" + _DRIVER
+    omit = q.get("omit", "")
+    if omit not in ("", "xyz_odom", "native_objects_json") or (omit and (custom or len(frames) != 1)):
+        raise ValueError("Omit one optional field from an original single-cell replay")
+    code = f"PROGRAM_CELL={frames[0]}\nPACKET_CELL={frames[-1]}\nCUSTOM={custom!r}\nOMIT={omit!r}\n" + _DRIVER
     return diagnose(
         root,
         source,

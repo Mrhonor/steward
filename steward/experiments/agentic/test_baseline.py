@@ -99,8 +99,9 @@ class TestBaseline(unittest.TestCase):
             if n == 1:
                 evt = dict(component="helpers.py", references=["rsi_old"], sha256="a" * 64)
                 (d / "shared.jsonl").write_text(json.dumps(evt) + "\n")
-            save(d / "port/eval.json", dict(success=won if n != 2 else not won))
-            save(d / "result.json", dict(**m, **common, **row, infra_error=False, group=row["benchmark"]))
+            save(d / "port/eval.json", dict(success=won if n != 2 else not won, lang="Pick up the cup"))
+            (d / "task.txt").write_text("操作员任务：Pick up the cup\nPrompt suffix", encoding="utf8")
+            save(d / "result.json", dict(**m, **common, **row, infra_error=False, protocol_ok=True, group=row["benchmark"]))
             save(
                 d / "snapshot.closed.json",
                 dict(
@@ -126,6 +127,14 @@ class TestBaseline(unittest.TestCase):
             lane.stage()
             cache = reuse.lookup(self.root)
             self.assertEqual(set(cache), set(tags[:2]))
+            tag = tags[0]
+            self.assertTrue(cache[tag]["snapshot"]["protocol_ok"])
+            for change in (dict(instructionSha256=None), dict(limit=0), dict(limit=None),
+                           dict(protocol_ok=False), dict(protocol_ok=None)):
+                broken = {k: dict(cache[tag][k], **change) for k in ("snapshot", "evidence")}
+                if "instructionSha256" in change:
+                    broken["evidence"].pop("instruction")
+                self.assertFalse(reuse.matches(broken, tag, controls[tag], identity))
             self.assertEqual(cache[tags[1]]["snapshot"]["baseline_origin"]["tag"], tags[1] + "-try2")
             self.assertFalse(cache[tags[1]]["snapshot"]["success"])
             self.assertEqual(

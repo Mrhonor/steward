@@ -1,8 +1,33 @@
-# steward-rsi: self-improvement rounds for the toy-assembly task
+# Universal RSI
 
 English | [中文](README.zh.md)
 
-This optional package is the loop that came out of iterating on the toy airplane: run a batch of whole episodes, score every episode stage by stage (part placed, holes aligned, screw seated, finished), ask a strong model which stage is worst and what single change to try, verify that change from an intermediate state, then run a whole-episode regression before keeping it. It runs on a multi-card GPU or Ascend NPU machine. It uses only the Python standard library and changes nothing in Steward.
+Universal RSI provides a single command for experience rehearsal, benchmark evaluation and verified policy evolution. The existing `steward-rsi` command remains available. The `evolve` command uses the three-role runtime in [agentic](../experiments/agentic/README.md).
+
+## Start a Universal RSI campaign
+
+Use Python 3.11 or later at the repository root. The offline check verifies the public panel, policy and protocol. It creates no campaign and needs no SSH, robot, model or accelerator.
+
+```bash
+python -m pip install -e "steward/rsi[evolution]"
+python -m steward_rsi evolve --profile research --rounds 3 --controls 3 --memory v0 --state-dir ./runs/first --dry-run
+python -m steward_rsi evolve --profile research --controls 3 --memory v0 --worker-env
+```
+
+Copy the printed switches into each worker's trusted local configuration before staging. Follow the [worker setup](../experiments/agentic/RSI.md) and [research setup](../experiments/agentic/RESEARCH.md) for private paths, models, images, SSH and device allocation. Run the first `evolve` command without `--dry-run` on the controller. Preserve the same options to resume. Select an approved policy for a fresh campaign with `--baseline /absolute/path/to/approved.json` and set `RSI_BASELINE` to a local copy on each worker.
+
+| Command | Purpose |
+| --- | --- |
+| `round` and `rehearse` | Run the existing configured benchmark or assembly loop, inspect episode scores and rehearse World-ICL experience. |
+| `evolve` | Run Explorer, Evolver and Verifier with a fixed policy and 1 to 99 rounds. Profiles are `research` (default, slim Lite with code editing), `lite` (bidirectional Lite) and `bridge`. |
+| `replay TAG CELL [--packet CELL]` | Send a recorded public Explorer program and a recorded sensor packet to the research worker's isolated diagnostic runtime. This checks code against recorded inputs without advancing a simulator. |
+| `report ./runs/first` | Read aggregate public results locally. Rounds without a full public evaluation have no success rate. |
+
+The default `--backend broker` uses the controller's existing research tools. `--backend native` requires research mode, a configured Evolver model and a pinned development image. `--memory off` is the default. `--memory v0` adds the same bundled World-ICL retrieval used by the benchmark runner to every paired Explorer prompt. The controller pins the retrieval code and library digest. The worker records the selected cards and verifies the prompt again after execution. Rehearsal updates cannot change an active campaign.
+
+With `--controls 3` (default), each public task gets three independently scored baseline runs. The first valid run in slot order agreeing with the majority supplies the actual evidence. `--controls 1` retains the original single control. Keep the 48 public tasks separate from the final 12 verifier cases. Only changed outcomes receive a candidate retest. `first_net` measures the difference in first-pass successes, while `stable_net` counts confirmed gains minus confirmed losses after exposure checks. A verified repair can be promoted without improving the success rate. The [promotion rules](../experiments/agentic/RSI.md) govern both paths.
+
+The following sections cover the original assembly workflow. It uses the Python standard library, scores parts, holes and screws, and can restart from intermediate states before whole-episode regression.
 
 ## What you can do with it
 

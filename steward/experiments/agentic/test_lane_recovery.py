@@ -101,6 +101,48 @@ class Recovery(unittest.TestCase):
             launch.assert_not_called()
             self.assertEqual(Path("lane-0.pid").read_text(), "100")
 
+    def test_secondary_disjoint_ports_and_separate_environment(self):
+        with patch.dict(os.environ, SAM_CARDS="0,2", SAM_PORT_BASE="32000"):
+            for base in (31000, 31198, 31950, 65530):
+                with self.assertRaises(ValueError):
+                    lane.secondary_ports(0, base)
+            lane.secondary_ports(0, 26000)
+            self.assertEqual(first_port(0), 26000)
+            self.assertEqual(os.environ["RSI_SECONDARY_BASE"], "26000")
+            self.assertEqual(os.environ["SAM_PORT_BASE"], "32000")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux worker lock")
+    def test_secondary_never_takes_ownership_of_sam(self):
+        import fcntl
+
+        Path("lane-0.pid").write_text("100")
+        with (open("lane-0.lock", "a") as lock, patch.dict(os.environ, SAM_CARDS="0"),
+              patch.object(lane, "worker_base", return_value=self.root),
+              patch.object(lane, "ready", return_value=True),
+              patch.object(lane.subprocess, "run") as launch,
+              patch.object(lane, "supervise") as watch):
+            with self.assertRaises(RuntimeError):
+                lane.run(0, 26000)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lane.run(0, 26000)
+            watch.assert_called_once_with(0, self.root, True)
+            launch.assert_not_called()
+            self.assertEqual(Path("lane-0.pid").read_text(), "100")
+            self.assertFalse(Path("lane-0-extra.pid").exists())
+            Path("DRAIN-0-extra").touch()
+            self.assertEqual(lane.worker(0, self.root, "a", -1, os.getppid(), True), 0)
+
+    def test_live_reap_skips_worker_even_if_it_already_exited(self):
+        # Simulate a live helper, a disappeared process and a zombie. The
+        # worker itself must still be waitable after the progress pipe closes.
+        with (patch.object(Path, "read_text", return_value="71 72 73 74 "),
+              patch.object(os, "WNOHANG", 1, create=True),
+              patch.object(os, "waitpid", side_effect=[(0, 0), ChildProcessError(), (74, 0)]) as wait,
+              patch.object(os, "kill") as kill):
+            lane.reap_exited_helpers(72)
+            self.assertEqual([c.args for c in wait.call_args_list], [(71, 1), (73, 1), (74, 1)])
+            kill.assert_not_called()
+
     def exercise_guardian(self, script, *, retries=3):
         # Use a separate test process for Linux's child subreaper setting.
         (self.root / "guidance.txt").touch()
@@ -121,6 +163,34 @@ class Recovery(unittest.TestCase):
         self.assertFalse(Path("lane-0.worker.pid").exists())
         self.assertFalse(list(Path("active").glob("*.json")))
         return result
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux worker supervisor")
+    def test_successful_trials_reap_adopted_children_before_drain(self):
+        result = self.exercise_guardian("""
+if tag.endswith("-0"):
+    # Model a port process leaving exited helpers for the guardian to adopt.
+    children = []
+    for _ in range(4):
+        child = os.fork()
+        if not child:
+            os._exit(0)
+        os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+        children.append(str(child))
+    Path("helpers").write_text(" ".join(children))
+if tag.endswith("-1"):
+    paths = [Path("/proc") / pid for pid in Path("helpers").read_text().split()]
+    deadline = time.monotonic() + 2
+    while any(p.exists() for p in paths) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    Path("unreaped").write_text(str(sum(p.exists() for p in paths)))
+if tag.endswith("-2"):
+    Path("DRAIN").touch()
+(d / "result.json").write_text('{"success":true,"infra_error":false}')
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path("unreaped").read_text(), "0")
+        self.assertEqual(Path("executed").read_text().splitlines(), [f"b-libero-{i}" for i in range(3)])
+        self.assertNotIn("restarting worker", result.stdout)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux worker supervisor")
     def test_drain_reconciles_interrupted_trial_without_claiming_again(self):

@@ -175,7 +175,7 @@ def _previous(lab, old: Path, binding):
                 observations={k: v["op"] + " " + v["path"] for k, v in observed.items()},
                 observation_digest=patch_sha256(observed),
                 findings=notes[-12:], previous_checks=tests[-4:], public_archives=archives,
-                usage="Prior observations only. Use recall(path=previous/KEY) with an exact key from "
-                      "observations. Read relevant current source, use the restored public "
+                usage="Prior observations only. Use recall(path=KEY) with a key copied verbatim from "
+                      "observations. Each key already starts with previous/. Read current source, use the restored public "
                       "files instead of fetching them again, address the review, and rerun diagnostics "
                       "on the edited version. A successful replay may contain a failing cell.")

@@ -1,7 +1,7 @@
 """Test opt-in core decisions through real Lite motion and measurement paths, offline."""
 import json
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from lite import test_lite_integration as sim
 from lite import test_lite_motion as motion
@@ -68,7 +68,7 @@ class TestCoreRuntime(unittest.TestCase):
         rt = self.runtime()
         self.assertIn("default chosen by the planner", rt.summary()["motionAPI"])
         rt.core_rules = None
-        self.assertIn("default 8", rt.summary()["motionAPI"])
+        self.assertIn("auto-scaled from motion distance", rt.summary()["motionAPI"])
         lm = self.motion("robocasa-panda-omron")
         wps = [dict(base=[0., .1, 0.]), dict(joints={"lift": .8}, gripper="open"),
                dict(gripper="close", ticks=100)]
@@ -80,11 +80,11 @@ class TestCoreRuntime(unittest.TestCase):
         self.assertEqual(rec["plan"]["ticks"], 114)
         self.assertEqual(rec["plan"]["waypoints"], wps)
         self.assertEqual(lm.rt.hooks.event.call_args.args[1]["plan"], rec["plan"])
-        lm.rt.audit.assert_any_call("core", function="plan", before=8, after=7)
+        lm.rt.audit.assert_any_call("core", function="plan", before=ANY, after=7)
 
     def test_ordinary_validation_precedes_timing(self):
         lm = self.motion()
-        rec = lm.predict(dict(waypoints=[dict(gripper="open"), dict(gripper="open", ticks=101)]))
+        rec = lm.predict(dict(waypoints=[dict(gripper="open"), dict(gripper="open", ticks=401)]))
         self.assertFalse(rec["feasible"])
         self.rules.plan.assert_not_called()
         lm.rt.hooks.event.assert_not_called()
@@ -109,12 +109,13 @@ class TestCoreRuntime(unittest.TestCase):
 
     def test_chunking_keeps_one_command_and_total_time(self):
         lm = self.motion()
-        job = lm.atomic("move_tcp_delta", dict(dx=.01))
+        receipt = lm.predict(dict(waypoints=[dict(gripper="open", mode="dwell")]))
+        job = lm.wait(lm.run(receipt["id"])["id"])
         self.assertEqual(job["state"], "succeeded")
         self.assertEqual(job["postcondition"]["ticks"], 7)
-        self.rules.plan.assert_called_once_with(False, False, True, 1)
+        self.rules.plan.assert_called_once_with(True, False, False, 1)
         self.assertEqual(self.rules.execute.call_args_list, [
-            call(remaining, False, False, True) for remaining in (7, 4, 1)])
+            call(remaining, True, False, False) for remaining in (7, 4, 1)])
         self.assertEqual([round(c.args[2]["seconds"] * 20) for c in self.clock.call_args_list],
                          [3, 3, 1])
         lm.rt.link.command.assert_called_once()

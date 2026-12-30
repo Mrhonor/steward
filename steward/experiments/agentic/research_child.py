@@ -39,7 +39,7 @@ def _clock():
     return clock
 
 
-def _publish(state, previous=None):
+def _publish(state, previous=None, *, filename="state.json"):
     raw = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(raw) > _STATE_MAX:
         raise ValueError("Oversized research state")
@@ -50,10 +50,23 @@ def _publish(state, previous=None):
     path = Path(tmp.name)
     try:
         path.chmod(0o644)
-        path.replace(OUT / "state.json")
+        path.replace(OUT / filename)
     finally:
         path.unlink(missing_ok=True)
     return raw
+
+
+def _shutdown_phase(phase):
+    # Diagnostic only. Never replace the final state or prevent a cleanup callback.
+    try:
+        _publish(dict(phase=phase), filename="shutdown-phase.json")
+    except OSError:
+        pass
+
+
+def _cleanup(phase, close):
+    _shutdown_phase(phase)
+    close()
 
 
 def _shared(runtime, revision, request, component):
@@ -149,29 +162,37 @@ def _serve(trace, state):
     # Install both sandbox bindings before any module caches run_code or PluginProcess.
     from research_cells import install_client
 
-    install_client(str(LINKS / "cells"))
+    end_trial = install_client(str(LINKS / "cells"))
     from steward.ego.server import ego_api
 
     with ExitStack() as stack:
 
         def relay(listen, target, kind):
             proxy = Proxy(listen, target, kind).start()
-            stack.callback(proxy.close)
+            stack.callback(_cleanup, kind + "_relay", proxy.close)
             return proxy.port
 
         if os.environ.get("STEWARD_POINT_SAM_PORT"):
             os.environ["STEWARD_POINT_SAM_PORT"] = str(relay(0, LINKS / "point", "point"))
         robot = relay(0, LINKS / "robot", "robot")
         sam = relay(0, LINKS / "sam", "sam")
+        state["startup_phase"] = "identity"
+        _publish(state)
         runtime, identity = _runtime(robot, sam)
-        stack.callback(runtime.stop)
+        stack.callback(_cleanup, "runtime", runtime.stop)
+        state["startup_phase"] = "first_frame"
+        _publish(state)
         runtime.start()
+        state.update(startup_phase="bind", initial_warning=bool(getattr(runtime, "last_error", None)))
+        _publish(state)
         native = _bind(runtime)
+        state["startup_phase"] = "api"
+        _publish(state)
         api = ego_api(runtime, port=0, robot_identity=identity).start()
-        stack.callback(api.stop)
+        stack.callback(_cleanup, "ego_api", api.stop)
         relay(RETURN / "ego", api.port, "ego")
         stack.callback(runtime._stop_event.set)
-        state["ready"] = True
+        state.update(ready=True, startup_phase="ready")
         previous = None
         while not (INPUT / "stop").exists():
             # status() holds the plugin lock during callbacks. A snapshot of the
@@ -185,8 +206,10 @@ def _serve(trace, state):
             previous = _publish(state, previous)
             time.sleep(0.08)
         runtime._stop_event.set()
+        end_trial()
         (OUT / "terminal.json").write_text('{"reason":"stop"}', encoding="utf8")
     # Capture effects through shutdown, including the last motion callback.
+    _shutdown_phase("final_stats")
     state.update(
         ready=False,
         busy=False,
@@ -197,7 +220,7 @@ def _serve(trace, state):
 
 
 def main(trace):
-    state = dict(ready=False, busy=False, hooks={}, native={}, error=None, source_hits={})
+    state = dict(ready=False, busy=False, hooks={}, native={}, error=None, source_hits={}, startup_phase="loading")
     try:
         _publish(state)
         if (INPUT / "stop").exists():
@@ -211,6 +234,7 @@ def main(trace):
         if hasattr(trace, "coverage"):
             state["source_lines"] = trace.coverage()
         _publish(state)
+        _shutdown_phase("published")
         return 0
     except Exception as exc:
         # An invalid/oversized telemetry field must not prevent a bounded error state.

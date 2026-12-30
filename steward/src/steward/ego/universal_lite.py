@@ -9,7 +9,8 @@ from steward.ego.universal_plus import UniversalPlusRuntime
 from steward.ego.point_location import LOCATE
 from steward.ego.universal_runtime import _SkillAborted
 from steward.ego.lite_motion import LiteMotion
-from steward.ego.lite_port_motion import Rig, GUIDES, COMMON, xyzq
+from steward.ego.lite_execution import public_budget
+from steward.ego.lite_port_motion import Rig, GUIDES, COMMON, number, xyzq
 
 
 _LITE_ROUTES = {
@@ -34,11 +35,28 @@ class _MeasuredBody:
         if self.group not in GUIDES:
             raise ValueError('universal_lite requires a supported external robot profile')
         self.rig = Rig(rt.body)
+        # Validate the encoder chains used by FK, not the command interface.
+        # In particular, RoboCasa's virtual lift/reach cannot replace its encoders.
+        self._fk_joints = sorted({
+            joint['name'] for tip, _ in self.rig.tips.values()
+            for link in self.rig.chain(tip) for joint in self.rig.links[link]['joints']
+        })
         # Resolve explicit joint names against the same public identity as the native runtime.
         self.id = dict(rt._identity or {})
         self.id.setdefault('joints', list(self.rig.arm['limits']))
 
-    def body(self,s):
+    def body(self, s):
+        # Rig.fk permits sparse inputs for synthetic poses. Never fill in a
+        # missing encoder with zero when reporting actual robot measurements.
+        for field, keys in (('joints', self._fk_joints), ('odometry', ('x', 'y', 'yaw'))):
+            values = s.get(field) if isinstance(s, dict) else None
+            if not isinstance(values, dict):
+                raise ValueError(f'Missing or invalid {field} feedback')
+            for key in keys:
+                try:
+                    number(values.get(key))
+                except (ValueError, OverflowError) as exc:
+                    raise ValueError(f'Missing or invalid {field}.{key} feedback') from exc
         state = {k:s[k] for k in ('stamp','joints','grippers','odometry','ee_contact') if k in s}
         for key in self.rig.tips:
             field={'tcp_L':'tcp_left','tcp_R':'tcp_right','tcp':'tcp'}[key]
@@ -72,6 +90,14 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
         # Plus wraps bound native methods at construction. Dispatch after that wrapping.
         native_busy = self.binding.busy
         self.binding.busy = lambda: native_busy() or self.lite.busy()
+        # Compatibility skills share the same robot and cannot trust stale state either.
+        native_ready = self.binding.ready
+
+        def ready():
+            self.lite.require_clean()
+            return native_ready()
+
+        self.binding.ready = ready
         if self.legacy_skills:
             self._native_predict, self._native_run = self.predict, self.run
         else:
@@ -151,6 +177,10 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
                     frame=reply['frame_id'], waypoints=copy.deepcopy(data['waypoints']))
                 reply['canPlanWaypoints'] = True
                 reply['waypointVersion'] = self._cell_seq
+                if 'trialClock' not in reply:
+                    clock = public_budget(self.trial_clock)
+                    if clock is not None:
+                        reply['trialClock'] = clock
             return reply
 
     def _dispatch_predict(self, skill, params):
@@ -175,7 +205,12 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
         return False
 
     def receipt(self, rid):
-        return self.lite.receipt(rid) if self._lite_id(rid) else super().receipt(rid)
+        if self._lite_id(rid):
+            return self.lite.receipt(rid)
+        receipt = super().receipt(rid)
+        if self.lite.closed or self.lite.cleanup_failed:
+            receipt["expired"] = True
+        return receipt
 
     def job(self, jid):
         return self.lite.job(jid) if self._lite_id(jid) else super().job(jid)
@@ -185,9 +220,7 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
 
     def stop_motion(self):
         if self.lite.busy():
-            key = self.lite.current['id']
-            self.lite.stop()
-            return {'stopped':key}
+            return {'stopped':self.lite.stop()['stopped']}
         return super().stop_motion()
 
     def stop(self):
@@ -219,8 +252,8 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
                   if self.legacy_skills else ' Use move_arms or atomic commands only. ')
         guide = GUIDES[self.robot.group]
         if getattr(self, 'core_rules', None) is not None:
-            guide = guide.replace('1..100 default 8 at 20 Hz',
-                                  '1..100 at 20 Hz, default chosen by the planner, see predicted ticks')
+            guide = guide.replace('auto-scaled from motion distance when omitted',
+                                  'default chosen by the planner, see predicted ticks')
         s.update(motionAPI=guide+COMMON+policy+
                  'Use ego_run_python for fresh pose checks. Skill completion never verifies task success.',
                  measuredBody=self.robot.state(), engine=self.engine_name)

@@ -1,10 +1,12 @@
 """Interpret the three Lite policy expressions. Candidate source is never imported."""
 
 import ast
+import io
 from functools import lru_cache
 from itertools import product
 import operator
 from pathlib import Path
+import tokenize
 
 
 DEFAULT_SOURCE = Path(__file__).with_name("lite_policy_core.py").read_text(encoding="utf-8")
@@ -27,13 +29,13 @@ def _bounded(x):
     return x
 
 
-def _expression(node, names, depth=0):
+def _expression(node, names, depth=0, *, predicate=False):
     """Build closures over scalars only. Validate even unreachable branches."""
     if depth > 16:
         raise ValueError("Core expression is too deep")
 
     def child(expr):
-        return _expression(expr, names, depth + 1)
+        return _expression(expr, names, depth + 1, predicate=predicate)
 
     if isinstance(node, ast.Name) and node.id in names:
         return operator.itemgetter(names.index(node.id))
@@ -45,6 +47,11 @@ def _expression(node, names, depth=0):
         return lambda args: yes(args) if test(args) else no(args)
     if isinstance(node, ast.BinOp) and type(node.op) in _BINARY:
         left, right, op = child(node.left), child(node.right), _BINARY[type(node.op)]
+        # Only the read-only comparison of boolean motion predicates mirrors
+        # Python arithmetic. Squared millimetres can legitimately exceed 1e6.
+        # Literal bounds, tree limits and the native core's numeric bounds stay intact.
+        if predicate:
+            return lambda args: op(left(args), right(args))
         return lambda args: _bounded(op(left(args), right(args)))
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
         value_fn, op = child(node.operand), _UNARY[type(node.op)]
@@ -86,24 +93,24 @@ def _expression(node, names, depth=0):
     raise ValueError(f"Unsupported core expression: {type(node).__name__}")
 
 
-def _parse(source):
+def _parse(source, signatures=_SIGNATURES):
     if type(source) is not str or len(source) > 4096:
         raise ValueError("Core source must be a string of at most 4096 characters")
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, OverflowError) as exc:
         raise ValueError("Invalid core syntax") from exc
-    if len(tree.body) != 3:
-        raise ValueError("Expected exactly estimate, plan and execute")
+    if len(tree.body) != len(signatures):
+        raise ValueError("Expected exactly " + ", ".join(signatures))
     result = {}
     for f in tree.body:
-        if not isinstance(f, ast.FunctionDef) or f.name not in _SIGNATURES or f.name in result:
+        if not isinstance(f, ast.FunctionDef) or f.name not in signatures or f.name in result:
             raise ValueError("Unknown or duplicate core function")
         a = f.args
         if (f.decorator_list or f.returns or getattr(f, "type_params", None)
                 or a.posonlyargs or a.vararg or a.kwarg or a.kwonlyargs or a.defaults
                 or any(p.annotation for p in a.args)
-                or tuple(p.arg for p in a.args) != _SIGNATURES[f.name]
+                or tuple(p.arg for p in a.args) != signatures[f.name]
                 or len(f.body) != 1 or not isinstance(f.body[0], ast.Return)):
             raise ValueError(f"Preserve the signature of {f.name} and supply one return expression")
         expr = f.body[0].value
@@ -111,6 +118,41 @@ def _parse(source):
             raise ValueError("Expected a core expression of at most 128 AST nodes")
         result[f.name] = expr
     return result
+
+
+def _returns_bool(expr):
+    if isinstance(expr, ast.Constant):
+        return type(expr.value) is bool
+    if isinstance(expr, ast.Name):
+        return expr.id in ("base", "grip", "final")
+    if isinstance(expr, ast.BoolOp):
+        return all(_returns_bool(x) for x in expr.values)
+    if isinstance(expr, ast.IfExp):
+        return _returns_bool(expr.body) and _returns_bool(expr.orelse)
+    return isinstance(expr, ast.Compare) or (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not))
+
+
+def validate_execution_policy(source):
+    """Accept only side-effect-free, bounded scalar predicates in the robot overlay."""
+    common = ("distance_mm", "angle_deg")
+    flags = ("base", "grip")
+    signatures = {
+        "interrupt": common + ("previous_mm", "previous_deg", "remaining") + flags,
+        "reached": common + ("final",) + flags,
+        "report_budget": ("remaining_steps", "horizon_steps", "remaining_seconds"),
+        "report": common + flags,
+    }
+    expressions = _parse(source, signatures)
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(source.encode("utf8")).readline)
+    if encoding != "utf-8":
+        raise ValueError("Execution policies require UTF-8 source")
+    rules = {}
+    for name, expr in expressions.items():
+        fn = _expression(expr, signatures[name], predicate=True)
+        if not _returns_bool(expr):
+            raise ValueError(f"{name} must return a boolean on every branch")
+        rules[name] = (signatures[name], fn)
+    return rules
 
 
 def _ticks(value, limit):

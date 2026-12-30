@@ -1,8 +1,33 @@
-# steward-rsi：toy 装配任务的自我改进迭代
+# Universal RSI
 
 [English](README.md) | 中文
 
-这个可选包是在迭代拼飞机的过程中产生的一套流程：跑一批整局 → 逐局按环节打分（零件放上、孔对上、螺丝进孔、全部完成）→ 请一个强模型指出最差环节和只改一处的建议 → 从中间状态开局验证这一处改动 → 合并前再跑整局回归。在多卡 GPU 或昇腾 NPU 机器上运行。只用 Python 标准库，不修改 Steward 任何文件。
+Universal RSI 统一管理经验演练、基准评测和策略演化。原有 `steward-rsi` 命令继续可用。`evolve` 直接使用 [agentic](../experiments/agentic/README.zh.md) 中的三角色执行代码。
+
+## 启动 Universal RSI
+
+在仓库根目录使用 Python 3.11 或更高版本。离线预检会核对公开任务、策略和实验协议，不创建实验目录，也无需 SSH、机器人、模型或计算卡。
+
+```bash
+python -m pip install -e "steward/rsi[evolution]"
+python -m steward_rsi evolve --profile research --rounds 3 --controls 3 --memory v0 --state-dir ./runs/first --dry-run
+python -m steward_rsi evolve --profile research --controls 3 --memory v0 --worker-env
+```
+
+在两类 worker 准备任务前，将打印的开关写入各自受信任的本地配置。按 [worker 配置](../experiments/agentic/RSI.md) 和[研究模式说明](../experiments/agentic/RESEARCH.md) 设置本地路径、模型、镜像、SSH 和设备分配。在控制器上去掉第一条 `evolve` 命令的 `--dry-run` 即可启动，用相同参数恢复。新批次可通过 `--baseline /absolute/path/to/approved.json` 选择已批准的策略，并在两类 worker 上用 `RSI_BASELINE` 指向同一文件的本地副本。
+
+| 命令 | 用途 |
+| --- | --- |
+| `round` 和 `rehearse` | 按现有配置运行基准或装配迭代，查看逐局得分，演练 World-ICL 经验。 |
+| `evolve` | Explorer、Evolver 和 Verifier 共用固定基线，运行 1 至 99 轮。可选 `research`（默认，支持代码编辑的瘦身 Lite）、`lite`（双向 Lite）和 `bridge`。 |
+| `replay TAG CELL [--packet CELL]` | 将公开回合中记录的 Explorer 程序和传感器数据交给研究 worker 的隔离环境，检验代码对历史输入的响应。回放不推进仿真。 |
+| `report ./runs/first` | 在本地读取公开汇总。未完成完整公开评测的轮次不显示成功率。 |
+
+默认 `--backend broker` 使用控制器原有研究工具。`--backend native` 需要研究模式、显式配置的 Evolver 模型和固定的研发镜像。默认 `--memory off`。`--memory v0` 将基准运行器使用的内置 World-ICL 经验检索接入每次配对的 Explorer 提示。控制器固定检索代码和经验库摘要，worker 记录所选经验卡并在结束时复核提示。经验演练的更新不会改变进行中的批次。
+
+`--controls 3` 默认对每个公开任务独立测三次基线，按预定顺序选取首个与多数一致的有效回合作为证据。`--controls 1` 保留原来的单次对照。48 项公开任务与终审的 12 项任务分开统计。仅对结果发生变化的任务复测候选。`first_net` 表示首测成功数之差，`stable_net` 表示确认改动生效后，复现的新增成功数减去复现的退步数。经验证的正确性修复也可以晋升，成功率可能没有提高。两条路径均受[晋升规则](../experiments/agentic/RSI.md)约束。
+
+以下章节介绍原有的装配流程。该流程使用 Python 标准库，按零件、孔位和螺丝分阶段计分，支持从中间状态验证改动，再运行整局回归。
 
 ## 这个包能用来做什么
 

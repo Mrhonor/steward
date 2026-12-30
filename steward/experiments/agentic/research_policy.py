@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tomllib
 
-from research_workspace import TOOL_CONFIG, readable_files, validate_patch, patch_sha256
+from research_workspace import EXPLORER_PROMPT, TOOL_CONFIG, readable_files, validate_patch, patch_sha256
 
 
 def source():
@@ -68,11 +68,32 @@ def diff(before, after):
                 old.splitlines(), new.splitlines(), "before/" + name, "after/" + name, n=4, lineterm=""
             )
         )
+    if before.get("guidance", "") != after.get("guidance", ""):
+        lines.extend(difflib.unified_diff(
+            before["guidance"].splitlines(), after["guidance"].splitlines(),
+            "before/guidance.txt", "after/guidance.txt", n=4, lineterm=""))
     return "\n".join(lines)
+
+
+def explorer_text(files):
+    """Real startup instructions with a placeholder for the independent operator task."""
+    from lite_policy import render
+    changes = json.loads(files["robot"])["changes"]
+    body = changes[EXPLORER_PROMPT] if EXPLORER_PROMPT in changes else original(EXPLORER_PROMPT)
+    return render("<operator task>", body, files["guidance"], bidirectional=True)
+
+
+def prompt_review(parent, frozen, files):
+    """Use exactly the launcher's assembly, including omissions and the VLM notice."""
+    current = explorer_text(files)
+    return dict(candidate=current, changed_from_parent=current != explorer_text(parent),
+                changed_from_frozen=current != explorer_text(frozen))
 
 
 def semantic(changes):
     def parse(name, text):
+        if name == EXPLORER_PROMPT:
+            return " ".join(text.split())
         if name.endswith(".py"):
             return ast.dump(ast.parse(text))
         if name.endswith(".toml"):
@@ -84,11 +105,14 @@ def semantic(changes):
 
 def validate_delta(parent, frozen, candidate):
     from actors96 import _validate_native_change, validate_lite, _CORE_FILES
+    from lite_policy import split_guidance
 
     validate_lite(candidate)
     changes = decode(candidate["robot"])
     if candidate in (parent, frozen):
         return
+    # An inherited @omit must still resolve after the base text changes.
+    explorer_text(candidate)
     if candidate["robot"] == parent["robot"]:
         plain = lambda p: {k: p[k] for k in _CORE_FILES}
         _validate_native_change(plain(candidate), plain(parent), plain(frozen))
@@ -97,9 +121,18 @@ def validate_delta(parent, frozen, candidate):
         ):
             raise ValueError("Change only one library")
     else:
-        if any(candidate[k] != parent[k] for k in _CORE_FILES):
-            raise ValueError("Isolate a robot source change from a policy or core rewrite")
-        if semantic(changes) == semantic(decode(parent["robot"])):
+        if any(candidate[k] != parent[k] for k in _CORE_FILES if k != "guidance"):
+            raise ValueError("A robot edit may include Explorer instructions, not a core or library rewrite")
+        if ("recent" in split_guidance(parent["guidance"])[0]) != (
+                "recent" in split_guidance(candidate["guidance"])[0]):
+            raise ValueError("Keep the recent-programs runtime switch separate from robot edits")
+        before = semantic(decode(parent["robot"]))
+        after = semantic(changes)
+        edited = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+        code = edited - {EXPLORER_PROMPT}
+        if "src/steward/ego/lite_execution_policy.py" in code and len(code) > 1:
+            raise ValueError("Isolate an execution policy change from other source edits")
+        if not edited or (not code and explorer_text(parent) == explorer_text(candidate)):
             raise ValueError("Formatting-only change")
     for p in (parent, frozen):
         if len(diff(p, candidate)) > 48000:

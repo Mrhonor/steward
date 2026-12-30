@@ -12,6 +12,7 @@ _native = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_native)
 DEFAULT_SOURCE = _native.DEFAULT_SOURCE
 compile_rules = _native.compile_rules
+validate_execution_policy = _native.validate_execution_policy
 changed_functions = _native.changed_functions
 FUNCTIONS = ("estimate", "plan", "execute")
 NAME = "lite_policy_core.py"

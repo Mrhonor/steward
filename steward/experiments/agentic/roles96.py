@@ -7,6 +7,7 @@ import os
 from link96 import ROOT, STATE, load, save
 import time
 from actors96 import core_enabled, evolve, review, lite_enabled, subtraction
+from evolver_session import Corrections, tracked
 from baseline96 import load_baseline, policysha
 from promotion96 import review_catalog
 import hashlib
@@ -46,16 +47,21 @@ def model(n, kind, fn, inputs, history):
     f = path(n, kind)
     if f.exists():
         return load(f)
-    feedback = list(history)
-    for attempt in range(3):
+    corrections = Corrections(n, kind, inputs)
+    instruction = "请按输出格式和可用的接口重做。"
+    feedback = list(history) + [dict(format_error=s, requirement=instruction) for s in corrections.reasons]
+    for attempt in range(len(corrections.reasons), 3):
         try:
-            result = fn(*inputs, feedback)
+            with corrections.scope():
+                result = fn(*inputs, feedback)
             return save(f, result)
         except (ValueError, RuntimeError, SyntaxError) as exc:
             print(type(exc).__name__, str(exc)[:180], flush=True)
             if attempt == 2:
                 raise
-            feedback.append(dict(format_error=str(exc)[:160], requirement="请按输出格式和可用的接口重做。"))
+            reason = str(exc)[:160]
+            corrections.add(reason)
+            feedback.append(dict(format_error=reason, requirement=instruction))
             time.sleep(3)
 
 
@@ -86,7 +92,7 @@ schedule a trial, or change promotion rules here."""
     if online:
         task += """
 Alternatively choose revise_once to test a DIFFERENT mechanism or obtain new evidence in
-this round. Name the smallest reversible experiment, trigger and negative control in next_question.
+this round. Name a high-impact reversible experiment, trigger and negative control in next_question.
 You explicitly authorize next_round if that attempt again keeps or rolls back without a
 changed submission. A real change receives fresh independent review and resets this condition.
 Do not spend this attempt rereading the same archive. Development probes are unscored."""
@@ -95,6 +101,9 @@ Do not spend this attempt rereading the same archive. Development probes are uns
     review = next((item["verifier"] for item in reversed(history) if "verifier" in item), {})
     data = compact(dict(evidence=evidence, action=candidate["operation"], rationale=candidate["rationale"],
                         verifier=review, assessment=assessment, development_probes=probes))
+    corrections = [row["format_error"] for row in history if "format_error" in row]
+    if corrections:
+        data["format_errors"] = corrections[-2:]
     result = actors96._ask("evolver-direction", task, data, schema, None)
     if result.get("decision") not in (retry, "next_round") or any(
             not result.get(k,"").strip() for k in ("evidence","reason","next_question")):
@@ -105,6 +114,7 @@ Do not spend this attempt rereading the same archive. Development probes are uns
     return result
 
 
+@tracked
 def propose(n, parent, history, targets, baseline):
     """A returned research draft stays on the same public question until resolved."""
     evidence = load(path(n, "evidence"))
@@ -113,6 +123,14 @@ def propose(n, parent, history, targets, baseline):
     previous = parent
     reviewer = partial(review, round_parent=parent) if core_enabled() else review
     research = "robot" in base
+    if research:
+        from correctness96 import enabled
+        if enabled(STATE):
+            reviewer = partial(reviewer, repairs=True)
+    topic = None
+    if research:
+        import research_topics
+        review_topics = research_topics.enabled(n, path)
     prior_review = None
     conditional_exit = None
     for attempt in count():
@@ -127,12 +145,24 @@ def propose(n, parent, history, targets, baseline):
         if lite_enabled():
             audit_context = feedback
             if "robot" in base:
-                from research_session import Lab
+                from evolver_codex import enabled
+                if enabled():
+                    from native_research import NativeLab as Lab
+                else:
+                    from research_session import Lab
                 lab = Lab(n, attempt, previous, parent, base, evidence, catalog, feedback)
+                lab.topic_survey = review_topics and not attempt
+                lab.topic_review = topic
                 phase = f"第 {attempt} 次改稿" if attempt else "首稿"
                 note(n, f"第 {n} 轮 · Evolver {phase}调查源码与公开轨迹")
                 lab.investigate()
+                if lab.topic_survey:
+                    note(n, f"第 {n} 轮 · 研究选题评审 · Evolver 提案与 Verifier 独立比较")
+                    topic = research_topics.choose(n, lab, evidence, policysha(parent), history, model, path)
+                    lab.topic_review = topic
                 current = dict(investigation=lab.context())
+                if topic:
+                    current["topic_review"] = topic
                 audit_context = feedback + [dict(current, previous_investigation=lab.inherited)]
                 feedback = feedback + [current]
             stage = "独立审查原生函数，再审查策略层" if core_enabled() else "独立减法审查"

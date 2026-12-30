@@ -2,13 +2,28 @@
 
 import ast
 import json
+import re
 from collections import Counter
 from functools import lru_cache
 
 from catalog96 import identity, load_taxonomy
 from telemetry import reference_id
 
-RULESET = "transfer-v3"
+RULESET = "transfer-v4"
+LEGACY_RULESET = "transfer-v3"
+
+
+def promotion_rules(*records):
+    """New campaigns use the current rule. Preserve the rule of a sealed comparison."""
+    rules = RULESET
+    seen = False
+    for record in records:
+        if "rules" in record:
+            value = record["rules"]
+            if value not in (RULESET, LEGACY_RULESET) or (seen and rules != value):
+                raise ValueError("Unknown or conflicting promotion rules")
+            rules, seen = value, True
+    return rules
 
 
 @lru_cache(maxsize=1)
@@ -31,7 +46,7 @@ def review_catalog(public, targets, baseline):
                 benchmark=k[0],
                 index=k[1],
                 body=row["body"],
-                instruction=row["instruction"],
+                catalog_description=row["instruction"],
                 skill=skill(row),
                 original=k in targets,
                 baseline_success=baseline.get(k),
@@ -98,21 +113,74 @@ def _definitions(policy):
     }
 
 
-def no_exposure(parent, candidate, control, first, repeats):
+def robot_code_changed(parent, candidate):
+    if parent.get("robot") == candidate.get("robot"):
+        return False
+    if "guidance" not in parent:
+        return True
+    from research_workspace import EXPLORER_PROMPT
+    a, b = (json.loads(p["robot"])["changes"] for p in (parent, candidate))
+    for changes in (a, b):
+        changes.pop(EXPLORER_PROMPT, None)
+    return a != b
+
+
+def prompt_change(parent, candidate):
+    """Compare the complete policy to the frozen control, not to the preceding draft."""
+    from research_workspace import EXPLORER_PROMPT
+    from lite_policy import split_guidance
+    if "robot" not in parent or "guidance" not in parent:
+        return None
+    a, b = (json.loads(p["robot"])["changes"] for p in (parent, candidate))
+    base_changed = a.pop(EXPLORER_PROMPT, None) != b.pop(EXPLORER_PROMPT, None)
+    def visible(p):
+        omitted, text = split_guidance(p["guidance"])
+        return omitted - {"recent"}, text
+    if not base_changed and visible(parent) == visible(candidate):
+        return None
+    mixed = a != b or any(parent.get(k) != candidate.get(k) for k in ("core", "helpers", "guards"))
+    return "joint" if mixed else "prompt"
+
+
+def prompt_delivered(control, first, repeat):
+    """Check both rendered text and task-independent template, never infer use."""
+    changed = []
+    for key in ("promptSha256", "templateSha256"):
+        a, b, c = (row.get(key) for row in (control, first, repeat))
+        if not all(isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for v in (a, b, c)):
+            return None
+        if b != c:
+            raise ValueError("Explorer received different instructions in a repeat")
+        changed.append(a != b)
+    if changed[0] != changed[1]:
+        raise ValueError("Template and complete prompt disagree for the same task")
+    return all(changed)
+
+
+def policy_exposure(prompt, rules):
+    """In v4 a delivered instruction can change the route before any new code runs."""
+    promotion_rules({"rules": rules})
+    return prompt == "prompt" or (prompt == "joint" and rules == RULESET)
+
+
+def no_exposure(parent, candidate, control, first, repeats, *, rules=RULESET):
     """The unit of evaluation is the delivered policy, not a named Python function.
 
     A guidance change is visible from the start. For code-only changes require
     a reference to a changed function in the control or both candidate attempts.
     Missing evidence is neutral. A reference alone does not show causation.
     """
-    if parent.get("robot") != candidate.get("robot"):
+    prompt = prompt_change(parent, candidate)
+    missing = {k for k in repeats if prompt and not prompt_delivered(control[k], first[k], repeats[k])}
+    if policy_exposure(prompt, rules):
+        return missing
+    if robot_code_changed(parent, candidate):
         from research_policy import source
         from research_trace import build
         def active_source(row):
             return {key for key, count in row.get("source_hits", {}).items()
                     if type(count) is int and count > 0}
         plans = None
-        missing = set()
         for k in repeats:
             matched = active_source(first[k]) & active_source(repeats[k])
             if any(not key.endswith("]") for key in matched):
@@ -138,8 +206,8 @@ def no_exposure(parent, candidate, control, first, repeats):
             # Timing changes clamped to the same final interval do not qualify.
             def active(row):
                 return {k for k,v in counters(row.get("native_core")).items() if v["changed"]}
-            return {k for k in repeats if not (native & active(first[k]) & active(repeats[k]))}
-    if parent["guidance"] != candidate["guidance"]:
+            return missing | {k for k in repeats if not (native & active(first[k]) & active(repeats[k]))}
+    if parent["guidance"] != candidate["guidance"] and prompt != "joint":
         return set()
     before, after = _definitions(parent), _definitions(candidate)
     changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
@@ -147,7 +215,7 @@ def no_exposure(parent, candidate, control, first, repeats):
     def referenced(row, definitions):
         return changed.intersection(definitions, row.get("injected_references", ()))
 
-    return {
+    return missing | {
         k
         for k in repeats
         if not referenced(control[k], before)
@@ -155,8 +223,9 @@ def no_exposure(parent, candidate, control, first, repeats):
     }
 
 
-def transfer(change, reruns, targets, panel, *, unexposed=()):
-    """Use confirmed changes for every gate, including the group balances."""
+def transfer(change, reruns, targets, panel, *, unexposed=(), joint=False, rules=RULESET):
+    """Score paired, exposed repeats. Breadth and held-out examples describe generality."""
+    promotion_rules({"rules": rules})
     gains, losses = _sets(change)
     review = reassess(change, reruns, unexposed=unexposed)
     stable = set(review["repeated"])
@@ -175,15 +244,24 @@ def transfer(change, reruns, targets, panel, *, unexposed=()):
 
     skills = by(lambda k: skill(panel[k]))
     platforms = by(lambda k: k[0])
-    breadth = max(sum(v > 0 for v in counts.values()) for counts in (skills, platforms))
     outside = sorted(stable - set(map(tuple, targets)))
     reasons = []
     if review["stable_net"] <= 0:
         reasons.append("复现收益未超过复现退步")
-    if breadth < 2:
-        reasons.append("净收益尚未跨两类技能或两个平台")
-    if not outside:
-        reasons.append("原始样例之外缺少可复现的新增成功")
+    if rules == LEGACY_RULESET:
+        breadth = max(sum(v > 0 for v in counts.values()) for counts in (skills, platforms))
+        if breadth < 2:
+            reasons.append("净收益尚未跨两类技能或两个平台")
+        if not outside:
+            reasons.append("原始样例之外缺少可复现的新增成功")
+    extra = {}
+    if joint and rules == LEGACY_RULESET:
+        # Preserve both historical v3 balances. New joint trials already use
+        # the full delivered policy, including rerouted gains and losses.
+        whole = transfer(change, reruns, targets, panel, rules=rules)
+        extra["joint_policy"] = whole
+        if not whole["eligible"]:
+            reasons.append("整份代码与提示词的配对结果未通过迁移标准")
     return dict(
         eligible=not reasons,
         reasons=reasons,
@@ -195,6 +273,7 @@ def transfer(change, reruns, targets, panel, *, unexposed=()):
         outside=outside,
         by_skill=skills,
         by_platform=platforms,
+        **extra,
     )
 
 
@@ -209,4 +288,5 @@ def private_totals(change, reruns, *, unexposed=()):
 
 def shareable(transfer_result, audit):
     """Never return private identifiers to a model."""
-    return transfer_result["eligible"] and audit["stable_net"] >= 0
+    return (transfer_result["eligible"] and audit["stable_net"] >= 0
+            and ("joint_policy" not in transfer_result or audit.get("joint_stable_net", -1) >= 0))

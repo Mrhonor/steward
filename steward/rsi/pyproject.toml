@@ -6,11 +6,15 @@ build-backend = "setuptools.build_meta"
 name = "steward-rsi"
 version = "0.1.0"
 readme = "README.md"
-description = "Opt-in batch runner, scorer and advisor loop for Steward toy-assembly self-improvement rounds"
+description = "Universal RSI for Steward benchmark rehearsal, policy evolution and verification"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+evolution = ["jsonschema>=4"]
+
 [project.scripts]
+universal-rsi = "steward_rsi.__main__:main"
 steward-rsi = "steward_rsi.__main__:main"
 
 [tool.setuptools.packages.find]
