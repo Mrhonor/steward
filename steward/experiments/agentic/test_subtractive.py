@@ -70,7 +70,7 @@ def verdict(trial=False):
 
 class Subtractive(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal_lite"))
+        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal"))
         os.environ.pop("RSI_BASELINE", None)
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(roles, "STATE", self.root))

@@ -1,6 +1,6 @@
 # NPU 渲染与本机 SAM 3
 
-以下命令从 `steward/experiments/agentic` 执行，适用于独立 Linux 实验副本。Bridge 与 Universal Lite 共用端口。物理模拟在各基准自己的 Python 环境里运行，渲染工作进程和 SAM 3 各自只看见分配的物理卡。`port96.py` 默认使用 `auto`，分配卡后优先 T4。使用 `--renderer t2` 或设置 `STEWARD_BENCH_RENDERER=t2` 可复查旧版简化材质。
+以下命令从 `steward/experiments/agentic` 执行，适用于独立 Linux 实验副本。Bridge 与 Universal 共用端口。物理模拟在各基准自己的 Python 环境里运行，渲染工作进程和 SAM 3 各自只看见分配的物理卡。`port96.py` 默认使用 `auto`，分配卡后优先 T4。使用 `--renderer t2` 或设置 `STEWARD_BENCH_RENDERER=t2` 可复查旧版简化材质。
 
 ## 准备
 

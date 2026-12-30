@@ -12,6 +12,8 @@ import { defineTool, type InferValue, type ToolDefinition } from '@deepseek-ai/d
 import { EgoError, recordingId } from '@steward/dsh-ego'
 import type { EgoService, JsonObject, PredictionReceipt, SkillJob } from '@steward/dsh-ego'
 
+import { motionView, predictionFields, researchPython, universalTools } from './universal.ts'
+
 export const name = 'steward-tool-ego'
 export const inject = ['tools', 'ego', 'attachments']
 
@@ -105,21 +107,24 @@ function modelLocation(value: Json): Json {
 }
 
 function profileTools(ego: EgoService, profile: string | undefined, attachments?: Context['attachments']): ToolDefinition[] {
-  return profile === 'toy' ? assemblyTools(ego) : standardTools(ego)
+  if (profile === 'toy') return assemblyTools(ego)
+  const capabilities = ego.universalCapabilities?.()
+  if (!capabilities) return standardTools(ego)
+  const python = researchPython(ego, provider => pythonTool(provider, attachments))
+  return universalTools(ego, [
+    ...standardTools(ego, capabilities.explicitWaypoints), python, ...pluginTools(ego),
+  ], capabilities.explicitWaypoints)
 }
 
-// The experiment installer selects these factories in a private build.
 function pluginTools(ego: EgoService): ToolDefinition[] {
   const name = { type: 'string', description: 'Bundle name, ASCII letter followed by letters, digits, _ or -.' } as const
   const revision = { type: 'number', description: 'Expected revision from the last inspection or test.' } as const
-  const source = { type: 'string', description: 'Complete isolated Python with one or more on_* hooks. See ego_estimator_inspect for signatures. Use ctx["state"] for memory.' } as const
-  const frames = { type: 'number', description: 'Replay 1 to 8 recent native RGB-D frames, default 4. Python-only uses the current exposure.' } as const
+  const source = { type: 'string', description: 'Complete isolated Python defining on_estimate, on_plan and on_motion. See ego_estimator_inspect for signatures. Use ctx["state"] for memory.' } as const
   const operations = [
     ['inspect', 'Inspect the Python hook API. on_estimate reads RGB-D, on_plan shapes or vetoes plans, and on_motion monitors running skills. Check ctx.execution.stage and base_motion for every skill including place. Share ctx["state"] across hooks.'],
     ['status', 'Read the current revision, active hooks, latest proposals, obstacle layer, counts, faults and available native passes.'],
-    ['select', 'Select the full set of optional native passes by names from ego_plugin_status. [] returns to core only. Keeps Python hooks. Predict again after changing.'],
-    ['test', 'Test hooks on sensor samples in a disposable sandbox. Preview uses synthetic navigation and issues no commands. It cannot validate actual place, dock or retreat behavior.'],
-    ['install', 'Install optional on_estimate, on_plan and on_motion hooks together in one sandbox. Read ego_estimator_inspect first. Monitor base and carried load for every skill, including place. Predict again after edits.'],
+    ['test', 'Test all three hooks on the current sensor sample in a disposable sandbox. Preview uses synthetic navigation and issues no commands. It cannot validate actual place, dock or retreat behavior.'],
+    ['install', 'Install on_estimate, on_plan and on_motion hooks together in one sandbox. Read ego_estimator_inspect first. Monitor base and carried load for every skill, including place. Predict again after edits.'],
     ['update', 'Validate and replace the named Python bundle with fresh memory. Failed validation preserves the live revision. Predict again after edits.'],
     ['rollback', 'Restore the previous Python bundle with fresh memory. Does not rewind the robot or its observations.'],
     ['remove', 'Unload the Python bundle. The active perception mode and explicit ego_run_python corrections stay in effect.'],
@@ -130,11 +135,8 @@ function pluginTools(ego: EgoService): ToolDefinition[] {
     return defineTool({
       name: action === 'inspect' ? 'ego_estimator_inspect' : 'ego_plugin_' + action,
       description,
-      parameters: { ...(action === 'select' ? {
-        names: { type: 'array' as const, items: { type: 'string' as const }, required: true, description: 'Native plugin names from the catalog. Empty disables all.' },
-        revision: { ...revision, required: true },
-      } : !read ? { name: { ...name, required: true }, revision } : {}),
-        ...(code && { source: { ...source, required: true }, frames }) },
+      parameters: { ...(!read && { name: { ...name, required: true }, revision }),
+        ...(code && { source: { ...source, required: true } }) },
       output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
       async execute(args, exec) {
         return json(await ego.estimatorPlugin({ ...args, action }, exec.signal))
@@ -143,7 +145,7 @@ function pluginTools(ego: EgoService): ToolDefinition[] {
   })
 }
 
-function pythonTool(ego: EgoService, attachments?: Context['attachments']): ToolDefinition {
+function pythonTool(ego: Pick<EgoService, 'runPerceptionPython'>, attachments?: Context['attachments']): ToolDefinition {
   return defineTool({
     name: 'ego_run_python',
     description: 'Run Python once on a fresh RGB-D sample without commanding motion. Reuse re-executes the program. Continuous monitoring requires a runtime hook. '
@@ -180,7 +182,9 @@ function pythonTool(ego: EgoService, attachments?: Context['attachments']): Tool
   })
 }
 
-function standardTools(ego: EgoService): ToolDefinition[] {
+function standardTools(ego: EgoService, explicitWaypoints?: boolean): ToolDefinition[] {
+  const nativeSkills = ['regrasp_upright', 'assemble_onto', 'fasten_onto', 'seat_screw', 'drive_screw', 'flip_assembly', 'insert_screw_into_hole', 'navigate', 'pick', 'place', 'pour', 'wipe', 'open', 'close'] as const
+  const universal = explicitWaypoints !== undefined
   return [
     defineTool({
       name: 'ego_state',
@@ -383,7 +387,7 @@ function standardTools(ego: EgoService): ToolDefinition[] {
         + 'A correction proposal keeps the measured centre: re-identify the object, predict pick, then predict '
         + 'the supplied place parameters and reobserve. Confirm asymmetric features before accepting a directed orientation.',
       parameters: {
-        skill: { type: 'string', enum: ['regrasp_upright', 'assemble_onto', 'fasten_onto', 'seat_screw', 'drive_screw', 'flip_assembly', 'insert_screw_into_hole', 'navigate', 'pick', 'place', 'pour', 'wipe', 'open', 'close'], required: true, description: 'Skill to predict.' },
+        skill: { type: 'string', enum: nativeSkills, required: true, description: 'Skill to predict.' },
         turnOver: { type: 'boolean', description: 'flip_assembly: turn the assembly over (default true); false lifts and sets down to inspect following.' },
         drive: { type: 'boolean', description: 'fasten_onto: false seats screws without using a powered driver; default false; explicitly set true to drive. Action choice only, independent of environment mode.' },
         correctOnce: { type: 'boolean', description: 'Simple seating: observe and compensate a fresh out-of-capture landing error (default true).' },
@@ -411,9 +415,26 @@ function standardTools(ego: EgoService): ToolDefinition[] {
         flip: { type: 'boolean', description: 'place: turn the held object upside down before setting it down. pick: take it so that it can be turned over later; some arms take it tilted for that, and a place with flip says when the object must be picked again with flip.' },
         roll: { type: 'number', description: 'place: tip the held object about the arm before setting it down, radians (π/2 = 90° onto its side). Not together with flip. drive_screw: optional stand angle (default ±π/2, bit down).' },
         clearance: { type: 'number', description: 'place, pour: least gap in metres kept to objects already on the surface (default 0.015). With an offset, 0 allows contact or overlap (interlocking pieces, stacking): the spot is used exactly as requested, never shifted aside. Screw-hole alignment always uses 0.' },
+        ...(universal && predictionFields(nativeSkills, explicitWaypoints)),
       },
       output: { schema: JSON_OUTPUT, render: (_a, v) => text(v) },
       async execute(args, exec) {
+        if (universal) {
+          const { skill, ...params } = args
+          if (skill === 'move_arms') {
+            const keys = Object.keys(params)
+            if (!explicitWaypoints || keys.length !== 1 || !['waypoints', 'program_id'].includes(keys[0])) {
+              throw new Error('move_arms takes exactly one of waypoints or program_id')
+            }
+            const receipt = await ego.predict(skill, params, exec.signal)
+            return json({ ...receipt, receipt: receipt.id })
+          }
+          if ('waypoints' in params || 'program_id' in params) throw new Error('Use move_arms for waypoints or program_id')
+          if (skill === 'fasten_onto' && params.drive === undefined) params.drive = false
+          const r = await ego.predict(skill, params, exec.signal)
+          return json({ ...receiptView(r), ...telemetry(r), plan: r.plan, plugin: r.plugin,
+            ...(explicitWaypoints && { motion: motionView(r) }) })
+        }
         const params: JsonObject = {}
         // Tool default is seating; powered driving is an explicit action choice.
         if (args.skill === 'fasten_onto' && args.drive === undefined) params.drive = false

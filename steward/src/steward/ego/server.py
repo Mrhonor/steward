@@ -13,28 +13,23 @@ between pieces/rotations; snapshot acquisition still completes at its scheduled 
 
 from __future__ import annotations
 
-from steward.assembly_profile import enabled as _assembly_enabled
-
-
 import os
 from concurrent.futures import CancelledError
+from typing import TYPE_CHECKING
 
+from steward.assembly_profile import enabled as _assembly_enabled
 from steward.ego.identity import EgoIdentity
 from steward.ego.point_location import LOCATE, add_location_routes
-if os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() == "universal_lite":
-    from steward.ego.universal_lite import UniversalLiteRuntime as EgoRuntime
-elif os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() == "universal_plus":
-    from steward.ego.universal_plus import UniversalPlusRuntime as EgoRuntime
-elif os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}:
-    from steward.ego.universal_runtime import UniversalEgoRuntime as EgoRuntime
-else:
-    from steward.ego.runtime import EgoRuntime
 from steward.ego.skill_catalog import PUBLIC_SKILLS
 from steward.ego.world_icl_ledger import normalize_world_icl_mode, world_icl_enabled, world_icl_mode
 if _assembly_enabled():
     from steward.ego.public import public_json
 from steward.net import NO_CONTENT, CancellableHandler, HttpError, JsonServer
 from steward.viewloop import ViewSettings, frame_response
+
+
+if TYPE_CHECKING:
+    from steward.ego.runtime import EgoRuntime
 
 
 # Requests that neither change the robot's state nor draw on the world's randomness; all others are
@@ -73,19 +68,19 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
                 raise HttpError(500, f"{type(exc).__name__}: {exc}") from None
         return wrapped
 
-    universal_or_macro = getattr(runtime, "_is_universal", False) or getattr(runtime, "_is_direct_macro", False)
+    universal = getattr(runtime, "_is_universal", False)
 
     # Program requests have episode-local audits and must stay out of world replay.
-    has_programs = getattr(runtime, "engine_name", None) in {"universal_lite", "universal_plus"}
-    program_routes = runtime.plus_routes() if has_programs else {}
+    has_programs = callable(getattr(runtime, "program_routes", None))
+    program_routes = runtime.program_routes() if has_programs else {}
 
     def recorded(route, fn):
         if route in UNRECORDED or route in program_routes or route == LOCATE:
             return fn
-        if universal_or_macro and route in _UNIVERSAL_UNRECORDED:
+        if universal and route in _UNIVERSAL_UNRECORDED:
             return fn
         method, path = route
-        if universal_or_macro and route == ("GET", "/ego/summary"):
+        if universal and route == ("GET", "/ego/summary"):
             def _recorded_summary(q, b):
                 active = runtime.world_icl_active() if hasattr(runtime, "world_icl_active") else world_icl_enabled()
                 if active:
@@ -102,13 +97,13 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         runtime.body_controls = BodyControls(runtime, robot_identity, _body_joints(runtime))
         runtime.executor.run_work_block = runtime.body_controls.execute
     routes = _routes(runtime)
-    if universal_or_macro or getattr(runtime, "supports_observation_requests", False):
+    if universal or getattr(runtime, "supports_observation_requests", False):
         routes[("POST", "/ego/observe")] = lambda q, b: runtime.observe(b)
         routes[("POST", "/ego/capture-cameras")] = lambda q, b: runtime.capture_cameras()
         routes[("GET", "/ego/camera-calibration")] = lambda q, b: runtime.camera_calibration()
         routes[("GET", "/ego/gripper-pose")] = lambda q, b: runtime.gripper_pose()
         routes[("GET", "/sensors/cameras")] = lambda q, b: runtime.capture_cameras()
-    if universal_or_macro:
+    if universal:
         routes.update(_universal_extra_routes(runtime))
     if getattr(runtime, "_is_universal", False) and hasattr(runtime, "read_status"):
         def query_objects(q, b):
@@ -131,7 +126,7 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
 
         for path in ("/ego/summary", "/ego/state", "/skill/status"):
             routes["GET", path] = with_snapshot(path, routes["GET", path])
-    if universal_or_macro:
+    if universal:
         routes[("POST", "/ego/pixel-to-3d")] = lambda q, b: runtime.pixel_to_3d(b)
         routes[("POST", "/ego/depth-patch")] = lambda q, b: runtime.depth_patch(b)
         routes[("POST", "/ego/color-blobs")] = lambda q, b: runtime.color_blobs(b)
@@ -139,7 +134,7 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         routes[("POST", "/ego/gripper")] = lambda q, b: runtime.actuate_gripper(b)
         routes[("POST", "/ego/base-delta")] = lambda q, b: runtime.base_delta(b)
     routes.update(program_routes)
-    if not (has_programs or universal_or_macro) and hasattr(getattr(runtime, "estimator", None), "link_pose"):
+    if not (has_programs or universal) and hasattr(getattr(runtime, "estimator", None), "link_pose"):
         add_location_routes(runtime, routes)
     for route in getattr(runtime, "unsupported_ego_routes", ()):
         routes.pop(route, None)
@@ -168,7 +163,8 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
                                       arms=runtime.selectable_arms, fixed_base=runtime.fixed_base,
                                       fixed_heading=getattr(runtime, "fixed_heading", False),
                                       head_recording="head_camera" in sensors and ("POST", "/ego/rgb/record/start") in handlers,
-                                      prediction=("POST", "/ego/predict") in handlers)
+                                      prediction=("POST", "/ego/predict") in handlers,
+                                      universal=universal and has_programs)
         from steward.embodiments import EMBODIMENTS
 
         guide = EMBODIMENTS.get(identity.embodiment, {}).get("description")
@@ -196,7 +192,7 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         import sys
         print('STEWARD_EGO_INTERFACE ' + json.dumps({
             'profile': 'toy', 'module': __file__,
-            'runtimeModule': sys.modules[EgoRuntime.__module__].__file__,
+            'runtimeModule': sys.modules[type(runtime).__module__].__file__,
             'skills': PUBLIC_SKILLS,
             'routes': sorted(f'{method} {path}' for method, path in handlers),
         }), file=sys.stderr)
@@ -232,7 +228,7 @@ def _body_joints(runtime):
 
 
 def _universal_extra_routes(runtime) -> dict:
-    """World-ICL & extended relational query routes registered exclusively for universal/direct-macro runtimes."""
+    """World-ICL & extended relational query routes registered exclusively for Universal runtimes."""
     def _world_icl_active():
         return runtime.world_icl_active() if hasattr(runtime, "world_icl_active") else world_icl_enabled()
 

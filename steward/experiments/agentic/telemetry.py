@@ -189,7 +189,7 @@ def _lite_counts(d, report, issues, dispatched, samples, jobs, commands, complet
 def motion_stats(d, issues, report, *, closed=True, on_command=None):
     """Read one engine's motion ledger. Return only counts and fixed terminal labels."""
     engine = report.get("engine")
-    native = engine in ("universal_lite", "universal_plus") or (
+    native = engine in ("universal", "universal_lite", "universal_plus") or (
         not engine and safe_file(d / "native_hooks.jsonl")
     )
     plan_file = "native_hooks.jsonl" if native else "plans.jsonl"
@@ -208,7 +208,7 @@ def motion_stats(d, issues, report, *, closed=True, on_command=None):
     started, completed, programs = set(), set(), set()
     states = Counter()
     dispatched, samples = {}, Counter()
-    reconcile = engine == "universal_lite" and closed
+    reconcile = engine in ("universal", "universal_lite") and closed
     actions = commands = plans = rejected = jobs = program_jobs = program_plans = 0
     last_port_end = False
     for row in events(d / "actions.jsonl", issues):

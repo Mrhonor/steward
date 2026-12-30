@@ -280,8 +280,8 @@ class TestRSI(unittest.TestCase):
     def test_isolated_execution_separates_requests_from_confirmed_archive(self):
         with TemporaryDirectory() as temp, patch.object(telemetry, "alive", return_value=True):
             path = Path(temp) / "x1010-libero-3"
-            link96.save(path / "run.json", dict(group="libero", index=3, engine="universal_lite"))
-            link96.save(path / "initial.json", dict(engine="universal_lite", isolated=True))
+            link96.save(path / "run.json", dict(group="libero", index=3, engine="universal"))
+            link96.save(path / "initial.json", dict(engine="universal", isolated=True))
             link96.save(path / "start.json", dict(start=1))
             link96.save(path / "steps.json", dict(steps=15, limit=600))
             calls = [dict(type="tool_call", tool="ego_run_python", arguments="SECRET"),

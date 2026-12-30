@@ -15,7 +15,7 @@ SAM = EGO + "segmenter.py"
 ADD = EGO + "query_vocabulary.py"
 CONF = "config/ego_research_tools.json"
 TRACE = "evidence/b-libero-42/frames/1/"
-JS = "experiments/agentic/dsh/lite_tools.js"
+UNIVERSAL_TS = "dsh/packages/dsh-tool-ego/src/universal.ts"
 TS = "dsh/packages/dsh-tool-ego/src/index.ts"
 
 
@@ -47,13 +47,15 @@ class TestResearchWorkspace(unittest.TestCase):
     def test_projection_and_line_numbers(self):
         allowed = {
             SAM,
-            JS,
+            UNIVERSAL_TS,
             TS,
             EGO + "python_worker.py",
             EGO + "lite_core_rules.py",
             EGO + "plus_bench_hooks.py",
             EGO + "rsi_runtime.py",
             EGO + "rsi_objects.py",
+            "experiments/agentic/hooks/geometry_helpers.py",
+            "experiments/agentic/universal/prompt.txt",
             "config/segmentation.toml",
         }
         for p in allowed - {SAM}:
@@ -140,10 +142,11 @@ class TestResearchWorkspace(unittest.TestCase):
     def test_protected_files_and_noncanonical_paths(self):
         paths = [
             TS,
-            JS,
+            UNIVERSAL_TS,
             EGO + "server.py",
             EGO + "plugin_worker.py",
             EGO + "rsi_objects.py",
+            "experiments/agentic/hooks/geometry_helpers.py",
             EGO + "lite_policy_core.py",
             EGO + "lite_core_rules.py",
             "experiments/agentic/campaign96.py",
@@ -209,7 +212,7 @@ class TestResearchWorkspace(unittest.TestCase):
         for name in (policy, fixed, kernel):
             put(self.source, name, (Path(__file__).resolve().parents[2] / name).read_text(encoding="utf8"))
         src = (self.source / policy).read_text()
-        edited = src.rsplit("return False", 1)[0] + "return distance_mm > 30 or angle_deg > 15\n"
+        edited = src.rsplit("return ", 1)[0] + "return distance_mm > 30 or angle_deg > 15\n"
         ws = Workspace(self.source, self.root)
         ws.write(policy, edited)
         self.assertEqual(ws.changes(), {policy: edited})
@@ -229,7 +232,7 @@ class TestResearchWorkspace(unittest.TestCase):
                 validate_patch(self.source, {kernel: edit})
 
     def test_measured_body_is_not_a_policy_output(self):
-        name = EGO + "universal_lite.py"
+        name = EGO + "universal.py"
         original = ("class _MeasuredBody:\n    def body(self, sensors): return sensors['joints']\n"
                     "    def state(self): return self.body(self.read())\n")
         put(self.source, name, original)
@@ -240,8 +243,8 @@ class TestResearchWorkspace(unittest.TestCase):
     def test_runtime_algorithms_change_without_replacing_protected_methods(self):
         for mod in (
             "universal_runtime",
-            "universal_lite",
-            "universal_plus",
+            "universal",
+            "universal_programs",
             "universal_objects",
         ):
             name = EGO + mod + ".py"

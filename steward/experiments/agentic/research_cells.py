@@ -21,7 +21,7 @@ import threading
 import time
 
 MIB = 1024 * 1024
-FRAME = re.compile(r"f[0-4]\.npz")
+FRAME = re.compile(r"(?:f[0-4]|cam_[A-Za-z0-9_-]{1,128})\.npz")
 FILES = {
     "manifest.json": 4096,
     "result.json": 6 * MIB,
@@ -106,11 +106,12 @@ def _source(text):
 
 def _names(keys):
     _require(
-        1 <= len(keys) <= 5
+        1 <= len(keys) <= 21
         and all(isinstance(k, str) and FRAME.fullmatch(k) for k in keys)
+        and sum(k.startswith("cam_") for k in keys) <= 16
         and len(set(keys)) == len(keys)
         and "f0.npz" in keys,
-        "expected public f0..4.npz only",
+        "expected public f0..4.npz and up to 16 camera packets",
     )
 
 

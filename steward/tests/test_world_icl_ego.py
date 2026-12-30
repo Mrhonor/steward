@@ -19,7 +19,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from steward.ego import reflection, server as ego_server, universal_runtime as ur_mod
-from steward.ego.universal_runtime import UniversalEgoRuntime, _SkillJob, _TrackedObject, _color_name
+from steward.ego.universal_runtime import NativeEgoRuntime, _SkillJob, _TrackedObject, _color_name
 from steward.ego.vlm_grounder import (
     SomBox,
     VlmBoxAnnotation,
@@ -63,15 +63,15 @@ class _StubLink:
         return self.proprioception()
 
 
-def _make_runtime(*, fixed_base: bool = False) -> UniversalEgoRuntime:
+def _make_runtime(*, fixed_base: bool = False) -> NativeEgoRuntime:
     link = _StubLink(fixed_base=fixed_base)
-    rt = UniversalEgoRuntime(link, body=link.identity()["body"], identity=link.identity())
+    rt = NativeEgoRuntime(link, body=link.identity()["body"], identity=link.identity())
     rt.spec = dataclasses.replace(rt.spec, fixed_base=fixed_base)
     return rt
 
 
 def _add_obj(
-    rt: UniversalEgoRuntime,
+    rt: NativeEgoRuntime,
     eid: str,
     category: str,
     center: tuple[float, float, float],
@@ -785,7 +785,7 @@ def test_ego_fix3_parallel_handover_retry_width_offset_stale_id_and_pour_predict
             }
 
     link = _ParallelDualLink()
-    rt = UniversalEgoRuntime(link, body="robotwin-aloha-agilex", identity=link.identity())
+    rt = NativeEgoRuntime(link, body="robotwin-aloha-agilex", identity=link.identity())
     _add_obj(rt, "e:wide", "block", (0.22, -0.22, 0.82), (0.06, 0.04, 0.04))
     rt.holding_right = "e:wide"
     rt.gripper_states["right"] = {"state": "closed", "holding": True}
@@ -2502,10 +2502,10 @@ def test_ego_fix_mw12_3axis_cartesian_handle_latch_knob_actuation(monkeypatch):
     cab_h = _add_obj(rt, "e:ch", "cabinet_handle", (0.05, 0.35, 0.14), (0.08, 0.04, 0.04), affordances=("pullable",))
     blk = _add_obj(rt, "e:blk", "block", (0.05, 0.35, 0.03), (0.05, 0.05, 0.05), affordances=("graspable",))
     clk = _add_obj(rt, "e:clk", "alarm_clock", (0.05, 0.35, 0.04), (0.08, 0.06, 0.07), affordances=("pressable",))
-    assert UniversalEgoRuntime._is_lever_like_control(latch) is True
-    assert UniversalEgoRuntime._is_lever_like_control(cab_h) is False  # enclosure handles stay on door/drawer path
-    assert UniversalEgoRuntime._is_lever_like_control(blk) is False  # word-boundary guard: 'lock' must not match 'block'
-    assert UniversalEgoRuntime._is_lever_like_control(clk) is False  # word-boundary guard: 'lock' must not match 'clock'
+    assert NativeEgoRuntime._is_lever_like_control(latch) is True
+    assert NativeEgoRuntime._is_lever_like_control(cab_h) is False  # enclosure handles stay on door/drawer path
+    assert NativeEgoRuntime._is_lever_like_control(blk) is False  # word-boundary guard: 'lock' must not match 'block'
+    assert NativeEgoRuntime._is_lever_like_control(clk) is False  # word-boundary guard: 'lock' must not match 'clock'
 
     # On 3-DOF fixed-orientation arm (wrist_roll_max=0.0), knob skips futile wrist twist -> +t, -t, signed ±Z
     knob = _add_obj(rt, "e:dial", "dial", (0.05, 0.35, 0.14), (0.05, 0.05, 0.04), affordances=("pressable",))
@@ -3148,7 +3148,7 @@ def test_ego_fix_mw17_mw18_mw19_flat_ring_thin_att1_and_3dof_door_lever(monkeypa
     assert rt._is_compact_3dof_door_lever(dh) is False
 
 
-def _make_dual_rt() -> UniversalEgoRuntime:
+def _make_dual_rt() -> NativeEgoRuntime:
     rt = _make_runtime(fixed_base=True)
     rt.is_dual_arm = True
     rt.arm_mounts = {"left": (0.0, 0.30, 0.74), "right": (0.0, -0.30, 0.74)}
@@ -3344,8 +3344,8 @@ def test_ego_fix_rt12_spatial_relations_at_parity_and_vertical_peg_place(monkeyp
     right_peer = _add_obj(rt, "e:rp", "block", (0.45, -0.14, 0.76), (0.06, 0.06, 0.04), affordances=("graspable",))
 
     # 1) _referent_rank supports left_of / right_of
-    lid, lamb = UniversalEgoRuntime._referent_rank([anchor, left_peer, right_peer], "left_of", [anchor.id])
-    rid, ramb = UniversalEgoRuntime._referent_rank([anchor, left_peer, right_peer], "right_of", [anchor.id])
+    lid, lamb = NativeEgoRuntime._referent_rank([anchor, left_peer, right_peer], "left_of", [anchor.id])
+    rid, ramb = NativeEgoRuntime._referent_rank([anchor, left_peer, right_peer], "right_of", [anchor.id])
     assert lid == left_peer.id and not lamb
     assert rid == right_peer.id and not ramb
 
@@ -3696,7 +3696,7 @@ def test_phase3_server_query_dispatch_default_toy_and_universal(monkeypatch):
     assert rt_toy.calls == [(None, None, None)]
     assert ("GET", "/ego/world_icl") not in h_toy
 
-    # 3) UniversalEgoRuntime surface (5-arg relational query + World-ICL endpoints)
+    # 3) NativeEgoRuntime surface (5-arg relational query + World-ICL endpoints)
     monkeypatch.setattr(ego_server, "_assembly_enabled", lambda: False)
     rt_uni = _make_runtime(fixed_base=True)
     _add_obj(rt_uni, "e:cup", "cup", (0.45, 0.0, 0.80))

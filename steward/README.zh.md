@@ -190,6 +190,8 @@ PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi round --scenario test-size-se
 
 ## 外部 benchmark 场景
 
+普通智能体场景默认使用 Universal，提供原生技能和在线 Python。可显式设置 `STEWARD_EGO_ENGINE=stock` 使用 Stock。预测或运动前须成功运行一次 `sam=true` 的 `ego_run_python`，并同时安装 `on_estimate`、`on_plan` 和 `on_motion`。通过 `GET /ego/body` 查看是否支持 `move_arms`。[迁移指南](../docs/upgrade-guide/v0.2.2-alpha.2/universal-ego/guide.zh.md)介绍了执行镜像、可用的引擎名称和控制权管理。
+
 Universal Ego 为实时感知预留 10.5 秒。`/ego/observe` 或 `/ego/candidates` 返回的 `perceptionStatus` 为 `busy` 或 `budgetExceeded` 时，结果可能来自缓存或为空。运动期间，`/ego/summary`、`/ego/state` 和 `/skill/status` 可能返回带有 `snapshotBusy: true` 的上次结果。没有缓存时返回 HTTP 503。请重试并获取最新状态后再执行动作。
 
 通过 `operator` 和 `anchors` 按 `between`、`beside`、`on` 或 `in` 关系对候选物体排序。`between` 需要两个实体 ID，其余关系需要一个。`POST /ego/candidates` 使用数组，`GET /ego/query` 使用逗号分隔的 ID。可通过 `spatialContext` 查看附近物体和相对高度。`requiresReobserve` 为真时，请先重新观测再选择目标。

@@ -87,6 +87,7 @@ def test_native_s0_preserves_generic_ego_observation(tmp_path):
         robot = host.robot_servers[rid].url
         runtime, api = _start_ego(robot, 0, tmp_path / "ego", body=PANDAOMRON)
         assert isinstance(runtime, PandaOmronEgoRuntime)
+        assert call("GET", f"{api.url}/ego/control")["nativePandaOmron"] is True
         host.attach_ego_api(rid, api.url)
         assert call("GET", f"{api.url}/ego/identity")["skills"] == ["navigate"]
         for path in ("/ego/explore", "/clock/sleep", "/ego/pixel-to-3d", "/ego/move-tcp-delta"):

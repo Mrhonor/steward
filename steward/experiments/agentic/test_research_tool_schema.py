@@ -97,11 +97,13 @@ class TestToolSchema(unittest.TestCase):
                 validate_tools(bad)
 
     @unittest.skipUnless(INDEX.is_file() and shutil.which("node"), "Requires Steward DSH source and Node")
-    def test_lite_delegates_to_native_python_tool(self):
+    def test_universal_delegates_to_native_python_tool(self):
         # Load the checked-in TypeScript function, with a local strict stand-in for
         # the external SDK's schema wrapper and fake attachment/robot services.
         ts = INDEX.read_text(encoding="utf8")
         native = ts[ts.index("function pythonTool(") : ts.index("function standardTools(")]
+        universal = INDEX.with_name("universal.ts").read_text(encoding="utf8")
+        native += universal[universal.index("function record(") : universal.index("const gate = ")]
         config = json.dumps(validate_tools(json.dumps(declaration(EXTRA))))
         env = {k: v for k, v in os.environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "TEMP", "TMP")}
         node = shutil.which("node")
@@ -129,8 +131,6 @@ class TestToolSchema(unittest.TestCase):
         program = "\n".join(
             [
                 strip.stdout,
-                (HERE / "dsh/plus_tools.js").read_text(encoding="utf8"),
-                (HERE / "dsh/lite_tools.js").read_text(encoding="utf8"),
                 "const invalid = " + json.dumps(list(invalid())) + ";",
                 NODE_TEST,
             ]
@@ -151,7 +151,6 @@ class TestToolSchema(unittest.TestCase):
 NODE_TEST = r"""
 import assert from 'node:assert/strict';
 const JSON_OUTPUT = {type:"json"}, json = v => v, text = v => [{type:"text", text:JSON.stringify(v)}];
-const pluginTools = () => [], standardTools = () => [];
 function defineTool(spec) {
     return {...spec, parameters:{type:"object", properties:spec.parameters, additionalProperties:false},
         async execute(args, ctx) {
@@ -162,7 +161,6 @@ function defineTool(spec) {
 }
 const calls = [], exec = {signal:new AbortController().signal};
 const ego = {
-    supportsPerceptionPython: () => true, supportsRuntimePlugins: () => true,
     async runPerceptionPython(body, signal) {
         assert.equal(signal, exec.signal);
         calls.push(body);
@@ -170,13 +168,13 @@ const ego = {
     },
 };
 const store = { async saveImage({data, mediaType}) { return {data:data.toString(), mediaType}; } };
-const factory = () => universalLiteTools(ego, "off", store).find(t => t.name === "ego_run_python");
+const factory = () => researchPython(ego, service => pythonTool(service, store));
 const raw = process.env.STEWARD_RESEARCH_TOOLS_JSON;
 delete process.env.STEWARD_RESEARCH_TOOLS_JSON;
 const normal = factory();
-assert.equal(liteResearchPython(normal, ego, store), normal);
+assert.equal(researchPython(ego, () => normal), normal);
 process.env.STEWARD_RESEARCH_TOOLS_JSON = "{}";
-assert.equal(liteResearchPython(normal, ego, store), normal);
+assert.equal(researchPython(ego, () => normal), normal);
 for (const entry of invalid) {
     process.env.STEWARD_RESEARCH_TOOLS_JSON = JSON.stringify(entry);
     assert.throws(factory);
@@ -185,7 +183,8 @@ process.env.STEWARD_RESEARCH_TOOLS_JSON = raw;
 const tool = factory(), parameters = tool.parameters.properties;
 assert.equal(normal.description, tool.description);
 for (const [key, spec] of Object.entries(normal.parameters.properties)) assert.deepEqual(parameters[key], spec);
-assert.equal(parameters.sam_prompt.maxLength, 24);
+assert.match(parameters.sam_prompt.description, /Maximum 24 characters/);
+assert.match(parameters.threshold.description, /Range 0 to 1 inclusive/);
 assert.equal(tool.parameters.additionalProperties, false);
 for (const args of [{}, {source:"", reuse:"p"}, {source:"x", owner:"abc"}, {source:"x", diagnostics:1},
         {source:"x", sam_prompt:"x".repeat(25)}, {source:"x", sam_prompt:{}}, {source:"x", threshold:NaN},

@@ -14,13 +14,13 @@ import trial
 
 # Tool arrays from isolated DSH sessions, including schema, description and order.
 SNAPSHOTS = {
-    ("bridge", "0"): (14, "00586873a253c6faeae31a30c06745372411cc01c6fc055d63bae9485c5f775e"),
-    ("universal_lite", "0"): (17, "4ec71b9dfcc7d31d28c5d62fa028feb830de5de7d6e233af53d2d27317bccbd6"),
-    ("universal_lite", "1"): (32, "7dda63f8c22507c340d3762421d72d44888bf9ff13443b1a3ce5b9705adf67c2"),
+    ("bridge", False): (14, "0d6b040e3319f6088ce257825a02943b4c5782d091f3ec6d68eec2a768ba2a29"),
+    ("universal", False): (29, "94bdac8069748fdbb40545002c48226f8e493c46b8645622ec792bb53352b8e9"),
+    ("universal", True): (32, "fbc65faf34d05ef27d9f64ce04c349bb63726c7829928d7a298ce9ca3452ef39"),
 }
 
 
-def capture(engine, legacy):
+def capture(engine, explicit):
     requests = Queue()
 
     class Handler(BaseHTTPRequestHandler):
@@ -33,7 +33,8 @@ def capture(engine, legacy):
             self.wfile.write(raw)
 
         def do_GET(self):
-            self.reply(dict(assemblyProfile="off", perceptionPython=True, runtimePlugins=True))
+            self.reply(dict(engine=engine, assemblyProfile="off", perceptionPython=True,
+                            runtimePlugins=True, explicitWaypoints=explicit))
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -46,7 +47,7 @@ def capture(engine, legacy):
         worker = Thread(target=server.serve_forever)
         worker.start()
         try:
-            with patch.dict(os.environ, STEWARD_EGO_ENGINE=engine, STEWARD_LITE_LEGACY_SKILLS=legacy,
+            with patch.dict(os.environ, STEWARD_EGO_ENGINE=engine,
                             DEEPSEEK_API_KEY="offline", DEEPSEEK_BASE_URL=f"http://127.0.0.1:{port}"):
                 guidance, version = trial.policy()
                 actor, reader, _ = trial.launch_agent(Path(tmp), port, "offline", guidance, version)
@@ -63,10 +64,10 @@ def capture(engine, legacy):
 
 
 if __name__ == "__main__":
-    for (engine, flag), expected in SNAPSHOTS.items():
-        tools = capture(engine, flag)
+    for (engine, explicit), expected in SNAPSHOTS.items():
+        tools = capture(engine, explicit)
         raw = json.dumps(tools, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         actual = len(tools), hashlib.sha256(raw).hexdigest()
         if actual != expected:
-            raise ValueError(f"Review {engine} legacy={flag} tools. Expected {expected}, got {actual}")
-        print(engine, flag, *actual)
+            raise ValueError(f"Review {engine} tools with explicitWaypoints={explicit}. Expected {expected}, got {actual}")
+        print(engine, explicit, *actual)

@@ -1,7 +1,7 @@
 // Three virtual robot ports. Use the real Steward client for every tool.
 function portTools(ego, profile, attachments) {
     const selected=standardTools(ego).filter(t=>['skill_run','skill_status','body_stop','report_problem'].includes(t.name))
-    selected.push(...pluginTools(ego).filter(t=>t.name!=='ego_plugin_select'))
+    selected.push(...pluginTools(ego))
     const output={schema:JSON_OUTPUT,render:(_a,v)=>text(v)}
     selected.push(defineTool({name:'ego_state',
       description:'Read current body-specific waypoint contract (motionAPI), measured joints and TCP, cameras, grippers, remaining steps, track registry and hook status. Does not move.',

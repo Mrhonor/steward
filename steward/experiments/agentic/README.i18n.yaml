@@ -2,18 +2,18 @@
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write steward/experiments/agentic/README.md
-/bridge-and-universal-lite-with-online-python:
-  en: af19cad556e53593
-  zh: c03a712611c73a27
-/bridge-and-universal-lite-with-online-python/run-a-validation-episode:
+/bridge-and-universal-with-online-python:
+  en: adb56aeaea5c512c
+  zh: f09f144038ad47d5
+/bridge-and-universal-with-online-python/run-a-validation-episode:
   en: 6045cba3f50a2790
   zh: cbe1de217a9373a5
-/bridge-and-universal-lite-with-online-python/run-universal-rsi:
-  en: 8d22a7f32bffecbe
-  zh: 9dfa1b09b05fc90f
-/bridge-and-universal-lite-with-online-python/review-results:
-  en: 326c603448cacb8d
-  zh: ea3854aeeeb0b38e
-/bridge-and-universal-lite-with-online-python/offline-checks:
+/bridge-and-universal-with-online-python/run-universal-rsi:
+  en: bf0069aeb85cab1c
+  zh: d309412b3e9c9bcd
+/bridge-and-universal-with-online-python/review-results:
+  en: 0eaa7b1045a23173
+  zh: fc157003c2ad7ecc
+/bridge-and-universal-with-online-python/offline-checks:
   en: 119abdb68ba8d74c
   zh: 502d69424a0df2b7

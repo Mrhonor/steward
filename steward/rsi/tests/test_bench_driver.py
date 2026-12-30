@@ -33,6 +33,42 @@ class EpisodeDriverTest(unittest.TestCase):
             "port": 20971, "repo_root": self.root, **options,
         })
 
+    def test_universal_profile_and_promoted_explorer_instructions(self):
+        url = "http://127.0.0.1:7420"
+        patch_text = driver.ego_runtime_patch(url, owner="operator")
+        self.assertIn("owner: operator", patch_text)
+        self.assertIn("timeoutMs: 220000", patch_text)
+        self.assertIn("mode: native", patch_text)
+        self.assertIn("steward-ego-reflection", patch_text)
+        self.assertNotIn("mode: native", driver.ego_runtime_patch(url, engine="stock"))
+        prompt = driver.build_robot_prompt(self.config(wall_s=82), url, "move a cup")
+        self.assertTrue(prompt.startswith(driver.INSTRUCTION_MARKER + "move a cup"))
+        self.assertIn("82 秒", prompt)
+        self.assertIn("ego_run_python(sam=true)", prompt)
+        self.assertIn("ego_plugin_install", prompt)
+        self.assertIn("on_motion", prompt)
+        self.assertIn("TASK_UNCONFIRMED", prompt)
+
+    def test_ci_placeholder_does_not_enable_external_visual_grounding(self):
+        env = dict(DEEPSEEK_API_KEY="ci-placeholder")
+        driver.resolve_vlm_env(env)
+        self.assertNotIn("STEWARD_VLM_BASE_URL", env)
+        self.assertNotIn("STEWARD_VLM_API_KEY", env)
+
+    def test_publish_only_step_counts_and_wall_budget(self):
+        path = self.root / "public-budget.json"
+        driver._publish_clock(path, {"success": False, "steps": True, "horizon_steps": 400}, 5)
+        self.assertFalse(path.exists())
+        driver._publish_clock(path, {"success": True, "take_action_cnt": 3, "step_lim": 400}, 5.5)
+        self.assertEqual(json.loads(path.read_bytes()), {
+            "physicsSteps": 3, "horizonSteps": 400, "remainingSeconds": 5,
+        })
+
+    def test_episode_refuses_old_perception_and_plugin_evidence(self):
+        (self.out / "ego_obs").mkdir(parents=True)
+        with self.assertRaises(FileExistsError):
+            driver.run_episode(self.config())
+
     def test_cli_dry_run_is_offline_and_masks_port_secrets(self):
         output = io.StringIO()
         with redirect_stdout(output), patch.object(subprocess, "Popen") as spawn:

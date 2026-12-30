@@ -1,4 +1,4 @@
-"""Fixed measurement and decision checks for Universal Lite execution policies."""
+"""Fixed measurement and decision checks for Universal execution policies."""
 
 from dataclasses import dataclass
 import math

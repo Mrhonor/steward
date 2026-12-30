@@ -1,4 +1,4 @@
-"""Register the three opt-in robot tool sets in a compiled Steward DSH copy."""
+"""Add Bridge to a compiled Steward DSH copy. Universal ships in the normal build."""
 
 from __future__ import annotations
 
@@ -13,15 +13,13 @@ DEFAULT_DSH = HERE.parents[1] / "dsh"
 INDEX = Path("packages/dsh-tool-ego/lib/index.js")
 ENTRY = "function profileTools(ego, profile, attachments) {"
 GATE = """    // Begin Steward experimental dispatcher
-    switch (process.env.STEWARD_EGO_ENGINE?.trim().toLowerCase()) {
-        case "bridge": return portTools(ego, profile, attachments);
-        case "universal_plus": return universalPlusTools(ego, profile, attachments);
-        case "universal_lite": return universalLiteTools(ego, profile, attachments);
+    if (process.env.STEWARD_EGO_ENGINE?.trim().toLowerCase() === "bridge") {
+        return portTools(ego, profile, attachments);
     }
     // End Steward experimental dispatcher"""
 BEGIN = "// Begin Steward experimental robot tools"
 END = "// End Steward experimental robot tools"
-FILES = ("port-tools.js", "plus_tools.js", "lite_tools.js")
+FILES = ("port-tools.js",)
 
 
 def render(source: str) -> str:
@@ -32,8 +30,7 @@ def render(source: str) -> str:
             raise ValueError("Incomplete or modified experimental DSH tools. Rebuild DSH first.")
         source = source.split(BEGIN, 1)[0].replace(ENTRY + "\n" + GATE, ENTRY)
     if any(marker in source for marker in (
-        "Steward experimental dispatcher", "function portTools(", "function universalPlusTools(",
-        "function universalLiteTools(",
+        "Steward experimental dispatcher", "function portTools(",
     )):
         raise ValueError("Unexpected prior installation. Rebuild DSH before installing.")
     if (source.count(ENTRY) != 1 or

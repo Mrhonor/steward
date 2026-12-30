@@ -1,4 +1,4 @@
-"""Data-only, opt-in arguments for Universal Lite's existing ego_run_python tool."""
+"""Data-only, opt-in arguments for Universal's existing ego_run_python tool."""
 
 from __future__ import annotations
 

@@ -29,7 +29,7 @@ from .runner import copy_harness, masked_env
 INSTRUCTION_MARKER = "操作员任务："
 DEFAULT_VLM_BASE_URL = "https://api.deepseek.com/v1"
 CONTROLLER_BASE_URL_ENV = "STEWARD_RSI_CONTROLLER_BASE_URL"
-_PLACEHOLDER_KEYS = frozenset({"", "EMPTY", "empty", "none", "None", PROXY_PLACEHOLDER_KEY})
+_PLACEHOLDER_KEYS = frozenset({"", "ci-placeholder", "EMPTY", "empty", "none", "None", PROXY_PLACEHOLDER_KEY})
 _OVERRIDABLE_PORT_FLAGS = frozenset({"--split", "--track"})
 
 # Episode end reasons. Infra reasons invalidate the episode (never scored as a policy failure)
@@ -327,7 +327,17 @@ def build_ego_command(cfg: DriverConfig, *, body: str, robot_url: str, ego_port:
     return cmd
 
 
-def ego_runtime_patch(ego_url: str, owner: str = "operator", timeout_ms: int | None = None) -> str:
+def _agentic_dir() -> Path:
+    """The experiment and official runner use the same versioned tool and prompt files."""
+    return Path(__file__).resolve().parents[3] / "experiments" / "agentic"
+
+
+def ego_runtime_patch(ego_url: str, owner: str = "operator", timeout_ms: int | None = None,
+                      *, engine: str = "universal") -> str:
+    """Bind the episode owner and use the same native tool set as R24."""
+    tools = ""
+    if engine == "universal":
+        tools = runpy.run_path(str(_agentic_dir() / "lite_policy.py"))["tool_overlay"]()
     if timeout_ms is None:
         raw_t = os.environ.get("STEWARD_EGO_CLIENT_TIMEOUT_MS", "").strip()
         if raw_t:
@@ -337,13 +347,15 @@ def ego_runtime_patch(ego_url: str, owner: str = "operator", timeout_ms: int | N
                     timeout_ms = parsed
             except ValueError:
                 pass
+    if timeout_ms is None and engine == "universal":
+        timeout_ms = 220_000
     extra = f"    timeoutMs: {int(timeout_ms)}\n" if timeout_ms is not None else ""
     return (
         "- id: steward-ego-runtime\n"
         "  config:\n"
         f"    endpoint: {json.dumps(ego_url)}\n"
         f"    owner: {owner}\n"
-        f"{extra}"
+        f"{extra}{tools}"
     )
 
 
@@ -410,7 +422,12 @@ def _read_eval_json(out_dir: Path) -> dict[str, Any]:
 
 
 def build_robot_prompt(cfg: DriverConfig, ego_url: str, instruction: str) -> str:
-    """Build the initial DSH prompt using Steward's ``robot_brief`` (via subprocess to stay stdlib-only)."""
+    """Use the promoted Explorer instructions for measured ports and the body brief elsewhere."""
+    if cfg.ego_engine == "universal" and cfg.bench in {"libero", "robotwin", "robocasa", "robodojo"}:
+        root = _agentic_dir()
+        policy = runpy.run_path(str(root / "lite_policy.py"))
+        template = (root / "universal" / "prompt.txt").read_text(encoding="utf-8")
+        return policy["render"](instruction, template, "", bidirectional=True, wall_s=cfg.wall_s)
     steward_py = cfg.steward_python or sys.executable
     helper = (
         "import sys; "
@@ -668,6 +685,15 @@ def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _publish_clock(path: Path, ev: dict, seconds: float) -> None:
+    """Pass only the public step and time budgets to Ego. Keep the verdict in the driver."""
+    steps = ev.get("steps", ev.get("take_action_cnt"))
+    limit = ev.get("horizon_steps", ev.get("step_lim"))
+    if type(steps) is int and type(limit) is int and 0 <= steps <= limit and limit > 0:
+        _write_json_atomic(path, {"physicsSteps": steps, "horizonSteps": limit,
+                                  "remainingSeconds": max(0, int(seconds))})
+
+
 def _unlink_quiet(path: Path) -> None:
     try:
         path.unlink()
@@ -869,7 +895,7 @@ def run_episode(cfg: DriverConfig) -> int:
     process dying mid-episode). Infra failures also mark ``eval.json`` with ``infra_error`` and
     ``endReason`` so an ``eval.json`` the port wrote at init is never scored as a policy failure.
     """
-    for name in ("dsh_home", "eval.json", "driver.json", "steward_report.json", "stop"):
+    for name in ("dsh_home", "ego_obs", "eval.json", "driver.json", "steward_report.json", "stop"):
         if (cfg.out_dir / name).exists():
             raise FileExistsError(f"{cfg.out_dir} contains {name}. Choose a fresh --out directory.")
     if os.name != "posix":
@@ -1001,6 +1027,11 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         ego_argv = build_ego_command(cfg, body=body, robot_url=robot_url, ego_port=ego_port)
         e_env = _base_child_env()
         e_env["STEWARD_EGO_ENGINE"] = cfg.ego_engine
+        budget_file = cfg.out_dir / "public-budget.json"
+        if cfg.ego_engine == "universal":
+            _unlink_quiet(budget_file)
+            _publish_clock(budget_file, _read_eval_json(cfg.out_dir), cfg.wall_s)
+            e_env["STEWARD_PUBLIC_BUDGET_FILE"] = str(budget_file.resolve())
         overlay, version, ids = _episode_memory(cfg, instruction, e_env)
         if cfg.baseline_params is not None:
             e_env.update(STEWARD_VLM_BASE_URL=DEFAULT_VLM_BASE_URL, STEWARD_VLM_API_KEY=os.environ["DEEPSEEK_API_KEY"],
@@ -1043,7 +1074,11 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         dsh_home = _prepare_dsh_home(cfg)
 
         ego_patch_path = cfg.out_dir / "ego_patch.yml"
-        ego_patch_path.write_text(ego_runtime_patch(ego_url, owner="operator", timeout_ms=60_000 if bridge else None), encoding="utf-8")
+        ego_patch_path.write_text(
+            ego_runtime_patch(ego_url, owner="operator", engine=cfg.ego_engine,
+                              timeout_ms=60_000 if bridge and cfg.ego_engine != "universal" else None),
+            encoding="utf-8",
+        )
 
         _http_json("POST", f"{ego_url}/ego/control", {"action": "acquire", "owner": "operator"}, timeout_s=5.0)
         acquired = True
@@ -1051,7 +1086,10 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         dsh_bin = resolve_dsh_bin(cfg)
         prompt = build_robot_prompt(cfg, ego_url, instruction)
         if overlay and bridge is None:
-            prompt = overlay + "\n\n" + prompt
+            if cfg.ego_engine == "universal":
+                prompt += "\n\n" + overlay
+            else:
+                prompt = overlay + "\n\n" + prompt
         (cfg.out_dir / "driver_prompt.txt").write_text(prompt, encoding="utf-8")
         if stop_requested():
             raise DriverCancelled("stop requested before dsh start")
@@ -1061,6 +1099,7 @@ def _run_port_episode(cfg: DriverConfig) -> int:
             dsh_home=dsh_home,
             proxy_active=(_resolve_model_patch(cfg) is not None),
         )
+        d_env["STEWARD_EGO_ENGINE"] = cfg.ego_engine
         if bridge is not None:
             d_env[CONTROLLER_KEY_ENV] = PROXY_PLACEHOLDER_KEY
             d_env["OPENAI_API_KEY"] = PROXY_PLACEHOLDER_KEY
@@ -1088,6 +1127,8 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         deadline = time.monotonic() + cfg.wall_s
         while True:
             ev = _read_eval_json(cfg.out_dir)
+            if cfg.ego_engine == "universal":
+                _publish_clock(budget_file, ev, deadline - time.monotonic())
             if (cfg.bench == "robodojo" and ev.get("official") is False
                     and ev.get("development_success") is True and ev.get("done") is True):
                 # Stop on the CPU verdict without changing the port's official score on disk.
@@ -1140,6 +1181,10 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         "egoRc": ego_proc.returncode if ego_proc is not None else None,
         "wallS": round(time.monotonic() - t0, 2),
     }
+    if cfg.ego_engine == "universal":
+        from .universal_evidence import summarize_universal
+
+        driver_record["universalProtocol"] = summarize_universal(cfg.out_dir / "ego_obs")
     _write_json_atomic(cfg.out_dir / "driver.json", driver_record)
     marked = dict(ev) if ev else {"benchmark": cfg.bench, "task": cfg.task, "seed": cfg.seed}
     marked["endReason"] = end_reason

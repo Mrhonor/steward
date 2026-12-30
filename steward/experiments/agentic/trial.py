@@ -1,4 +1,4 @@
-"""Run a Bridge, Universal Plus or Lite episode with independent port scoring."""
+"""Run a Bridge or Universal episode with independent port scoring."""
 
 from port96 import ROOT, SRC, read, save, start, stop, ready, fingerprint, npu_records
 from telemetry import motion_stats
@@ -17,19 +17,16 @@ from steward.ego import lite_port_motion, plus_bench_hooks
 import lite_policy
 
 T = 1800
-PROMPTS = {"bridge": "hooks", "universal_plus": "universal", "universal_lite": "lite"}
+PROMPTS = lite_policy.PROMPTS
 
 
 def engine_name():
-    engine = os.environ.get("STEWARD_EGO_ENGINE", "bridge").strip().lower()
-    if os.getenv("RSI_NATIVE_CORE") == "1" and engine != "universal_lite":
-        raise ValueError("Native RSI must use a pinned explicit Lite revision")
-    if engine not in PROMPTS:
-        raise ValueError(f"Choose one of {', '.join(PROMPTS)}")
-    if engine != "bridge" and (os.getenv("RSI_REV") or os.getenv("RSI_CASE")):
-        if (engine != "universal_lite" or os.getenv("RSI_LITE_BIDIRECTIONAL") != "1"
-                or os.getenv("STEWARD_LITE_LEGACY_SKILLS") == "1"):
-            raise ValueError("RSI requires Bridge or the explicit, opt-in slim Lite engine")
+    engine = lite_policy.experiment_engine()
+    if os.getenv("RSI_NATIVE_CORE") == "1" and engine != "universal":
+        raise ValueError("Native RSI must use a pinned Universal revision")
+    if (engine == "universal" and (os.getenv("RSI_REV") or os.getenv("RSI_CASE"))
+            and os.getenv("RSI_LITE_BIDIRECTIONAL") != "1"):
+        raise ValueError("RSI requires Bridge or Universal with RSI_LITE_BIDIRECTIONAL=1")
     return engine
 
 
@@ -42,8 +39,6 @@ def policy(benchmark=None):
         if os.getenv("RSI_NATIVE_CORE") == "1":
             raise ValueError("Native RSI trials require a pinned revision")
         info = dict(revision="standalone", engine=engine_name(), policySha256=None, sources=kernel)
-        if info["engine"] == "universal_lite":
-            info["legacySkills"] = os.getenv("STEWARD_LITE_LEGACY_SKILLS") == "1"
         return "", info
     revision = Path(os.environ["RSI_REV"]).resolve(strict=True)
     files = {"guidance.txt": (revision / "guidance.txt").read_bytes()}
@@ -93,8 +88,8 @@ def policy(benchmark=None):
         info["benchmark"] = benchmark
     if research:
         info["researchMode"] = True
-    if engine_name() == "universal_lite":
-        info.update(engine="universal_lite", legacySkills=False, bidirectional=True)
+    if engine_name() == "universal":
+        info.update(engine="universal", bidirectional=True)
         if native:
             info["nativeCore"] = True
             info["sources"]["core96.py"] = hashlib.sha256((ROOT / "core96.py").read_bytes()).hexdigest()
@@ -102,12 +97,16 @@ def policy(benchmark=None):
                 rel = f"src/steward/ego/{name}.py"
                 info["sources"][rel] = hashlib.sha256((SRC / rel).read_bytes()).hexdigest()
         for root, names in (
-            (ROOT, ("lite/prompt.txt","lite_policy.py","dsh/lite_tools.js","hooks/bridge.py")),
-            (SRC, ("src/steward/ego/universal_lite.py","src/steward/ego/universal_plus.py",
+            (ROOT, ("universal/prompt.txt", "lite_policy.py", "hooks/geometry_helpers.py")),
+            (SRC, ("src/steward/ego/universal.py","src/steward/ego/universal_programs.py",
                    "src/steward/ego/lite_motion.py","src/steward/ego/universal_hooks.py",
                    "src/steward/ego/lite_execution.py","src/steward/ego/lite_execution_policy.py",
                    "src/steward/ego/point_location.py","src/steward/ego/server.py",
-                   "src/steward/ego/perception_python.py","dsh/packages/dsh-tool-ego/lib/index.js")),
+                   "src/steward/ego/perception_python.py", "src/steward/ego/universal_runtime.py",
+                   "src/steward/ego/rsi_carry.py", "src/steward/ego/rsi_jaw.py",
+                   "src/steward/ego/rsi_plane.py", "src/steward/ego/rsi_selection.py",
+                   "src/steward/ego/rsi_slide.py", "src/steward/ego/rsi_workspace.py",
+                   "dsh/packages/dsh-tool-ego/lib/index.js", "dsh/packages/dsh-tool-ego/lib/universal.js")),
         ):
             for name in names:
                 info["sources"][name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
@@ -197,8 +196,8 @@ def native_rules(version):
 
 def bind_lite_revision(runtime):
     """Use the same AST-selected, sandbox-executed helpers as Bridge, including source reuse."""
-    if not runtime.control().get("pointSegmentation"):
-        raise RuntimeError("Lite RSI requires configured optional ego_locate")
+    if bool(runtime.control().get("pointSegmentation")) != bool(os.getenv("STEWARD_POINT_SAM_PORT")):
+        raise RuntimeError("Point service configuration mismatch")
     run, manage = runtime.cells.run, runtime.hooks.manage
     runtime.cells.run = lambda req: run(Bridge.with_shared(runtime, req, "helpers.py"))
     runtime.hooks.manage = lambda req: manage(Bridge.with_shared(runtime, req, "guards.py"))
@@ -207,14 +206,13 @@ def bind_lite_revision(runtime):
 def explorer_launch(instruction, guidance, version, *, record=None):
     """Resolve both the launch text and tool declarations from the same pinned snapshot."""
     engine = engine_name()
-    filename = "legacy.txt" if engine == "universal_lite" and version["legacySkills"] else "prompt.txt"
-    template = (ROOT / PROMPTS[engine] / filename).read_text(encoding="utf8")
+    template = (ROOT / PROMPTS[engine] / "prompt.txt").read_text(encoding="utf8")
     tools = None
     if version.get("researchMode"):
         from research_policy import EXPLORER_PROMPT, TOOL_CONFIG, decode
         from research_tool_schema import validate_tools
         raw = (Path(os.environ["RSI_REV"]) / "robot.json").read_bytes()
-        if (engine != "universal_lite" or version["legacySkills"] or not version.get("bidirectional")
+        if (engine != "universal" or not version.get("bidirectional")
                 or hashlib.sha256(raw).hexdigest() != version["files"]["robot.json"]
                 or hashlib.sha256(guidance.encode()).hexdigest() != version["files"]["guidance.txt"]):
             raise ValueError("Changed robot declaration or Explorer guidance")
@@ -254,7 +252,6 @@ def launch_agent(d, gate, instruction, guidance, version):
             "TMPDIR",
             "SSL_CERT_FILE",
             "NODE_EXTRA_CA_CERTS",
-            "STEWARD_LITE_LEGACY_SKILLS",
             "DEEPSEEK_BASE_URL",
             "STEWARD_ASSEMBLY_PROFILE",
             "STEWARD_RUNTIME_PLUGINS",

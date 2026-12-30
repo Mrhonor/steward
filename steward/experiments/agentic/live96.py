@@ -258,7 +258,7 @@ def render(path, snapshots, progress):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta http-equiv="refresh" content="15"><title>三角色 RSI · 运行看板</title><style>{_STYLE}</style></head>
-<body><main><header><div><div class="eyebrow">STEWARD / UNIVERSAL LITE</div><h1>双向 RSI · 先审查删减，再提案</h1></div>
+<body><main><header><div><div class="eyebrow">STEWARD / UNIVERSAL</div><h1>双向 RSI · 先审查删减，再提案</h1></div>
 <small>本机生成于 {now}<br>每 15 秒重新读取本页</small></header>
 <div class="phase"><span>第 {number} 轮</span><b>{stage}</b><small>Explorer　·　Evolver　·　Verifier</small></div>
 <div class="stats">{tiles}</div>

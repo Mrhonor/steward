@@ -66,8 +66,36 @@ class PythonPerception:
         self.frames = OrderedDict()
         self.programs = OrderedDict()
         self._recent = (None, ())
+        self._point = None
         self.episode = None
         self.lock = threading.Lock()
+
+    def _same_location(self, sample, episode, version):
+        # A location is a hypothesis, not a new segmentation or track.
+        ep, rev, (frame, mask, target, status, xy) = self._point
+        if ep != episode or rev != version:
+            self._point = None
+            return
+        fields = ("camera", "stamp", "K", "T_odom_camera", "rgb", "depth_mm")
+        if not all(k in frame and np.array_equal(sample[k], frame[k]) for k in fields):
+            return
+        depth = sample["depth_mm"]
+        if mask.dtype != np.bool_ or mask.shape != depth.shape or not mask.any():
+            return
+        valid = mask & (depth > 0) & (depth < 65535)
+        info = dict(target=target, status=status, point_xy=xy, px=int(mask.sum()),
+                    valid_px=int(valid.sum()), rgb_median=np.median(sample["rgb"][mask], axis=0).tolist())
+        if "sam_mask" in sample and sample["sam_mask"].shape == mask.shape:
+            ids, counts = np.unique(sample["sam_mask"][mask], return_counts=True)
+            overlaps = []
+            for label, overlap in zip(ids, counts):
+                if label:
+                    union = mask.sum() + np.count_nonzero(sample["sam_mask"] == label) - overlap
+                    overlaps.append(dict(id=int(label), iou=round(float(overlap / union), 4)))
+            info["sam"] = sorted(overlaps, key=lambda x: -x["iou"])[:8]
+        sample["locate_mask"] = mask
+        sample["locate_json"] = np.array(json.dumps(info, allow_nan=False))
+        return info
 
     def recent_programs(self, episode):
         """A nonblocking snapshot for ego_state while a worker may be running."""
@@ -105,7 +133,8 @@ class PythonPerception:
         cam_manifest = {}
         missing_cams = []
         all_cams = list(getattr(self.runtime.estimator, "cameras", {}) or [])
-        intrinsics = getattr(getattr(self.runtime, "link", None), "intrinsics", None) or {}
+        link = getattr(self.runtime, "link", None)
+        intrinsics = getattr(self.runtime, "intrinsics", None) or getattr(link, "intrinsics", None) or {}
         if re.fullmatch(r"[A-Za-z0-9_-]+", primary_cam):
             cam_manifest[primary_cam] = f"cam_{primary_cam}.npz"
         other_list = [
@@ -114,18 +143,25 @@ class PythonPerception:
         ]
         # Grab extra camera RGB-D packets first; batch-segment concurrently when SAM is enabled.
         raw_extras = []
-        for other_cam in other_list:
-            try:
-                other_ep, other_sample = public_frame(self.runtime, other_cam, False)
-            except Exception:
-                missing_cams.append(other_cam)
-                continue
-            if other_ep != episode:
-                missing_cams.append(other_cam)
-                continue
-            if other_cam in intrinsics:
-                other_sample["K"] = intrinsics[other_cam]
-            raw_extras.append((other_cam, other_sample))
+        # Extra views must not replace the primary camera's synchronized robot state.
+        local = getattr(link, "local", None)
+        primary_header = getattr(local, "header", None)
+        try:
+            for other_cam in other_list:
+                try:
+                    other_ep, other_sample = public_frame(self.runtime, other_cam, False)
+                except Exception:
+                    missing_cams.append(other_cam)
+                    continue
+                if other_ep != episode:
+                    missing_cams.append(other_cam)
+                    continue
+                if other_cam in intrinsics:
+                    other_sample["K"] = intrinsics[other_cam]
+                raw_extras.append((other_cam, other_sample))
+        finally:
+            if primary_header is not None:
+                local.header = primary_header
         if sam and raw_extras:
             seg = getattr(self.runtime, "segmenter", None)
             if seg is not None and hasattr(seg, "segment_frames"):
@@ -176,6 +212,15 @@ class PythonPerception:
         handle = "obs_" + uuid.uuid4().hex
         cell = self.root / handle
         inputs = [handle, *previous]
+        engine = getattr(self.runtime, "engine", None)
+        universal = policy == "correct-egostate" and getattr(engine, "engine_name", None) == "universal"
+        robot = getattr(engine, "robot", None) if universal else None
+        rig = getattr(robot, "rig", None)
+        evidence = {}
+        if universal and self._point is not None:
+            location = self._same_location(sample, episode, version)
+            if location is not None:
+                evidence["locateEvidence"] = location
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             staged = Path(temp)
             np.savez_compressed(staged / "f0.npz", **sample)
@@ -202,6 +247,8 @@ class PythonPerception:
                     (cell / "error.txt").write_text(reply["error"], encoding="utf-8")
             else:
                 reply = dict(ok=True, result=result, **info)
+                if universal and isinstance(result, dict):
+                    evidence.update(_compare_frames(staged, sample, rig, result))
         if reply["ok"] and policy:
             try:
                 reply.update(self.runtime.finish_program_cell(result, episode, handle, sample, version))
@@ -238,4 +285,49 @@ class PythonPerception:
             with Image.open(cell / "view.png") as img:
                 img.convert("RGB").save(buf, format="JPEG", quality=88)
             reply["jpeg"] = base64.b64encode(buf.getvalue()).decode("ascii")
+        if reply["ok"] and universal:
+            reply.update(evidence)
+            if rig is not None and getattr(robot, "group", None) in ("libero", "robocasa"):
+                reply.update(_arm_evidence(rig, sample, robot.group, result))
         return reply
+
+
+def _compare_frames(staged, sample, rig, result):
+    """Read only the frames admitted to this cell while its input directory exists."""
+    evidence = {}
+    if "carry_check" in result:
+        from steward.ego.rsi_carry import review
+        from steward.ego.rsi_selection import review as selection_review
+
+        carry = review(staged, sample, result["carry_check"])
+        evidence["carryEvidence"] = carry
+        if rig is not None:
+            selection = selection_review(rig, staged, sample, result["carry_check"], carry)
+            if selection is not None:
+                evidence["carrySelection"] = selection
+    if "slide_check" in result:
+        from steward.ego.rsi_slide import review
+
+        evidence["slideEvidence"] = review(staged, sample, result["slide_check"])
+    return evidence
+
+
+def _arm_evidence(rig, sample, group, result):
+    """Compute optional measurements using only the committed cell's synchronized f0."""
+    from steward.ego.rsi_jaw import review as jaw_review
+    from steward.ego.rsi_workspace import review as workspace_review, review_poses
+
+    evidence = {}
+    workspace = workspace_review(rig, sample, group)
+    if workspace is not None:
+        evidence["localWorkspace"], turns = workspace
+        if turns is not None:
+            evidence["localTurns"] = turns
+    if isinstance(result, dict) and "pose_check" in result and "waypoints" not in result:
+        fits = review_poses(rig, sample, group, result["pose_check"])
+        if fits is not None:
+            evidence["poseFits"] = fits
+    jaw = jaw_review(rig, sample)
+    if jaw is not None:
+        evidence["jawRays"] = jaw
+    return evidence

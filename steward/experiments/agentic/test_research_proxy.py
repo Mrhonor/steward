@@ -1,6 +1,5 @@
 """Local mock services only. Run on Linux to include the actual Unix hop."""
 
-import ast
 import concurrent.futures
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from research_proxy import ExplorerLaunch, Proxy, SamStartup, _ROUTES, _Upstream
+from research_proxy import ExplorerLaunch, Proxy, SamStartup, _Upstream
 
 _FORM = "multipart/form-data; boundary=abc"
 
@@ -70,17 +69,25 @@ class TestProxy(unittest.TestCase):
         finally:
             c.close()
 
-    def test_lite_matches_frozen_source(self):
-        source = Path(__file__).resolve().parents[2] / "src/steward/ego/universal_lite.py"
-        if not source.is_file():
-            self.skipTest("source not bundled")
-        routes = next(
-            ast.literal_eval(n.value)
-            for n in ast.parse(source.read_text(encoding="utf-8")).body
-            if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_LITE_ROUTES"
-        )
-        routes.add(("POST", "/ego/perception/locate"))
-        self.assertEqual(routes, {(m, p) for m, paths in _ROUTES["ego"].items() for p in paths})
+    def test_universal_tools_and_sensor_only_recording(self):
+        p = self.proxy("ego")
+        for path in ("/ego/query?", "/ego/query?near=e%3A8&radius=0.2&category=coffee+mug",
+                     "/ego/gripper/pose", "/ego/cameras/calibration", "/ego/rgb/record/status?recording_id=123"):
+            self.assertEqual(self.call(p, path)[0], 200, path)
+        for path in ("observe", "explore", "cameras/capture", "rgb/record/start", "rgb/record/stop",
+                     "screw-holes", "inspect", "match-face", "annotate", "forget", "candidates"):
+            self.assertEqual(self.call(p, "/ego/" + path, b"{}")[0], 200, path)
+        robot = self.proxy("robot")
+        for action in ("start", "stop"):
+            self.assertEqual(self.call(robot, "/sensors/rgb/record/" + action, b"{}")[0], 200)
+        self.assertEqual(self.call(robot, "/sensors/rgb/record/status?recording_id=123")[0], 200)
+        before = len(self.mock.calls)
+        for path in ("/wca/status", "/wca/clock", "/score", "/ego/world_icl", "/ego/inputs",
+                     "/ego/query?unlisted=score", "/ego/rgb/record/export", "/sensors/rgb/record/result"):
+            for endpoint in (p, robot):
+                for request in (None, b"{}"):
+                    self.assertEqual(self.call(endpoint, path, request)[0], 403, path)
+        self.assertEqual(len(self.mock.calls), before)
 
     def test_robot_rgbd_and_command(self):
         p = self.proxy()
@@ -95,8 +102,8 @@ class TestProxy(unittest.TestCase):
     def test_restricted_routes(self):
         for kind, path, body, wrong in (
             ("point", "/locate", b"{}", "/health"),
-            ("ego", "/ego/summary?entity=e%3A8&max_age_s=1", None, "/ego/query"),
-            ("ego", "/ego/perception/locate", b"{}", "/ego/explore"),
+            ("ego", "/ego/summary?entity=e%3A8&max_age_s=1", None, "/ego/inputs"),
+            ("ego", "/ego/perception/locate", b"{}", "/ego/control"),
             ("sam", "/api/segment", b"--abc\r\n\x00\xff", "/api/health"),
         ):
             p = self.proxy(kind)

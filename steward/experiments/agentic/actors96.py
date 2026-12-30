@@ -73,18 +73,18 @@ _CORE_REVIEW = _obj(
 
 
 def lite_enabled():
-    return os.environ.get("STEWARD_EGO_ENGINE", "").strip().lower() == "universal_lite"
+    return os.environ.get("STEWARD_EGO_ENGINE", "").strip().lower() == "universal"
 
 
 def core_enabled():
     return lite_enabled() and os.getenv("RSI_NATIVE_CORE") == "1"
 
 
-_BASE_LITE = """You are evaluating the default universal_lite engine. Only the three shared files
+_BASE_LITE = """You are evaluating the default universal engine. Only the three shared files
 and the registered optional guidance are editable. The host, isolation, scoring, timing, safety,
 identity checks, movement checks, freshness, single-use receipts and stop paths are fixed.
 """
-_CORE = """You are evaluating universal_lite with native rules. First examine whether simplifying
+_CORE = """You are evaluating universal with native rules. First examine whether simplifying
 a native decision can address the measured problem. Only then consider the optional policy layer.
 The editable files are core (lite_policy_core.py), guidance, helpers and guards. The last three
 are an overlay. An empty overlay restores only that layer. The core is always a full nonempty
@@ -113,7 +113,7 @@ _LITE_TOOLS = """The optional guidance registry is supplied in optional_guidance
 runtime branch, not just its description. Omitting a recommendation never hides a tool, disables
 the mandatory sensors or permits stale evidence. Restore an item by removing its ID from that
 line. An empty three-file policy restores engine defaults. Do not propose deleting something
-already absent, including legacy native skills. Keep unaffected options unchanged.
+already absent. Native skills remain available alongside explicit motion. Keep unaffected options unchanged.
 
 Explorer reads ego_state.motionAPI and estimates. Before motion Explorer must complete
 ego_run_python(sam=true) on real RGB-D and install one working three-callback bundle
@@ -636,7 +636,7 @@ def _component(source, guidance, *, lite=False):
 def _lite_context():
     from lite_policy import OPTIONAL, BEHAVIOR
 
-    data = dict(engine="universal_lite", optional_guidance=OPTIONAL, optional_behavior=BEHAVIOR)
+    data = dict(engine="universal", optional_guidance=OPTIONAL, optional_behavior=BEHAVIOR)
     if core_enabled():
         from core96 import DEFAULT_SOURCE
 

@@ -75,8 +75,8 @@ class UniversalRsiTest(unittest.TestCase):
         self.assertFalse((self.root / "control-votes").exists())
 
     def test_explorer_memory_is_logged_without_changing_the_template_digest(self):
-        version = dict(legacySkills=False, bidirectional=True)
-        with patch.dict(os.environ, STEWARD_EGO_ENGINE="universal_lite"):
+        version = dict(bidirectional=True)
+        with patch.dict(os.environ, STEWARD_EGO_ENGINE="universal"):
             instruction = "pick and place the bowl"
             before, template, _ = trial.explorer_launch(instruction, "", version)
             evidence = {}
@@ -110,8 +110,14 @@ class UniversalRsiTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 plan = json.loads(proc.stdout)
                 self.assertEqual(plan["public_tasks"], 48)
+                self.assertEqual(plan["protocol"]["engine"], "bridge" if profile == "bridge" else "universal")
                 self.assertEqual(plan["protocol"].get("research", False), profile == "research")
                 self.assertFalse(state.exists())
+
+    def test_retired_engine_names_do_not_start_a_campaign(self):
+        for engine in ("universal_lite", "universal_plus", "direct_macro"):
+            with patch.dict(os.environ, STEWARD_EGO_ENGINE=engine), self.assertRaisesRegex(ValueError, "Choose"):
+                campaign96.protocol_spec(3)
 
     def test_resume_rejects_modified_vote_count(self):
         with patch.object(campaign96, "STATE", self.root):

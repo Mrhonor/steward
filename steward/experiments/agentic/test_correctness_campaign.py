@@ -27,7 +27,7 @@ def _panel(first, count):
 class CorrectnessCampaign(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal_lite",
+        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal",
                                      RSI_RESEARCH="1", RSI_NATIVE_CORE="1", RSI_LITE_BIDIRECTIONAL="1"))
         self.public, self.reserved = _panel(8000, 48), _panel(9000, 12)
         self.base = dict(guidance="", helpers="", guards="", core=DEFAULT_SOURCE,
@@ -48,7 +48,7 @@ class CorrectnessCampaign(unittest.TestCase):
         self.reject = None
         self.certificate = dict(passed=True, proof="a" * 64, candidate=policysha(self.candidate))
         self.protocol = dict(rules="transfer-v4", correctness="invariant-v1", baseline=policysha(self.base),
-                             engine="universal_lite", research=True, native_core=True)
+                             engine="universal", research=True, native_core=True)
         self.rows = {}
         # Intercept both catalog loaders before importing the controller. No role,
         # endpoint, case files or model sessions are needed for this exercise.

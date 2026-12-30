@@ -1,30 +1,14 @@
-"""Universal perception with explicit motion and opt-in native skills."""
+"""Universal Ego with measured waypoints, online Python and native skills."""
 import ast
 import copy
 import json
-import os
 from pathlib import Path
 import numpy as np
-from steward.ego.universal_plus import UniversalPlusRuntime
-from steward.ego.point_location import LOCATE
-from steward.ego.universal_runtime import _SkillAborted
+from steward.ego.universal_programs import UniversalPrograms
+from steward.ego.universal_runtime import NativeEgoRuntime, _SkillAborted
 from steward.ego.lite_motion import LiteMotion
 from steward.ego.lite_execution import public_budget
 from steward.ego.lite_port_motion import Rig, GUIDES, COMMON, number, xyzq
-
-
-_LITE_ROUTES = {
-    ('GET', '/ego/control'), ('GET', '/ego/state'), ('GET', '/ego/summary'),
-    ('POST', '/ego/perception/python'), ('POST', '/ego/estimator/plugin'),
-    ('POST', '/ego/predict'), ('GET', '/ego/receipt'), ('POST', '/skill/run'),
-    ('GET', '/skill/status'), ('POST', '/skill/wait'), ('POST', '/skill/stop'),
-    ('POST', '/ego/alert'), ('POST', '/ego/move-tcp-delta'), ('POST', '/ego/gripper'),
-    ('POST', '/ego/base-delta'),
-}
-
-
-def _disabled(*args, **kwargs):
-    raise ValueError('Native skills disabled in universal_lite. Use move_arms or atomic commands.')
 
 
 class _MeasuredBody:
@@ -32,8 +16,6 @@ class _MeasuredBody:
     def __init__(self, rt):
         self.rt = rt
         self.group = rt.body.split('-')[0]
-        if self.group not in GUIDES:
-            raise ValueError('universal_lite requires a supported external robot profile')
         self.rig = Rig(rt.body)
         # Validate the encoder chains used by FK, not the command interface.
         # In particular, RoboCasa's virtual lift/reach cannot replace its encoders.
@@ -67,27 +49,20 @@ class _MeasuredBody:
         return self.body(self.rt.link.sensors())
 
 
-class UniversalLiteRuntime(UniversalPlusRuntime):
-    engine_name = 'universal_lite'
-    require_plugin = False
+class UniversalEgoRuntime(UniversalPrograms, NativeEgoRuntime):
+    """Require perception and all three callbacks for both native and explicit actions."""
 
     def __init__(self, *args, **kwargs):
-        self.legacy_skills = os.getenv('STEWARD_LITE_LEGACY_SKILLS') == '1'
-        if not self.legacy_skills:
-            self.allowed_ego_routes = _LITE_ROUTES
-            # Plus captures these bound methods when installing its plugin guards.
-            self.predict = self.run = self.explore = self.observe = _disabled
+        self.lite = None
         super().__init__(*args, **kwargs)
-        if not self.legacy_skills and self.locator:
-            self.allowed_ego_routes = _LITE_ROUTES | {LOCATE}
+        if self.body.split('-')[0] not in GUIDES:
+            return
         self.robot = _MeasuredBody(self)
         self.lite = LiteMotion(self)
         self.programs = {}
         self._cell_seq = 0
         self._last_native = None
-        native = tuple(self.advertised_skills) if self.legacy_skills else ()
-        self.advertised_skills = native + ('move_arms',)
-        # Plus wraps bound native methods at construction. Dispatch after that wrapping.
+        self.advertised_skills = (*self.advertised_skills, 'move_arms')
         native_busy = self.binding.busy
         self.binding.busy = lambda: native_busy() or self.lite.busy()
         # Compatibility skills share the same robot and cannot trust stale state either.
@@ -98,10 +73,7 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
             return native_ready()
 
         self.binding.ready = ready
-        if self.legacy_skills:
-            self._native_predict, self._native_run = self.predict, self.run
-        else:
-            self._native_predict = self._native_run = self.explore = _disabled
+        self._native_predict, self._native_run = self.predict, self.run
         self.predict, self.run = self._dispatch_predict, self._dispatch_run
         self.move_tcp_delta = lambda req=None: self.lite.atomic('move_tcp_delta', req or {})
         self.actuate_gripper = lambda req=None: self.lite.atomic('gripper', req or {})
@@ -116,7 +88,7 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
 
     def _plugin(self, body):
         reply = self._manage_hooks(body)
-        if self.legacy_skills and isinstance(reply.get('api'), str):
+        if isinstance(reply.get('api'), str):
             reply['api'] = reply['api'].replace(
                 'A mobile base can move inside manipulation skills.',
                 'Native manipulation cannot drive the base. Only navigate, explicit base waypoints '
@@ -125,7 +97,7 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
 
     def _snapshot(self, episode):
         data = self._original_snapshot(episode)
-        if self.lite.current is not None:
+        if self.lite is not None and self.lite.current is not None:
             data['last_motion_json'] = np.array(json.dumps(self.lite.current, default=str))
         return data
 
@@ -198,17 +170,13 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
             return self.lite.run(rid, owner)
 
     def _lite_id(self, key):
-        if isinstance(key, str) and key.startswith('lite-'):
-            return True
-        if not self.legacy_skills:
-            _disabled()
-        return False
+        return self.lite is not None and isinstance(key, str) and key.startswith('lite-')
 
     def receipt(self, rid):
         if self._lite_id(rid):
             return self.lite.receipt(rid)
         receipt = super().receipt(rid)
-        if self.lite.closed or self.lite.cleanup_failed:
+        if self.lite is not None and (self.lite.closed or self.lite.cleanup_failed):
             receipt["expired"] = True
         return receipt
 
@@ -219,16 +187,17 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
         return self.lite.wait(jid,timeout) if self._lite_id(jid) else super().wait(jid,timeout)
 
     def stop_motion(self):
-        if self.lite.busy():
+        if self.lite is not None and self.lite.busy():
             return {'stopped':self.lite.stop()['stopped']}
         return super().stop_motion()
 
     def stop(self):
-        self.lite.close()
+        if self.lite is not None:
+            self.lite.close()
         super().stop()
 
     def after_motion(self):
-        if self.lite.current is not None:
+        if self.lite is not None and self.lite.current is not None:
             # Import measured proprioception only. A closed jaw does not identify a new object.
             try:
                 hdr = self._read_proprio()
@@ -240,16 +209,11 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
                 self.audit('feedback',error=str(exc)[:220])
         super().after_motion()
 
-    def _atomic_api_hint(self):
-        # Universal suggests extra HTTP routes and different delta parameters.
-        return super()._atomic_api_hint() if self.legacy_skills else None
-
     def summary(self):
         s = super().summary()
-        if not hasattr(self,'lite'):
+        if self.lite is None:
             return s
-        policy = (' Native manipulation cannot drive. Navigate explicitly. Native pick stops after a miss. '
-                  if self.legacy_skills else ' Use move_arms or atomic commands only. ')
+        policy = ' Native manipulation cannot drive. Navigate explicitly. Native pick stops after a miss. '
         guide = GUIDES[self.robot.group]
         if getattr(self, 'core_rules', None) is not None:
             guide = guide.replace('auto-scaled from motion distance when omitted',
@@ -257,14 +221,13 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
         s.update(motionAPI=guide+COMMON+policy+
                  'Use ego_run_python for fresh pose checks. Skill completion never verifies task success.',
                  measuredBody=self.robot.state(), engine=self.engine_name)
-        if self.lite.current is not None:
+        if self.lite is not None and self.lite.current is not None:
             s['currentSkill'] = copy.deepcopy(self.lite.current)
         return s
 
     def _start_job(self, skill, receipt_id, plan):
-        if not self.legacy_skills:
-            _disabled()
-        self.lite.current = None
+        if self.lite is not None:
+            self.lite.current = None
         return super()._start_job(skill, receipt_id, plan)
 
     def _handoff(self, reason):
@@ -276,7 +239,7 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
 
     def _send_cmd(self, cmd):
         # Native planners sometimes send a base nudge without going through _drive_base.
-        if 'base' in cmd and self.binding.local.skill != 'navigate':
+        if self.lite is not None and 'base' in cmd and self.binding.local.skill != 'navigate':
             self._handoff(f"Automatic base drive blocked before {cmd['base']}. Navigate explicitly or use waypoints.")
         return super()._send_cmd(cmd)
 
@@ -290,6 +253,8 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
         return super()._set_gripper(action,settle_ticks,arm=arm)
 
     def _execute_pick(self, job, plan):
+        if self.lite is None:
+            return super()._execute_pick(job, plan)
         ctx = self.binding.local.ctx
         ctx.one_pick = not plan.get('handoverFrom') and not (self.holding_left or self.holding_right)
         ctx.closed_side = None
@@ -300,6 +265,8 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
 
     def _execute_job_worker(self, job, skill, plan):
         super()._execute_job_worker(job,skill,plan)
+        if self.lite is None:
+            return
         evidence = job.postcondition or {}
         try:
             actual = self.robot.state()

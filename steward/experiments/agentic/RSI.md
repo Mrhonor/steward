@@ -4,7 +4,7 @@ Start with the [Universal RSI commands](../../rsi/README.md). The compatibility 
 
 For three controls, the controller accepts the first three valid slots in a fixed order with up to three replacement attempts for infrastructure failures. It records the votes and the first agreeing run under `control-votes/`. Baseline votes are reused throughout the campaign. Independently scored failures count. Only the public baseline uses voting. The candidate, its symmetric retests and the terminal audit keep their original budgets. Legacy control archives cannot certify World-ICL retrieval. Use fresh workers with `--memory v0`.
 
-For the slim Universal Lite campaign with a persistent Evolver workspace, code editing, public RGB-D replay, and independent Explorer probes, see [Research mode](RESEARCH.md).
+For the Universal campaign with a persistent Evolver workspace, code editing, public RGB-D replay, and independent Explorer probes, see [Research mode](RESEARCH.md).
 
 Use the same [experiment setup](README.md) on both Linux workers and a separate Python 3.11+ controller on Linux or Windows. Each worker needs its own writable checkout and an SSH configuration alias reachable by the controller with batch mode. The two roles can share a server if they have independent directories, device allocations and port ranges. Run commands from `steward/experiments/agentic`.
 
@@ -55,7 +55,7 @@ The controller records the rule in `protocol.json`. Resumption and offline revie
 
 ### Verified correctness repairs
 
-New Lite research campaigns also record `correctness = invariant-v1` alongside `transfer-v4`. Existing campaigns keep their registered protocol. The [controller checks](correctness96.py) allow a tie with zero replicated gains and zero replicated losses to advance under the following conditions.
+New Universal research campaigns also record `correctness = invariant-v1` alongside `transfer-v4`. Existing campaigns keep their registered protocol. The [controller checks](correctness96.py) allow a tie with zero replicated gains and zero replicated losses to advance under the following conditions.
 
 1. Isolate a reproducible contract violation in the robot source relative to the frozen baseline. Keep instructions, helpers, guards and core rules fixed. Remove unrelated inherited edits. A change of tactics belongs on the performance route.
 2. Before dispatch, Verifier independently writes the challenge, identifies an external reference for the expected result and defines an unaffected control and tolerance. The controller runs the same program twice per version in fresh CPU sandboxes on synthetic data or frozen public inputs. Each execution must return only the numeric arrays `observed`, `reference`, `control` and `control_reference` as a JSON object. The original must fail and the repair must pass. Repeats must agree exactly. Both references and the passing control must remain unchanged.

@@ -51,7 +51,8 @@ stationary_reacquisition supply_pregrasp supply_reliability support_hole_edges s
 support_registration surface_landmarks tip_entry_servo universal_objects
 universal_runtime view visible_entry vlm_grounder wiping work_block working_face wrist_assembly
 wrist_fasten wrist_landing wrist_observation wrist_release_capture wrist_release_geometry
-wrist_release_view wrist_surface wrist_target lite_execution_policy universal_lite universal_plus
+wrist_release_view wrist_surface wrist_target lite_execution_policy universal universal_programs
+rsi_carry rsi_jaw rsi_plane rsi_selection rsi_slide rsi_workspace
 """.split()
 _INTERFACES = """
 __init__ action_budget base_command_ledger capabilities capability_usage
@@ -62,7 +63,7 @@ providers/__init__ providers/geometric_masks providers/novelanything_client
 providers/nvs_client providers/slarm_client
 """.split()
 TOOL_CONFIG = "config/ego_research_tools.json"
-EXPLORER_PROMPT = "experiments/agentic/lite/prompt.txt"
+EXPLORER_PROMPT = "experiments/agentic/universal/prompt.txt"
 EDITABLE = frozenset(_EGO + x + ".py" for x in _ALGORITHMS) | {
     "config/segmentation.toml", TOOL_CONFIG, EXPLORER_PROMPT,
 }
@@ -71,7 +72,7 @@ READABLE = (
     | frozenset(_EGO + x + ".py" for x in _INTERFACES)
     | {
         "dsh/packages/dsh-tool-ego/src/index.ts",
-        "experiments/agentic/dsh/lite_tools.js",
+        "dsh/packages/dsh-tool-ego/src/universal.ts",
         "src/steward/math3d.py",
         "src/steward/perception_services.py",
         "src/steward/embodiments.py",
@@ -79,6 +80,7 @@ READABLE = (
         "src/steward/diagnosis.py",
         "src/steward/json_types.py",
         "experiments/agentic/hooks/bridge.py",
+        "experiments/agentic/hooks/geometry_helpers.py",
         "experiments/agentic/hooks/port_motion.py",
         "dsh/packages/dsh-ego/src/index.ts",
         "dsh/packages/dsh-tool-ego-capabilities/src/index.ts",
@@ -215,12 +217,13 @@ def _size(text):
 
 _GUARDS = set("""
 identity _check_control acquire_control release_control control stop stop_motion _check_stop
-_consume_receipt receipt plus_routes _dispatch_run _dispatch_predict _lite_id _disabled
+_consume_receipt receipt program_routes _dispatch_run _dispatch_predict _lite_id
 review_version finish_program_cell _held invalidate _checked_ticks _event
 """.split())
 _MODULE_GUARDS = {
-    "universal_lite.py": {"__init__", "body", "state", "_cell", "_handoff", "_send_cmd", "after_motion", "wait", "job"},
-    "universal_plus.py": {"__init__", "rgbd", "audit", "run"},
+    "universal.py": {"__init__", "body", "state", "_cell", "_handoff", "_send_cmd", "_start_job",
+                     "after_motion", "wait", "job"},
+    "universal_programs.py": {"__init__", "rgbd", "audit", "run"},
     "universal_objects.py": {"__init__", "commit", "_changed", "_forget_measurement"},
     "universal_runtime.py": {"run", "_set_arm_held", "_start_job"},
 }
@@ -240,7 +243,7 @@ def _guards(module, tree):
                 found.append((getattr(scope, "name", ""), ast.dump(n)))
             elif isinstance(n, (ast.Assign, ast.AnnAssign)):
                 targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-                if any(isinstance(t, ast.Name) and t.id in protected | {"_LITE_ROUTES"} for t in targets):
+                if any(isinstance(t, ast.Name) and t.id in protected | {"engine_name"} for t in targets):
                     found.append((getattr(scope, "name", ""), ast.dump(n)))
     return found
 
@@ -268,8 +271,8 @@ def validate_patch(source: Path, changes: dict[str, str]) -> None:
                     validate_execution_policy(text)
                 frozen, candidate = _guards(module, ast.parse(original)), _guards(module, tree)
                 if frozen != candidate:
-                    if name == _EGO + "universal_lite.py":
-                        raise ValueError("Protected runtime decisions changed in universal_lite.py. "
+                    if name == _EGO + "universal.py":
+                        raise ValueError("Protected runtime decisions changed in universal.py. "
                                          "Keep measured body, registration and revocation fixed. For public budget feedback "
                                          "after registration use report_budget in lite_execution_policy.py.")
                     raise ValueError(f"Protected runtime decisions changed in {name}.")

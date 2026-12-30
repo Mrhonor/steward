@@ -14,9 +14,9 @@ from steward import cli
 output = Path(os.environ["RSI_RECEIPT"])
 modules = (universal_runtime, vlm_grounder)
 counts = {"wrist_merge_completed": 0, "placement_claims": 0}
-place = universal_runtime.UniversalEgoRuntime._execute_place
+place = universal_runtime.NativeEgoRuntime._execute_place
 start = cli._start_ego
-merge = universal_runtime.UniversalEgoRuntime._merge_camera_detections
+merge = universal_runtime.NativeEgoRuntime._merge_camera_detections
 
 
 def record():
@@ -31,7 +31,7 @@ def record():
 
 def observed_merge(self, *args, **kwargs):
     result = merge(self, *args, **kwargs)
-    if sys._getframe(1).f_code is universal_runtime.UniversalEgoRuntime._execute_pick.__code__:
+    if sys._getframe(1).f_code is universal_runtime.NativeEgoRuntime._execute_pick.__code__:
         counts["wrist_merge_completed"] += 1
         record()
     return result
@@ -49,13 +49,13 @@ def observed_place(self, job, plan):
 
 def observed_start(*args, **kwargs):
     runtime, api = start(*args, **kwargs)
-    if not isinstance(runtime, universal_runtime.UniversalEgoRuntime):
+    if not isinstance(runtime, universal_runtime.NativeEgoRuntime):
         raise TypeError("Expected universal Ego")
     record()
     return runtime, api
 
 
-universal_runtime.UniversalEgoRuntime._merge_camera_detections = observed_merge
-universal_runtime.UniversalEgoRuntime._execute_place = observed_place
+universal_runtime.NativeEgoRuntime._merge_camera_detections = observed_merge
+universal_runtime.NativeEgoRuntime._execute_place = observed_place
 cli._start_ego = observed_start
 runpy.run_path(os.environ["RSI_EGO_BOOT"], run_name="__main__")

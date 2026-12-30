@@ -301,25 +301,31 @@ def _segmenter(config: str, root: str):
     return Segmenter.from_files(Path(config), cache_dir=Path(root) / "ego" / "segmentation")
 
 
+def _ego_engine(body: str) -> str:
+    from steward.assembly_profile import enabled as toy_enabled
+
+    default_engine = "stock" if toy_enabled() else "universal"
+    engine = os.environ.get("STEWARD_EGO_ENGINE", default_engine).strip().lower()
+    if engine not in {"stock", "bridge", "universal"}:
+        raise ValueError(f"Unknown STEWARD_EGO_ENGINE {engine!r}. Choose universal, stock or bridge.")
+    return engine
+
+
 def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float = 0.0, segmenter=None,
                body: str = "steward-bot", localization_config: str | None = None, localization_apply: bool = False,
-               action_cameras: bool = False, body_controls: bool = False, robot_link=None):
+               action_cameras: bool = False, body_controls: bool = False, robot_link=None, *, scripted: bool = False):
     from steward.authoring.imported_kitchens import PANDAOMRON
 
-    default_engine = "universal_lite" if body == "robodojo-arx-x5" else "stock"
-    engine = os.environ.get("STEWARD_EGO_ENGINE", default_engine).strip().lower()
-    assisted = engine == "universal_lite"
-    if assisted and (body_controls or action_cameras):
-        raise ValueError(f"{engine} expects a standard Robot Port")
-    universal = assisted or engine in {"universal", "direct_macro"}
-    universal = universal and not (body_controls or action_cameras)
+    engine = _ego_engine(body)
+    # Deterministic demo controllers do not have an agent that can write a plugin.
+    universal = engine == "universal" and not (body_controls or action_cameras or scripted)
     if body == PANDAOMRON or universal:
         from steward.ego.server import ego_api
-        from steward.ego.universal_runtime import DirectRobotLink, UniversalEgoRuntime
+        from steward.ego.universal_runtime import DirectRobotLink
 
         link = robot_link if robot_link is not None else DirectRobotLink(robot_url)
         identity = link.require_body(body)
-        native = not assisted and body == PANDAOMRON and identity.get("nativePandaOmron") is True
+        native = body == PANDAOMRON and identity.get("nativePandaOmron") is True
         if native:
             from steward.ego.pandaomron import PandaOmronEgoRuntime
 
@@ -332,11 +338,9 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
                 raise
             return runtime, api
         if universal:
-            runtime_type = UniversalEgoRuntime
-            if engine == "universal_lite":
-                from steward.ego.universal_lite import UniversalLiteRuntime
-                runtime_type = UniversalLiteRuntime
-            runtime = runtime_type(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
+            from steward.ego.universal import UniversalEgoRuntime
+
+            runtime = UniversalEgoRuntime(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
             runtime.start()
             try:
                 api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity).start()
@@ -370,12 +374,48 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
     return runtime, api
 
 
+def _connect_cell_broker(path: str) -> None:
+    """Select the per-episode worker before any component captures a worker reference."""
+    import runpy
+    import sys
+
+    if any(name in sys.modules for name in ("steward.ego.perception_python", "steward.ego.plus_bench_hooks")):
+        raise RuntimeError("Start a fresh Ego process to connect the isolated Python worker")
+    client = Path(__file__).resolve().parents[2] / "experiments" / "agentic" / "research_cells.py"
+    if not client.is_file():
+        raise RuntimeError("The isolated Python broker requires a Steward source checkout")
+    runpy.run_path(str(client))["install_client"](path)
+    from steward.ego.plugin_worker import resolve_image
+
+    resolve_image()
+
+
+def _public_budget(path: Path) -> dict:
+    """Only the three public counters may enter the robot's observations."""
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    keys = ("physicsSteps", "horizonSteps", "remainingSeconds")
+    if not isinstance(data, dict) or not all(type(data.get(k)) is int and data[k] >= 0 for k in keys):
+        return {}
+    if not data["horizonSteps"] or data["physicsSteps"] > data["horizonSteps"]:
+        return {}
+    return {k: data[k] for k in keys}
+
+
 def cmd_ego(args) -> int:
+    broker = os.environ.get("STEWARD_CELL_BROKER")
+    if broker and _ego_engine(args.body) == "universal" and not (args.body_controls or args.action_cameras):
+        _connect_cell_broker(broker)
     out_dir = Path(args.out_dir) if args.out_dir else Path(args.root) / "ego" / "observations"
     runtime, api = _start_ego(args.robot_url, args.api_port, out_dir, args.bind_wait,
                               _segmenter(args.segmentation_config, args.root), body=args.body,
                               localization_config=args.localization_config, localization_apply=args.apply_localization,
                               action_cameras=args.action_cameras, body_controls=args.body_controls)
+    budget = os.environ.get("STEWARD_PUBLIC_BUDGET_FILE")
+    if budget and getattr(runtime, "engine_name", None) == "universal":
+        runtime.trial_clock = lambda: _public_budget(Path(budget))
     print(json.dumps({"egoApi": api.url, "robot": args.robot_url}), flush=True)
     if args.parent_pid:
         _exit_with_parent(args.parent_pid)
@@ -661,7 +701,7 @@ def cmd_demo(args) -> int:
     run_dir = Path(args.root) / "runs" / ("demo-" + time.strftime("%Y%m%d-%H%M%S"))
     host = _host(args, run_dir)
     runtime, api = _start_ego(host.robot_servers["w:robot-1"].url, 0, run_dir / "ego",
-                              segmenter=_segmenter(args.segmentation_config, args.root))
+                              segmenter=_segmenter(args.segmentation_config, args.root), scripted=True)
     t0 = time.monotonic()
     outcome: dict = {}
 
@@ -971,7 +1011,7 @@ def cmd_shuttle(args) -> int:
         run_dir = Path(args.root) / "runs" / ("shuttle-" + time.strftime("%Y%m%d-%H%M%S"))
         host = _host(args, run_dir)
         runtime, api = _start_ego(host.robot_servers["w:robot-1"].url, 0, run_dir / "ego",
-                                  segmenter=_segmenter(args.segmentation_config, args.root))
+                                  segmenter=_segmenter(args.segmentation_config, args.root), scripted=True)
         api_url = api.url
         def world_scene():
             return host.sim.world_state()
@@ -1055,7 +1095,7 @@ def cmd_chores(args) -> int:
         run_dir = Path(args.root) / "runs" / ("chores-" + time.strftime("%Y%m%d-%H%M%S"))
         host = _host(args, run_dir)
         runtime, api = _start_ego(host.robot_servers["w:robot-1"].url, 0, run_dir / "ego",
-                                  segmenter=_segmenter(args.segmentation_config, args.root))
+                                  segmenter=_segmenter(args.segmentation_config, args.root), scripted=True)
         api_url = api.url
 
         def truth() -> tuple[dict, dict]:

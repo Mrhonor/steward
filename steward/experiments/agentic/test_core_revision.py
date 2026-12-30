@@ -19,10 +19,11 @@ class TestNativeRevision(unittest.TestCase):
     def setUp(self):
         # Source-only checkouts do not include generated JS. The Linux worker hashes
         # its real DSH build. Stub only that asset for this offline Python fixture.
-        bundle = trial.SRC / "dsh/packages/dsh-tool-ego/lib/index.js"
-        if not bundle.is_file():
+        bundle = trial.SRC / "dsh/packages/dsh-tool-ego/lib"
+        missing = {p for p in (bundle / "index.js", bundle / "universal.js") if not p.is_file()}
+        if missing:
             read = Path.read_bytes
-            fake = patch.object(Path, "read_bytes", lambda p: b"fake-DSH" if p == bundle else read(p))
+            fake = patch.object(Path, "read_bytes", lambda p: b"fake-DSH" if p in missing else read(p))
             fake.start()
             self.addCleanup(fake.stop)
         temp = TemporaryDirectory()
@@ -30,12 +31,11 @@ class TestNativeRevision(unittest.TestCase):
         self.root = Path(temp.name)
         self.rev = self.root / "r01"
         self.rev.mkdir()
-        env = patch.dict(os.environ, STEWARD_EGO_ENGINE="universal_lite",
+        env = patch.dict(os.environ, STEWARD_EGO_ENGINE="universal",
                          RSI_LITE_BIDIRECTIONAL="1", RSI_NATIVE_CORE="1", RSI_REV=str(self.rev))
         env.start()
         self.addCleanup(env.stop)
-        for k in ("RSI_BASELINE","STEWARD_LITE_LEGACY_SKILLS"):
-            os.environ.pop(k, None)
+        os.environ.pop("RSI_BASELINE", None)
         self.base = baseline96.load_baseline()
         self.assertEqual(self.base["core"], core96.DEFAULT_SOURCE)
         self.policy = dict(self.base, core=core96.DEFAULT_SOURCE.replace("return 8", "return 6 if grip else 8"))

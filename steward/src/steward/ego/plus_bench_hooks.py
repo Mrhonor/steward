@@ -130,7 +130,7 @@ class Hooks:
                 proposal = outputs.get(phase, {})
                 self.last = dict(phase=phase, stamp=stamp, fresh=fresh, execution=intent, proposal=proposal,
                                  note=outputs.get("on_estimate", {}).get("note", ""), revision=self.revision)
-                self._log("runtime", decision=self.last)
+                self._log("runtime", decision=self.last, callbacks=list(outputs))
                 return proposal
             except Exception as exc:
                 self.fault = f"{phase} fault, update or remove plugin: {exc}"[:1200]

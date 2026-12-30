@@ -21,7 +21,7 @@ def main():
         RSI_RESEARCH="1",
         RSI_RESEARCH_PROBES="0",
         RSI_NATIVE_CORE="1",
-        STEWARD_EGO_ENGINE="universal_lite",
+        STEWARD_EGO_ENGINE="universal",
         RSI_LITE_BIDIRECTIONAL="1",
         RSI_STATE_DIR=str(root),
         RSI_MODEL_AUDIT=str(root / "calls.jsonl"),

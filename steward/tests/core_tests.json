@@ -58,6 +58,8 @@
     "test_the_shipped_settings_load_and_bad_settings_fail_loud"
   ],
   "test_task_wait.py": null,
+  "test_universal_r24.py": null,
+  "test_universal_r24_evidence.py": null,
   "test_usd.py": null,
   "test_views.py": ["test_the_host_renders_the_world_off_the_main_thread_and_relays_the_robot_rendered_ego_view"],
   "test_world.py": [

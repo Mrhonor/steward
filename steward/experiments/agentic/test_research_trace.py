@@ -33,12 +33,12 @@ class TestTrace(unittest.TestCase):
 
     def test_execution_rule_must_change_the_decision(self):
         src = (Path(__file__).resolve().parents[2] / trace._EXECUTION).read_text(encoding="utf8")
-        new = src.rsplit("return False", 1)[0] + "return distance_mm > 30 or angle_deg > 15\n"
+        new = src.rsplit("return ", 1)[0] + "return distance_mm > 30 or angle_deg > 15\n"
         rule = self.load(src, new, trace._EXECUTION)["report"]
         key = trace._EXECUTION + "@report"
         self.assertFalse(rule(10., 0., False, False))
         self.assertEqual(trace.hits(), {key + "[evaluated]": 1})
-        self.assertTrue(rule(50., 0., False, False))
+        self.assertTrue(rule(50., 0., True, False))
         self.assertEqual(trace.hits(), {key + "[evaluated]": 2, key: 1})
 
     def test_budget_threshold_counts_only_actual_display_changes(self):
@@ -55,10 +55,10 @@ class TestTrace(unittest.TestCase):
 
     def test_predicate_compares_squared_millimetres_with_python_semantics(self):
         src = (Path(__file__).resolve().parents[2] / trace._EXECUTION).read_text(encoding="utf8")
-        old = src.rsplit("return False", 1)[0] + "return distance_mm * distance_mm > 900\n"
+        old = src.rsplit("return ", 1)[0] + "return distance_mm * distance_mm > 900\n"
         rule = self.load(old, src, trace._EXECUTION)["report"]
         key = trace._EXECUTION + "@report"
-        self.assertFalse(rule(1200., 0., False, False))
+        self.assertFalse(rule(40., 0., True, False))
         self.assertEqual(trace.hits(), {key + "[evaluated]": 1, key: 1})
 
     def test_conditional_repeated_calls_from_other_threads(self):

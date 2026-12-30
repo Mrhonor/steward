@@ -21,7 +21,7 @@ class TestResearchPolicy(unittest.TestCase):
         self.enterContext(
             patch.dict(
                 os.environ,
-                STEWARD_EGO_ENGINE="universal_lite",
+                STEWARD_EGO_ENGINE="universal",
                 RSI_RESEARCH="1",
                 RSI_NATIVE_CORE="1",
                 RSI_LITE_BIDIRECTIONAL="1",
@@ -29,13 +29,12 @@ class TestResearchPolicy(unittest.TestCase):
                 RSI_REV=str(self.tmp),
             )
         )
-        for k in ("STEWARD_LITE_LEGACY_SKILLS", "RSI_BASELINE"):
-            os.environ.pop(k, None)
+        os.environ.pop("RSI_BASELINE", None)
         self.base = baseline96.load_baseline()
 
     def test_policy_and_source_are_separate_hypotheses(self):
         path = "src/steward/ego/lite_execution_policy.py"
-        code = policy.original(path).rsplit("return False", 1)[0] + "return distance_mm > 30\n"
+        code = policy.original(path).rsplit("return ", 1)[0] + "return distance_mm > 30\n"
         good = dict(self.base, robot=policy.encode({path: code}))
         policy.validate_delta(self.base, self.base, good)
         other = "src/steward/ego/segmenter.py"
@@ -46,7 +45,7 @@ class TestResearchPolicy(unittest.TestCase):
     def test_joint_instructions_are_pinned_and_sent_to_the_actor(self):
         from types import SimpleNamespace
         name = "src/steward/ego/lite_execution_policy.py"
-        code = policy.original(name).rsplit("return False", 1)[0] + "return distance_mm > 30\n"
+        code = policy.original(name).rsplit("return ", 1)[0] + "return distance_mm > 30\n"
         body = "核对测量偏差后再决定下一条指令。"
         changes = {name: code, policy.EXPLORER_PROMPT: body}
         cand = dict(self.base, guidance="反馈不足时先取得新观测。", robot=policy.encode(changes))
@@ -54,7 +53,7 @@ class TestResearchPolicy(unittest.TestCase):
         for key, raw in baseline96._contents(cand).items():
             (self.tmp / key).write_bytes(raw)
         files = {key: hashlib.sha256(v).hexdigest() for key, v in baseline96._contents(cand).items()}
-        version = dict(researchMode=True, engine="universal_lite", files=files, legacySkills=False,
+        version = dict(researchMode=True, engine="universal", files=files,
                        bidirectional=True, policySha256=baseline96.policysha(cand))
         instruction = "Test operator input"
         with (patch.object(trial, "profile"), patch.object(trial, "credential", return_value="mock"),
@@ -157,10 +156,11 @@ class TestResearchPolicy(unittest.TestCase):
         self.assertTrue(shareable(complete, {"stable_net": 2, "joint_stable_net": 0}))
 
     def test_pinned_trial_policy(self):
-        generated = trial.SRC / "dsh/packages/dsh-tool-ego/lib/index.js"
+        bundle = trial.SRC / "dsh/packages/dsh-tool-ego/lib"
+        generated = {bundle / "index.js", bundle / "universal.js"}
         read = Path.read_bytes
         self.enterContext(
-            patch.object(Path, "read_bytes", lambda p: b"offline-DSH" if p == generated else read(p))
+            patch.object(Path, "read_bytes", lambda p: b"offline-DSH" if p in generated else read(p))
         )
         self.enterContext(
             patch("research_runtime.pinned_sources", return_value={"research_image": "offline"})
@@ -179,6 +179,14 @@ class TestResearchPolicy(unittest.TestCase):
 
         a, b = snapshot(self.base), snapshot(candidate)
         self.assertEqual(a["sources"], b["sources"])
+        projected = policy.readable_files(policy.source())
+        for name in ("rsi_carry", "rsi_jaw", "rsi_plane", "rsi_selection", "rsi_slide", "rsi_workspace"):
+            path = "src/steward/ego/" + name + ".py"
+            self.assertIn(path, projected)
+            self.assertEqual(a["sources"][path], hashlib.sha256((trial.SRC / path).read_bytes()).hexdigest())
+        self.assertIn("hooks/geometry_helpers.py", a["sources"])
+        self.assertIn("dsh/packages/dsh-tool-ego/lib/universal.js", a["sources"])
+        self.assertIn("universal/prompt.txt", a["sources"])
         self.assertNotEqual(a["policySha256"], b["policySha256"])
         payload = json.loads(candidate["robot"])
         payload["source"] = "stale"

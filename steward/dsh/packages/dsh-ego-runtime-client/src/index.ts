@@ -6,7 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { EgoError, EgoService } from '@steward/dsh-ego'
-import type { Annotation, Forgetting, Candidate, CandidateQuery, EgoQuery, FailureReport, Reflection, EgoSkill, FaceMatchResult, InspectResult, JsonObject, PredictionReceipt, ProblemReport, SkillJob, RecordingId } from '@steward/dsh-ego'
+import type { AtomicMotion, Annotation, Forgetting, Candidate, CandidateQuery, EgoQuery, FailureReport, Reflection, EgoSkill, FaceMatchResult, InspectResult, JsonObject, PredictionReceipt, ProblemReport, SkillJob, RecordingId } from '@steward/dsh-ego'
 import { saveCameraCapture } from './camera-capture.ts'
 import { parseLocation } from './location.ts'
 import { parseCameraCalibration, parseGripperPose } from './sensor-packet.ts'
@@ -24,7 +24,7 @@ export interface Config {
   cameraCaptureDir: string
   /** Maximum decoded JPEG bytes in one camera snapshot. */
   cameraMaxBytes: number
-  /** Control owner sent with skill and explore requests. */
+  /** Control owner sent with skill, exploration and atomic motion requests. */
   owner?: string
 }
 
@@ -43,6 +43,8 @@ export class EgoRuntimeClient extends EgoService {
   private pointSegmentation = false
   private pythonAvailable = false
   private runtimePlugins = false
+  private universal?: { explicitWaypoints: boolean }
+  private nativePandaOmron = false
   private profileRequest?: Promise<'off' | 'toy'>
   private profile: 'off' | 'toy' = process.env.STEWARD_ASSEMBLY_PROFILE === 'toy' ? 'toy' : 'off'
 
@@ -62,6 +64,22 @@ export class EgoRuntimeClient extends EgoService {
     this.runtimePlugins = response.runtimePlugins === true
     const profile = response.assemblyProfile === undefined ? 'off' : response.assemblyProfile
     if (profile !== 'off' && profile !== 'toy') throw new EgoError('Unsupported Ego assembly profile')
+    const engine = process.env.STEWARD_EGO_ENGINE?.trim().toLowerCase()
+    if (response.nativePandaOmron === true) {
+      if (profile !== 'off' || response.engine !== undefined || this.pythonAvailable || this.runtimePlugins ||
+          response.explicitWaypoints === true || (engine && engine !== 'universal' && engine !== 'stock')) {
+        throw new EgoError('Conflicting native PandaOmron capabilities')
+      }
+      this.nativePandaOmron = true
+    } else if (engine && (engine === 'universal') !== (response.engine === 'universal')) {
+      throw new EgoError('Universal engine mismatch. Check STEWARD_EGO_ENGINE and the Ego endpoint.')
+    }
+    if (response.engine === 'universal') {
+      if (profile !== 'off' || !this.pythonAvailable || !this.runtimePlugins || typeof response.explicitWaypoints !== 'boolean') {
+        throw new EgoError('Universal requires assemblyProfile=off, perceptionPython, runtimePlugins and a boolean explicitWaypoints')
+      }
+      this.universal = { explicitWaypoints: response.explicitWaypoints }
+    }
     const environment = process.env.STEWARD_ASSEMBLY_PROFILE || 'off'
     if (environment !== profile) {
       console.error('STEWARD_HARNESS_PROFILE ' + JSON.stringify({ environment, runtime: profile, selected: profile }))
@@ -69,6 +87,16 @@ export class EgoRuntimeClient extends EgoService {
     this.profile = profile
     this.pointSegmentation = response.pointSegmentation === true
     return profile
+  }
+
+  override universalCapabilities() {
+    return this.universal
+  }
+
+  override atomicMotion(action: AtomicMotion, request: JsonObject, signal?: AbortSignal): Promise<SkillJob> {
+    if (!this.universal?.explicitWaypoints) throw new EgoError('This robot does not support atomic motions')
+    // The atomic endpoint waits up to 240 seconds before returning a still-running job.
+    return this.call('POST', '/ego/' + action, { ...request, owner: this.config.owner }, signal, 240_000 + this.config.timeoutMs)
   }
 
   private async call<T>(method: 'GET' | 'POST', path: string, body?: unknown, signal?: AbortSignal,
@@ -204,10 +232,12 @@ export class EgoRuntimeClient extends EgoService {
 
 
   explore(signal?: AbortSignal, timeoutS = this.profile === 'toy' ? 120 : undefined): Promise<SkillJob> {
+    if (this.nativePandaOmron) throw new EgoError('Native PandaOmron only supports navigate')
     return this.call('POST', '/ego/explore', { owner: this.config.owner, ...(timeoutS === undefined ? {} : { timeoutS }) }, signal)
   }
 
   predict(skill: EgoSkill, params: JsonObject, signal?: AbortSignal): Promise<PredictionReceipt> {
+    if (this.nativePandaOmron && skill !== 'navigate') throw new EgoError('Native PandaOmron only supports navigate')
     return this.call('POST', '/ego/predict', { skill, params }, signal)
   }
 
