@@ -76,7 +76,7 @@ gain of its own (the error is sent at full size in the controller's units) and n
 | Steward stands still for about 30 s of sim time (median 96 control steps) observing before its first arm command | under the official count this alone exceeds SimplerEnv's 80 steps; `SX_STEP_COUNT=motion` counts only the steps in which the robot is commanded to move and marks the result as not official |
 | Steward expects `gripper.holding` | SimplerEnv: derived from the official finger joint positions (section 2). RoboCasa: derived from the official finger joint positions: commanded closed, fingers stopped, gap above 4 mm; a RoboCasa gripper command returns when the fingers have stopped (at most 20 official steps, counted against the episode) |
 | Steward's built-in bodies only (`--body`); generated profiles cannot be loaded upstream | ports tested at port level (brain-free smokes) |
-| RoboCasa official images are 128x128 (`create_env` default) | served at that size by default; `RC_CAMERA_SIZE` passes another size to `create_env` (the image size is the policy's choice in RoboCasa) and the record states it |
+| RoboCasa official images are 128x128 (`create_env` default) | served at 640x480 by default, the size of Steward's Cobot cameras; `RC_CAMERA_SIZE=0` keeps 128x128 (the image size is the policy's choice in RoboCasa) and the record states it |
 | Episode length: the official horizon applies from reset; Steward's own settle moves count against it | `/clock/wait` returns HTTP 409 after the horizon |
 
 ## 5. Rendering and runtime (current)

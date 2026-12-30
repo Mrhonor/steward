@@ -7,7 +7,7 @@ English | [中文](README.zh.md)
 | Port endpoint | Benchmark side |
 |---|---|
 | `/identity` | the real robot: generated profile `robocasa-panda-omron` of RoboCasa's PandaOmron |
-| `/sensors`, `/sensors/rgbd`, `/camera/rgb` | the official observation: `robot0_agentview_left`, `robot0_agentview_right`, `robot0_eye_in_hand` at `create_env`'s size (128x128), RGB and depth; depth is enabled through the official flag (`create_env(..., camera_depths=True)`) on the official cameras; nothing else changes |
+| `/sensors`, `/sensors/rgbd`, `/camera/rgb` | the official observation: `robot0_agentview_left`, `robot0_agentview_right`, `robot0_eye_in_hand` at `RC_CAMERA_SIZE` (default 640x480; `create_env`'s own is 128x128), RGB and depth; depth is enabled through the official flag (`create_env(..., camera_depths=True)`) on the official cameras; nothing else changes |
 | `/sensors/kinematics` | joint encoders and the official cameras' poses relative to the reference camera `robot0_agentview_left` (the profile's first camera), OpenCV axes |
 | `/command` | RoboCasa's 12-D action (OSC delta pose, gripper, base velocity, torso, base mode), one `env.step` per control period (20 Hz); commands with no translation get HTTP 400 |
 | `/clock/wait` | whole `env.step` calls; HTTP 409 at the official episode end: the horizon `get_task_horizon(task)` or the first success (`robocasa/utils/eval_utils.py`) |
@@ -63,7 +63,7 @@ Then start Steward with the body `robocasa-panda-omron` against `http://127.0.0.
 | `STEWARD_EVAL_FD` | unset | evaluator pipe; unset writes `<out>/eval.json` |
 | `RC_FRAME_DT` | `0.25` | sim seconds between evaluation frames (official cameras) in `<out>/frames`; `0` off |
 | `RC_STEP_COUNT` | `all` | `all`: every `env.step` counts against the horizon, as in RoboCasa's rollout. `motion`: only the steps in which the robot is commanded to move count (Steward's runtime keeps the simulator running while the model thinks); results under it are marked `official_comparable: false` |
-| `RC_CAMERA_SIZE` | unset (128) | square image size passed to `create_env` (`camera_widths`, `camera_heights`); the record states it |
+| `RC_CAMERA_SIZE` | `640x480` | image size passed to `create_env` (`camera_widths`, `camera_heights`): `N`, `WxH`, or `0` for `create_env`'s own 128x128; the record states it (`camera_size`, `official_camera_size`) |
 | `MUJOCO_GL` | `egl` in `run_smoke.sh` | `egl` (GPU) or `osmesa` (CPU, NPU host) |
 
 ## Backends

@@ -26,7 +26,7 @@ Robot routes: as ``libero_port.serve``.
 
 Cameras (``MS_CAMERAS``, default ``base_camera`` for panda / ``fetch_head,fetch_hand`` for fetch /
 ``overhead_camera_0,overhead_camera_1,overhead_camera_2`` for mobile_panda): the env's own sensor cameras at ``MS_IMG``
-square (default 128 for tabletop/fetch, 0 for mobile_panda to preserve 400x160; 0 keeps the task size), RGB plus depth
+(default ``640x480`` for tabletop/fetch, 0 for mobile_panda to preserve 400x160; 0 keeps the task size), RGB plus depth
 (``obs["image"][cam]``), poses from ``obs["camera_param"]`` (``extrinsic_cv``).
 
 Rendering (``STEWARD_BENCH_RENDERER``, default ``native``):
@@ -53,6 +53,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import libero_port as lb  # noqa: E402
+import renderer_factory as rf  # noqa: E402
 
 DEFAULT_BODIES = {
     "panda": "maniskill2-panda",
@@ -64,9 +65,9 @@ DEFAULT_CAMERAS = {
     "fetch": ("fetch_head", "fetch_hand"),
     "mobile_panda": ("overhead_camera_0", "overhead_camera_1", "overhead_camera_2"),
 }
+OFFICIAL_SIZES = {"panda": (128, 128), "fetch": (128, 128), "mobile_panda": (400, 160)}  # the envs' CameraConfig
 BODY = os.environ.get("STEWARD_BODY", "maniskill2-panda")
 CAMERAS = tuple(c for c in os.environ.get("MS_CAMERAS", "base_camera").split(",") if c)
-IMG = int(os.environ.get("MS_IMG", "128"))
 PLANAR = ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch")
 FETCH_TOOL_OFFSET = 0.0326
 FETCH_LATERAL = 0.0
@@ -275,13 +276,11 @@ def _is_mobile_panda_env(env_id: str) -> bool:
     return any(tok in name for tok in ("OpenCabinet", "MobilePandaSingle"))
 
 
-def _default_img_size(env_id: str, req_robot: str) -> int:
-    raw = os.environ.get("MS_IMG")
-    if raw is not None and raw.strip():
-        return int(raw)
-    if req_robot == "mobile_panda" or (req_robot == "auto" and _is_mobile_panda_env(env_id)):
-        return 0
-    return IMG
+def _image_size(env_id: str, req_robot: str) -> tuple[int, int] | None:
+    """``MS_IMG``, or None for the env's own size. Unset, the mobile Panda keeps its 400x160 images: at 640x480 its
+    three overhead cameras would each see 75 instead of 111 degrees across and leave gaps around the robot."""
+    mobile = req_robot == "mobile_panda" or (req_robot == "auto" and _is_mobile_panda_env(env_id))
+    return rf.camera_size("MS_IMG", "0" if mobile else "640x480")
 
 
 def _make_ms2_env(gym, env_id: str, req_robot: str, cfgs: dict):
@@ -386,9 +385,8 @@ class ManiSkill2Port(lb.LiberoPort):
             raise SystemExit(
                 f"unsupported --robot / MS_ROBOT_UID {req_robot!r}; expected 'panda', 'fetch', 'mobile_panda', or 'auto'"
             )
-        img_size = _default_img_size(env_id, req_robot)
-        # Sensor cameras at MS_IMG square when > 0 (128 default for tabletop/fetch); 0 keeps native task resolution (e.g. 400x160)
-        cfgs = {"camera_cfgs": {"width": img_size, "height": img_size}} if img_size > 0 else {}
+        img_size = _image_size(env_id, req_robot)
+        cfgs = {"camera_cfgs": {"width": img_size[0], "height": img_size[1]}} if img_size else {}
         self.env = _make_ms2_env(gym, env_id, req_robot, cfgs)
         res = self.env.reset(seed=seed)
         self.obs = res[0] if isinstance(res, tuple) else res
@@ -1124,7 +1122,8 @@ class ManiSkill2Port(lb.LiberoPort):
                "success_step": self.success_step, "info": self.last_info, "n_frames": self.n_frames,
                "telemetry_frames": self.telemetry_frames, "body": self.body,
                "renderer": self.renderer_label, "official_comparable": self.renderer_mode == "native",
-               "cameras": list(self.cameras)}
+               "cameras": list(self.cameras), "camera_size": list(next(iter(self.cameras.values()))),
+               "official_camera_size": set(self.cameras.values()) == {OFFICIAL_SIZES[self.robot_uid]}}
         self.sink.write(rec)
 
     def tcp_root(self):

@@ -2397,9 +2397,9 @@
     ]
    },
    "fovy": 60.0,
-   "width": 256,
-   "height": 256,
-   "sizeSource": "robocasa/wrappers/gym_wrapper.py PandaOmronKeyConverter.get_camera_config (RoboCasaGymEnv passes it to create_env; create_env's own default is 128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default; RoboCasaGymEnv passes 256x256)"
   },
   {
    "id": "robot0_agentview_right",
@@ -2419,9 +2419,9 @@
     ]
    },
    "fovy": 60.0,
-   "width": 256,
-   "height": 256,
-   "sizeSource": "robocasa/wrappers/gym_wrapper.py PandaOmronKeyConverter.get_camera_config (RoboCasaGymEnv passes it to create_env; create_env's own default is 128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default; RoboCasaGymEnv passes 256x256)"
   },
   {
    "id": "robot0_eye_in_hand",
@@ -2441,9 +2441,9 @@
     ]
    },
    "fovy": 75.0,
-   "width": 256,
-   "height": 256,
-   "sizeSource": "robocasa/wrappers/gym_wrapper.py PandaOmronKeyConverter.get_camera_config (RoboCasaGymEnv passes it to create_env; create_env's own default is 128x128)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 128x128 (create_env default; RoboCasaGymEnv passes 256x256)"
   }
  ],
  "kinematics": {

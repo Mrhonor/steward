@@ -3,9 +3,10 @@
 The episode is LIBERO-Plus's own ``OffScreenRenderEnv`` for a benchmark task (``libero.libero.benchmark``), reset to
 the task's k-th official initial state (``bm.get_task_init_states``), then the evaluation's 5 zero-action steps, then
 at most ``--max-steps`` official ``env.step`` calls (``configs/eval/default.yaml`` max_steps 600). Cameras: the
-official ``agentview`` and ``robot0_eye_in_hand`` at the evaluation size (``configs/data/default.yaml`` img_h/img_w
-128), RGB plus metric depth (``camera_depths=True``); for Sensor Noise tasks, LIBERO-Plus applies its image corruption
-inside ``OffScreenRenderEnv.step``. Success: ``env.check_success()`` after every ``env.step``, on the evaluator
+official ``agentview`` and ``robot0_eye_in_hand`` at ``LB_IMG`` (as ``libero_port``; the evaluation's own size is 128),
+RGB plus metric depth (``camera_depths=True``); for Sensor Noise tasks, LIBERO-Plus applies its image corruption
+inside ``OffScreenRenderEnv.step``. Those tasks default to 128 and accept only square sizes up to 256, because the
+corruption functions assume square images and use a 256 x 256 fog map. Success: ``env.check_success()`` after every ``env.step``, on the evaluator
 channel only (``<out>/eval.json`` or ``$STEWARD_EVAL_FD``).
 
 Instruction: ``OffScreenRenderEnv.language_instruction`` (parsed from the task's BDDL ``(:language ...)`` clause;
@@ -74,6 +75,20 @@ def _task_meta(benchmark_mod, suite: str, task_name: str) -> dict:
     return {}
 
 
+def _camera_size(bddl_file: str) -> tuple[int, int]:
+    """``(width, height)`` for a task. Sensor Noise tasks, whose filename ends in ``_noise_N``, default to the
+    official size; an explicit ``LB_IMG`` must be square and at most 256 there."""
+    if "_view_" not in bddl_file or "_initstate_" not in bddl_file:
+        return lb.IMG_W, lb.IMG_H
+    init_state = bddl_file.split("_initstate_", 1)[1].split(".")[0]
+    if "_noise_" not in init_state or int(init_state.split("_noise_", 1)[1]) == 0:
+        return lb.IMG_W, lb.IMG_H
+    w, h = rf.camera_size("LB_IMG", default="0") or lb.OFFICIAL_SIZE
+    if w != h or w > 256:
+        raise SystemExit(f"LB_IMG={w}x{h}: LIBERO-Plus Sensor Noise tasks need a square size of at most 256")
+    return w, h
+
+
 class LiberoPlusPort(lb.LiberoPort):
     """Reuses ``LiberoPort``'s sensor, imaging, OSC_POSE command translation and clock stepping on LIBERO-Plus."""
 
@@ -91,8 +106,9 @@ class LiberoPlusPort(lb.LiberoPort):
         self.task_name = task.name
         self.plus_meta = _task_meta(benchmark, suite, task.name)
         native = rf.is_native()
+        self.size = _camera_size(task.bddl_file)
         kw = {"bddl_file_name": os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file),
-              "camera_heights": lb.IMG, "camera_widths": lb.IMG}
+              "camera_heights": self.size[1], "camera_widths": self.size[0]}
         if native:
             kw["camera_depths"] = True
         else:
@@ -128,7 +144,7 @@ class LiberoPlusPort(lb.LiberoPort):
         self.camera_perturbed = self.view_params != (0, 0, 1.0, 0, 0)
         self.camera_shift_mm = 0.0
         self.episode = f"libero-plus-{suite}-t{task_id}-i{init}"
-        self.cameras = {c: (lb.IMG, lb.IMG) for c in lb.CAMERAS}
+        self.cameras = {c: self.size for c in lb.CAMERAS}
         self.renderer = rf.load_mujoco_renderer(self, hide_groups=(0,), hide_sites=False)
         robot = inner.robots[0]
         self.arm_ctrl = robot.controller
@@ -198,7 +214,9 @@ class LiberoPlusPort(lb.LiberoPort):
                "horizon_steps": self.max_steps, "control_freq": self.env.env.control_freq, "steps": self.steps,
                "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
                "success": self.success_step is not None, "success_step": self.success_step, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "renderer": rf.effective_renderer(self),
+               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "camera_size": list(self.size),
+               "official_camera_size": self.size == lb.OFFICIAL_SIZE,
+               "renderer": rf.effective_renderer(self),
                "renderer_runtime": getattr(self.renderer, "info", None),
                "official_comparable": rf.is_native(), "noise": self.noise,
                "camera_perturbed": self.camera_perturbed, "camera_shift_mm": self.camera_shift_mm,

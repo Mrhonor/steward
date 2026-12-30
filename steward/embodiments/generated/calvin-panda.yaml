@@ -1204,9 +1204,9 @@
     ]
    },
    "fovy": 10.0,
-   "width": 200,
-   "height": 200,
-   "sizeSource": "CALVIN static camera, merged_config 200x200 (official)"
+   "width": 640,
+   "height": 480,
+   "sizeSource": "Steward's Cobot camera size 640x480; the benchmark's own size is 200x200 (merged_config static camera)"
   }
  ],
  "kinematics": {

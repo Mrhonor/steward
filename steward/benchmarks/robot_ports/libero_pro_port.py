@@ -4,9 +4,9 @@ The episode is LIBERO-PRO's own ``OffScreenRenderEnv`` for a perturbed benchmark
 ``*_swap``, ``*_task`` suites across ``libero_spatial``, ``libero_object``, ``libero_goal``, ``libero_10``, or the
 200-task ``libero_pro`` aggregate), reset to the task's k-th official initial state (``.pruned_init``), then the
 evaluation's 5 zero-action steps, then at most ``--max-steps`` official ``env.step`` calls (``configs/eval/default.yaml``
-max_steps 600). Cameras: the official ``agentview`` and ``robot0_eye_in_hand`` at the evaluation size (128x128), RGB
-plus metric depth (``camera_depths=True``). Success: ``env.check_success()`` after every ``env.step``, on the evaluator
-channel only (``<out>/eval.json`` or ``$STEWARD_EVAL_FD``).
+max_steps 600). Cameras: the official ``agentview`` and ``robot0_eye_in_hand`` at ``LB_IMG`` (as ``libero_port``;
+the evaluation's own size is 128), RGB plus metric depth (``camera_depths=True``). Success: ``env.check_success()`` after
+every ``env.step``, on the evaluator channel only (``<out>/eval.json`` or ``$STEWARD_EVAL_FD``).
 
 Instruction: ``OffScreenRenderEnv.language_instruction`` (parsed from the task's BDDL ``(:language ...)`` clause) takes
 precedence over ``task.language``, which LIBERO-PRO derives from the unperturbed BDDL filename.
@@ -83,7 +83,7 @@ class LiberoProPort(lb.LiberoPort):
         self.task_name = task.name
         native = rf.is_native()
         kw = {"bddl_file_name": os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file),
-              "camera_heights": lb.IMG, "camera_widths": lb.IMG}
+              "camera_heights": lb.IMG_H, "camera_widths": lb.IMG_W}
         if native:
             kw["camera_depths"] = True
         else:
@@ -113,7 +113,7 @@ class LiberoProPort(lb.LiberoPort):
         self.sim, self.m, self.d = sim, sim.model._model, sim.data._data
         m = self.m
         self.episode = f"libero-pro-{suite}-t{task_id}-i{init}"
-        self.cameras = {c: (lb.IMG, lb.IMG) for c in lb.CAMERAS}
+        self.cameras = {c: (lb.IMG_W, lb.IMG_H) for c in lb.CAMERAS}
         self.renderer = rf.load_mujoco_renderer(self, hide_groups=(0,), hide_sites=False)
         robot = self.env.env.robots[0]
         self.arm_ctrl = robot.controller
@@ -142,7 +142,9 @@ class LiberoProPort(lb.LiberoPort):
                "horizon_steps": self.max_steps, "control_freq": self.env.env.control_freq, "steps": self.steps,
                "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
                "success": self.success_step is not None, "success_step": self.success_step, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "renderer": rf.effective_renderer(self),
+               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "camera_size": [lb.IMG_W, lb.IMG_H],
+               "official_camera_size": (lb.IMG_W, lb.IMG_H) == lb.OFFICIAL_SIZE,
+               "renderer": rf.effective_renderer(self),
                "renderer_runtime": getattr(self.renderer, "info", None),
                "official_comparable": lb.renderer_choice() == "native", "goal": self._goal_detail()}
         tmp = os.path.join(self.out, "eval.json.tmp")
