@@ -415,6 +415,7 @@ class RoboCasaPort:
         self.cameras = {c: (int(w), int(h)) for c, w, h in
                         zip(self.env.camera_names, self.env.camera_widths, self.env.camera_heights)}
         self.renderer = load_renderer(self)
+        self.deferred = rf.DeferredCameras(self.env, list(self.cameras), self.obs) if self.renderer is None else None
         rob = self.env.robots[0]
         self.cc = rob.composite_controller
         self.arm_sides = ("right", "left") if self.is_gr1 else ("right",)
@@ -881,8 +882,8 @@ class RoboCasaPort:
         from robosuite.utils.camera_utils import get_real_depth_map
 
         flip = macros.IMAGE_CONVENTION == "opengl"  # robosuite's default convention stores the bottom row first
-        rgb = self.obs[f"{cam}_image"]
-        depth = get_real_depth_map(self.env.sim, self.obs[f"{cam}_depth"])[..., 0]
+        rgb, raw = self.deferred.read(cam)
+        depth = get_real_depth_map(self.env.sim, raw)[..., 0]
         if flip:
             rgb, depth = rgb[::-1], depth[::-1]
         return np.ascontiguousarray(rgb), np.asarray(depth, dtype=np.float64)

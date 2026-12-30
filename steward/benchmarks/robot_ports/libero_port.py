@@ -79,6 +79,8 @@ class TorchRenderCameras(rf.SidecarCameras):
 
 
 class LiberoPort:
+    deferred = None  # renderer_factory.DeferredCameras, or None: images come from the last env.step's observations
+
     def __init__(self, suite: str, task_id: int, init: int, out: str, max_steps: int, frame_dt: float):
         import mujoco
         import torch
@@ -106,6 +108,8 @@ class LiberoPort:
         self.obs = self.env.set_init_state(states[init])
         for _ in range(WAIT_STEPS):
             self.obs, _r, _done, _info = self.env.step(np.zeros(7))
+        if native:
+            self.deferred = rf.DeferredCameras(self.env.env, CAMERAS, self.obs)
         sim = self.env.env.sim
         self.sim, self.m, self.d = sim, sim.model._model, sim.data._data
         m = self.m
@@ -214,11 +218,11 @@ class LiberoPort:
         from robosuite import macros
 
         flip = macros.IMAGE_CONVENTION == "opengl"
-        rgb = self.obs[f"{cam}_image"]
+        rgb, raw = self.deferred.read(cam) if self.deferred else (self.obs[f"{cam}_image"], self.obs[f"{cam}_depth"])
         # robosuite.utils.camera_utils.get_real_depth_map (that module also imports h5py, absent in LIBERO's env)
         extent = float(self.m.stat.extent)
         near, far = float(self.m.vis.map.znear) * extent, float(self.m.vis.map.zfar) * extent
-        depth = (near / (1.0 - np.asarray(self.obs[f"{cam}_depth"], float) * (1.0 - near / far)))[..., 0]
+        depth = (near / (1.0 - np.asarray(raw, float) * (1.0 - near / far)))[..., 0]
         if flip:
             rgb, depth = rgb[::-1], depth[::-1]
         return np.ascontiguousarray(rgb), np.asarray(depth, dtype=np.float64)

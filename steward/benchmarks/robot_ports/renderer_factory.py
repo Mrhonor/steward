@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import warnings
 from typing import Any
 
@@ -151,6 +152,50 @@ def _make_mj_option(hide_groups=(0,), hide_sites: bool = False):
     if hide_sites:
         option.sitegroup[:] = 0
     return option
+
+
+class DeferredCameras:
+    """The env's own camera images, rendered when read instead of inside every ``env.step``.
+
+    robosuite samples a camera observable on the first physics substep of each control step. Here that sample stores a
+    copy of the simulation state, and ``read`` renders the stored state with robosuite's own camera sensor, so the
+    pixels equal those of per-step rendering while steps nobody looks at cost physics only. The model is not copied:
+    a colour the env changes after a step shows in that step's image. ``obs`` supplies the images of the step taken
+    before the sensors were replaced; ``env`` is the robosuite environment."""
+
+    def __init__(self, env, cameras, obs: dict):
+        from robosuite.utils.observables import sensor
+
+        self._sim, self._state = env.sim, None
+        self._sensors = {c: env._observables[f"{c}_image"]._sensor for c in cameras}
+        self._frames = {c: (obs[f"{c}_image"], obs[f"{c}_depth"]) for c in cameras}
+
+        @sensor(modality="image")
+        def store(_cache):
+            self._state = copy.copy(self._sim.data._data)
+            self._frames = {}
+            return 0.0
+
+        @sensor(modality="image")
+        def skip(_cache):
+            return 0.0
+
+        for name in [f"{c}_{kind}" for c in cameras for kind in ("image", "depth")]:
+            env._observables[name]._sensor = skip
+        env._observables[f"{cameras[0]}_image"]._sensor = store
+
+    def read(self, cam: str):
+        """``(rgb, normalized depth)`` of ``cam`` as robosuite's ``<cam>_image`` / ``<cam>_depth`` observations."""
+        if cam not in self._frames:
+            context = self._sim._render_context_offscreen
+            live, cache = context.data, {}
+            context.data = SimpleNamespace(_data=self._state)
+            try:
+                rgb = np.array(self._sensors[cam](cache))
+            finally:
+                context.data = live
+            self._frames[cam] = (rgb, np.array(cache[f"{cam}_depth"]))
+        return self._frames[cam]
 
 
 class InProcessMjCameras:
