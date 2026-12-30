@@ -158,7 +158,6 @@ real2sim_npu/
 │   ├── perception/           # 自动提取目标位置与任务检查
 │   ├── control/              # 按 8 种机器人拆分的专属控制（含 mobile_base.py）+ Steward Universal Lite 零真值端口桥接（universal_lite_bridge.py）
 │   ├── eval/                 # 统一物理复验器（isolated_verify.py）与三视角渲染器
-│   ├── rsi/                  # 轨迹诊断与防篡改校验
 │   ├── pipeline/run_e2e.py   # 一键端到端主流程
 │   └── cli.py                # 命令行入口 `real2sim`（含 `serve-lite`）
 ├── docs/                     # 演示动图、75 场景结果清单与 Universal Lite 零真值学生实测报告
