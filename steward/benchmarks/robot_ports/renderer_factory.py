@@ -224,6 +224,30 @@ def _camera_sampling(port):
     return policy(port) if policy else {}
 
 
+def _record_capture(renderer, cam, width, height, worker):
+    """Count distinct camera settings, retaining evidence across changes and cache hits."""
+    info = renderer.info
+    info["captures"] += 1
+    if info["mode"] != "t4" or not isinstance(worker, dict) or worker.get("ascendc_batches", 0) < 1:
+        return
+    # The worker reply already passed _require_t4. Missing evidence leaves a gap in the total.
+    profile = {k: worker[k] for k in (
+        "operator", "status_checked", "shading", "coverage", "rgb_samples", "msaa4",
+        "adaptive_room", "rgb_depth_sample",
+    ) if k in worker}
+    if isinstance(profile.get("rgb_depth_sample"), tuple):
+        profile["rgb_depth_sample"] = list(profile["rgb_depth_sample"])
+    sampling = _camera_sampling(renderer.port) if t5_enabled() else {}
+    profile.update(camera=str(cam), width=int(width), height=int(height), camera_samples=sampling.get(cam, 1))
+    profiles = info.setdefault("camera_profiles", [])
+    for row in profiles:
+        if row == {**profile, "captures": row["captures"]}:
+            row["captures"] += 1
+            break
+    else:
+        profiles.append(dict(profile, captures=1))
+
+
 class InProcessMjCameras:
     """In-process wrapper around a ``mujoco.Renderer``-compatible class (such as ``TexNpuRenderer``)."""
 
@@ -231,8 +255,8 @@ class InProcessMjCameras:
         self.port = port
         self.renderer_cls = renderer_cls
         self.info = dict(mode=renderer_choice(), captures=0)
-        if t5_enabled():
-            self.info["pipeline"] = "t5"
+        if self.info["mode"] == "t4":
+            self.info["pipeline"] = "t5" if t5_enabled() else "t4"
         self.renderers: dict[tuple[int, int], Any] = {}
         self.option = _make_mj_option(hide_groups=hide_groups, hide_sites=hide_sites)
 
@@ -267,7 +291,8 @@ class InProcessMjCameras:
             adapt = getattr(self.port, "adapt_t4_depth", None)
             if adapt is not None:
                 metres = adapt(r, metres)
-        self.info["captures"] += 1
+        timing = getattr(r, "last_timing", None)
+        _record_capture(self, cam, width, height, timing.get("worker") if isinstance(timing, dict) else None)
         r.disable_depth_rendering()
         return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
 
@@ -475,8 +500,8 @@ class SidecarCameras:
                 f"render sidecar model differs: {info} vs nq={port.m.nq} nmocap={port.m.nmocap}"
             )
         self.info = dict(info, captures=0)
-        if t5_enabled():
-            self.info["pipeline"] = "t5"
+        if self.info["mode"] == "t4":
+            self.info["pipeline"] = "t5" if t5_enabled() else "t4"
         print("render sidecar:", json.dumps(info), flush=True)
 
     def _init_model(self, port, *, mode: str, hide_groups, hide_sites: bool) -> dict:
@@ -567,7 +592,7 @@ class SidecarCameras:
         if self.mode == "t4" and t5_enabled() and getattr(type(self.port), "project_cubes", False):
             req["project_cubes"] = True
         rep = self._call(req)
-        self.info["captures"] += 1
+        _record_capture(self, cam, width, height, rep.get("worker"))
 
         def _arr(v):
             return np.frombuffer(v[0], dtype=np.dtype(v[1])).reshape(v[2]).copy() if isinstance(v, tuple) else v

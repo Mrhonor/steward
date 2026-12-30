@@ -926,6 +926,34 @@ def _validate_selection(cfg: DriverConfig, report: dict) -> None:
         raise ValueError(f"Benchmark selector mismatch: expected {cfg.baseline_params}, got {actual}")
 
 
+def _render_policy(repo):
+    # Standalone RSI wheels use the policy from the same checkout as the ports.
+    path = repo / "steward/src/steward/render_policy.py"
+    if path.is_file():
+        return runpy.run_path(str(path))
+    from steward import render_policy
+
+    return vars(render_policy)
+
+
+def _verify_rendering(cfg, report):
+    """Mark recoveries and reject unverified results from pinned renderer comparisons."""
+    pipeline = cfg.port_env.get("STEWARD_RENDER_PIPELINE")
+    if pipeline not in ("t4", "t5"):
+        return
+    policy = _render_policy(cfg.repo_root)
+    if cfg.bench.replace("-", "_") not in policy["AUTO_PORTS"]:
+        return
+    try:
+        policy["check_render_report"](cfg.bench, pipeline, report)
+    except ValueError as exc:
+        report.update(renderer_verified=False, renderer_error=str(exc))
+        if cfg.port_env.get("STEWARD_RENDER_REQUESTED") != "auto" or cfg.baseline_params is not None:
+            report.update(infra_error=True, error=str(exc))
+    else:
+        report["renderer_verified"] = True
+
+
 def _run_port_episode(cfg: DriverConfig) -> int:
     """Run the external adapter and record the verdict after all workers stop."""
     t0 = time.monotonic()
@@ -954,15 +982,12 @@ def _run_port_episode(cfg: DriverConfig) -> int:
 
     try:
         p_env = _base_child_env(port_extra_env)
-        if "STEWARD_RENDER_REQUESTED" not in port_extra_env and not cfg.port_cmd_template:
+        # Custom commands opt in by supplying a renderer. Already resolved T5 uses the T4 wire name.
+        if "STEWARD_RENDER_REQUESTED" not in port_extra_env and (
+                not cfg.port_cmd_template or "STEWARD_BENCH_RENDERER" in port_extra_env):
             requested = p_env.get("STEWARD_BENCH_RENDERER", "auto")
             if requested in ("auto", "cpu", "t2", "t3", "t4", "t5"):
-                # The standalone RSI wheel runs adapters from the selected checkout.
-                policy = cfg.repo_root / "steward/src/steward/render_policy.py"
-                if policy.is_file():
-                    configure = runpy.run_path(str(policy))["configure"]
-                else:
-                    from steward.render_policy import configure
+                configure = _render_policy(cfg.repo_root)["configure"]
                 configure(cfg.bench, requested, p_env, cfg.repo_root)
                 selection = {k: p_env[k] for k in ("STEWARD_RENDER_PIPELINE", "STEWARD_BENCH_RENDERER", "STEWARD_RENDER_REQUESTED")}
                 cfg = dataclasses.replace(cfg, port_env={**cfg.port_env, **selection})
@@ -1129,6 +1154,10 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         restore_signals()
 
     ev = _read_eval_json(cfg.out_dir)
+    if end_reason not in INFRA_END_REASONS and not ev.get("infra_error"):
+        _verify_rendering(cfg, ev)
+        if ev.get("infra_error"):
+            end_reason, error = "worker_error", ev["error"]
     if ev.get("success") is True and end_reason not in INFRA_END_REASONS and not ev.get("infra_error"):
         end_reason = END_SUCCESS
     if end_reason not in INFRA_END_REASONS and not ("success" in ev or "success_ever" in ev):

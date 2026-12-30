@@ -526,6 +526,7 @@ class _PackNpuTexBackend:
             })
             if self.t4:
                 tr._require_t4(reply)
+                self.last_timing = {"worker": reply["timing"]}
             rgb = np.ndarray((height, width, 3), np.uint8, block.buf, 0).copy()
             depth = np.ndarray((height, width), np.float32, block.buf, pixels * 3).copy()
             return rgb, depth
@@ -706,13 +707,13 @@ def main():
                     depth = np.asarray(r.render())
                     r.disable_depth_rendering()
             # arrays travel as (bytes, dtype, shape): a client under another numpy major cannot unpickle ndarrays
-            _write(
-                rout,
-                {
-                    k: (np.ascontiguousarray(v).tobytes(), v.dtype.str, v.shape)
-                    for k, v in (("rgb", rgb), ("depth", depth))
-                },
-            )
+            result = {
+                k: (np.ascontiguousarray(v).tobytes(), v.dtype.str, v.shape)
+                for k, v in (("rgb", rgb), ("depth", depth))
+            }
+            if args.mode == "t4":
+                result["worker"] = (pack_npu_backend or r).last_timing["worker"]
+            _write(rout, result)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc(file=sys.stderr)
             _write(rout, {"error": f"{type(exc).__name__}: {exc}"[:3000]})

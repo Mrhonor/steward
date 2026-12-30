@@ -33,6 +33,16 @@ class EpisodeDriverTest(unittest.TestCase):
             "port": 20971, "repo_root": self.root, **options,
         })
 
+    def test_render_recovery_is_visible_and_cannot_score_as_a_pinned_run(self):
+        for requested, baseline, strict in (("t4", None, True), ("auto", None, False), ("auto", {}, True)):
+            cfg = self.config(port_env=dict(STEWARD_RENDER_PIPELINE="t4", STEWARD_RENDER_REQUESTED=requested),
+                              baseline_params=baseline)
+            report = {"renderer": {"renderer": "native SAPIEN 3", "fallback": "RuntimeError"}}
+            driver._verify_rendering(cfg, report)
+            self.assertIs(report["renderer_verified"], False)
+            self.assertEqual(bool(report.get("infra_error")), strict)
+            self.assertIn("Ascend C", report["renderer_error"])
+
     def test_cli_dry_run_is_offline_and_masks_port_secrets(self):
         output = io.StringIO()
         with redirect_stdout(output), patch.object(subprocess, "Popen") as spawn:

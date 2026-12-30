@@ -137,10 +137,11 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(baseline._renderer("libero", "t3"), "tex_lit")
 
     def test_renderer_evidence_is_required_before_scoring(self):
-        rt = {"using_ascendc": True, "ascendc_captures": 3}
+        rt = {"using_ascendc": True, "ascendc_captures": 3, "shadows_active": False}
         report = {"renderer": {"renderer": "t4", "runtime": rt}}
         baseline._check_renderer("robotwin", "t4", report)
-        for key, value in (("using_ascendc", False), ("other_captures", 1), ("ascendc_captures", 0)):
+        for key, value in (("using_ascendc", False), ("other_captures", 1), ("ascendc_captures", 0),
+                           ("shadows_active", True)):
             with self.assertRaises(ValueError), patch.dict(rt, {key: value}):
                 baseline._check_renderer("robotwin", "t4", report)
         for group in ("robocasa", "libero"):
@@ -160,7 +161,20 @@ class BaselineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pipeline"):
             baseline._check_renderer("libero", "t5", report)
         runtime["pipeline"] = "t5"
+        with self.assertRaisesRegex(ValueError, "profiles"):
+            baseline._check_renderer("libero", "t5", report)
+        runtime["camera_profiles"] = [dict(
+            camera="agentview", width=640, height=480, captures=2, camera_samples=2,
+            operator="SapienBatchPbrShade", status_checked=True, shading="gouraud", coverage="gl8",
+            msaa4=True, adaptive_room=False, rgb_samples=2, rgb_depth_sample=None,
+        )]
         baseline._check_renderer("libero", "t5", report)
+        with self.assertRaises(ValueError):
+            baseline._check_renderer("libero", "t4", report)
+        with patch.object(self.cfg, "bench", "libero"), patch.dict(self.cfg.port_env, STEWARD_RENDER_PIPELINE="t5"):
+            baseline._check_episode(self.cfg, "auto", report)
+            with self.assertRaises(ValueError):
+                baseline._check_episode(self.cfg, "auto", {"renderer": "cpu"})
 
     def test_infrastructure_failure_does_not_publish_a_score(self):
         output = self.root / "run"

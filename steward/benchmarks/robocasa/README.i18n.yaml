@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write steward/benchmarks/robocasa/README.md
 /steward-on-robocasa:
-  en: 206f122974d594a1
-  zh: babbd537f4156786
+  en: 987f1d3ed735ee7e
+  zh: 6d98f3a164098b60
 /steward-on-robocasa/episodes:
   en: 945c1344084ff6e9
-  zh: 3b555dce81931282
+  zh: 46a0c56b73dd07c9
 /steward-on-robocasa/episodes/note-to-robocasa-upstream-fix:
   en: 2dc44bc61125b07c
   zh: ab794473606aa43c
 /steward-on-robocasa/run:
-  en: 40b21763c9457f05
-  zh: f9f577dd78fb1eee
+  en: ce828f47aff686bd
+  zh: 09b6580b687580c4
 /steward-on-robocasa/backends:
   en: ae38569db3c0b7ef
   zh: d834a72be2540033
 /steward-on-robocasa/smoke-test:
-  en: 05e5c9feb12d0980
-  zh: e2a23d9a0a45c822
+  en: 22374ea76eedd804
+  zh: 10932a6cb69c836c

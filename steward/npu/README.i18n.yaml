@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write steward/npu/README.md
 /optional-ascend-npu-backends:
-  en: b8d5f2cfedff3162
-  zh: 758088ee5f790163
+  en: 99cfeb379287b14f
+  zh: 84d5beb2622cc2c0
 /optional-ascend-npu-backends/components:
   en: 0bd015dd7061f782
   zh: dff507aa2ba75a5c
@@ -18,8 +18,8 @@
   en: d6651135d6bf0c30
   zh: 2659eee257a9877b
 /optional-ascend-npu-backends/t4-selection-and-evaluation:
-  en: 9716cca560c4912c
-  zh: 7446344087bab33f
+  en: 9a6f5c9fced8d15b
+  zh: f40bf0919f547868
 /optional-ascend-npu-backends/t2-texture-renderer-npu-tex:
   en: efb259824f1e0448
   zh: 0ab8d1a029a2b46f

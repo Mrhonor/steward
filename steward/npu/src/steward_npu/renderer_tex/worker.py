@@ -388,10 +388,11 @@ def _serve(stdin, stdout, blocks, scenes, clear_scenes, vendor, budget, imported
                 timing = dict(device_s=device_s, readback_s=readback_s, worker_s=time.perf_counter() - begin)
                 reply = {"ok": True, "timing": timing}
                 if shader is not None:
-                    from steward_npu.sim_bridge.pbr_shader import MUJOCO_GOURAUD, MUJOCO_MODULATE
+                    from steward_npu.sim_bridge.pbr_shader import MUJOCO_GOURAUD, MUJOCO_MODULATE, status_check_enabled
 
                     flags = shader.shader.feature_flags
                     timing.update(operator="SapienBatchPbrShade", feature_flags=flags,
+                                  status_checked=status_check_enabled(),
                                   shading="gouraud" if flags & MUJOCO_GOURAUD else "ggx",
                                   coverage="gl8" if renderer.gl8 else "legacy",
                                   projection_retries=renderer.projection_retries + (

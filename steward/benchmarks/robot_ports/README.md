@@ -7,9 +7,9 @@ Each port starts one official episode of its benchmark and serves Steward's robo
 | Benchmark | Port | Body (`steward ego --body`) | Episode | Observation (official) | Action (official) |
 |---|---|---|---|---|---|
 | CALVIN (env D) | `calvin_port.py` | `calvin-panda` | `--jobs jobs.json --job <task>__r<k>` (`task_D_D` validation start states) | `static` 200x200 | absolute TCP pose + gripper (`robot.apply_action`), official per-step limits |
-| LIBERO | `libero_port.py` | `libero-mounted-panda` (`libero-mounted-panda-floor` for `libero_object`) | `--suite --task-id --init` (official init states) | `agentview`, `robot0_eye_in_hand` 128x128 | `OSC_POSE` delta + gripper |
-| LIBERO-Plus | `libero_plus_port.py` | `libero-mounted-panda` (floor, living room and study use arena-specific mounts) | `--suite --task-id --init` (official perturbation tasks & init states) | `agentview`, `robot0_eye_in_hand` 128x128 | `OSC_POSE` delta + gripper |
-| LIBERO-PRO | `libero_pro_port.py` | `libero-mounted-panda` (floor, living room and study use arena-specific mounts) | `--suite --task-id --init` (`*_lan`, `*_object`, `*_swap`, `*_task`, `libero_pro`) | `agentview`, `robot0_eye_in_hand` 128x128 | `OSC_POSE` delta + gripper |
+| LIBERO | `libero_port.py` | `libero-mounted-panda` (`libero-mounted-panda-floor` for `libero_object`) | `--suite --task-id --init` (official init states) | `agentview`, `robot0_eye_in_hand` 640x480 | `OSC_POSE` delta + gripper |
+| LIBERO-Plus | `libero_plus_port.py` | `libero-mounted-panda` (floor, living room and study use arena-specific mounts) | `--suite --task-id --init` (official perturbation tasks & init states) | `agentview`, `robot0_eye_in_hand` 640x480 (Sensor Noise 128x128) | `OSC_POSE` delta + gripper |
+| LIBERO-PRO | `libero_pro_port.py` | `libero-mounted-panda` (floor, living room and study use arena-specific mounts) | `--suite --task-id --init` (`*_lan`, `*_object`, `*_swap`, `*_task`, `libero_pro`) | `agentview`, `robot0_eye_in_hand` 640x480 | `OSC_POSE` delta + gripper |
 | VLABench | `vlabench_port.py` | `vlabench-franka` | `--track --task --episode` (evaluation track JSON) | `forward`, `left` 480x480 | grip-site pose through evaluator IK (`get_qpos_from_ee_pos`) to joint targets, finger targets |
 | ManiSkill2 0.5 | `maniskill2_port.py` | `maniskill2-panda` | `--env LiftCube-v0\|StackCube-v0 --seed` | `base_camera` 128x128 | `pd_ee_delta_pose` + gripper |
 | ManiSkill3 | `maniskill3_port.py` | `maniskill3-panda` | `--env PickCube-v1\|... --seed` | `base_camera` 128x128 | `pd_ee_delta_pose` + gripper |
@@ -27,6 +27,8 @@ Success is the benchmark's own check after every step, written to `$STEWARD_EVAL
 ## Running
 
 Direct port scripts and `planar_bridge.py` default to `STEWARD_BENCH_RENDERER=auto`. With one `NPU_DEVICE`, LIBERO (including Plus and PRO), RoboCasa, MetaWorld, ALOHA, VLABench and MolmoSpaces prefer T5. RoboTwin keeps T4. A handled rendering failure emits a warning and switches to CPU rendering. Other groups stay native in auto mode. Set `STEWARD_BENCH_RENDERER=t4` to request fused Ascend C PBR on RoboTwin, ManiSkill3 or a port using the MuJoCo factory. CALVIN, ManiSkill2 and SimplerEnv reject T4. The [benchmark and RSI launchers](../../npu/validation/T4-GL8.md), the three eight-card profiles and `launch_npu_8card.sh` share the default. Pin a version to disallow CPU recovery. On RoboTwin, `t3` selects the pre-#93 shader and `tex_lit` keeps legacy shader selection.
+
+The benchmark, RSI and direct ports share the defaults in [render_policy.py](../../src/steward/render_policy.py). T4 and T5 use Ascend C, Gouraud, GL8, `STEWARD_T4_RGB_SSAA=1` and device status checks. Per-camera T5 sampling is independent of this scale. RoboTwin uses the default raster shader with both `RT_CPU_SHADOWS=0` and `SAPIEN3_NPU_SHADOWS=0`.
 
 Use `STEWARD_BENCH_RENDERER=t5` for strict rendering. The selected pipeline is recorded in `STEWARD_RENDER_PIPELINE`. T5 is limited to the eight MuJoCo benchmarks and uses the T4 Ascend C transport. Use `t4` for the previous MuJoCo sampling policy.
 

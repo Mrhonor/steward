@@ -46,8 +46,6 @@ def _comparison_port(repo, group, mode, command, env):
     if command.count(entry) != 1 or not local.is_file():
         raise ValueError(f"Expected {entry} in the catalog and {local} in the checkout")
     command[command.index(entry)] = str(local)
-    if group == "robotwin":
-        env.update(RT_CPU_SHADER="default", RT_CPU_SHADOWS="0", SAPIEN3_NPU_SHADOWS="0")
     from steward.render_policy import configure
 
     for key in ("PYTHONPATH", "LB_SIDE_PYTHONPATH"):
@@ -58,6 +56,10 @@ def _comparison_port(repo, group, mode, command, env):
 
 def _check_renderer(group, mode, report):
     """Reject missing or mismatched adapter evidence before publishing comparison scores."""
+    if mode in ("t4", "t5"):
+        from steward.render_policy import check_render_report
+
+        return check_render_report(group, mode, report)
     actual = report.get("renderer")
     expected = _renderer(group, mode)
     if group == "robotwin":
@@ -69,19 +71,20 @@ def _check_renderer(group, mode, report):
         actual = actual.get("renderer")
         if mode == "t3" and not runtime.get("t3_blob"):
             raise ValueError("Missing pre-fusion T3 source identifier")
-        if mode == "t4" and (runtime.get("using_ascendc") is not True or runtime.get("other_captures")
-                             or runtime.get("ascendc_captures", 0) < 1):
-            raise ValueError("Missing continuous T4 Ascend C capture evidence")
     elif mode != "native":
         runtime = report.get("renderer_runtime") or {}
-        if mode == "t5" and runtime.get("pipeline") != "t5":
-            raise ValueError("Missing MuJoCo T5 pipeline evidence")
         if runtime.get("captures", 0) < 1 or runtime.get("mode") != expected:
             raise ValueError(f"Missing {mode} camera observations")
         if mode == "t3" and runtime.get("device") != "npu:0":
             raise ValueError("T3 comparison requires an NPU sidecar")
     if actual != expected:
         raise ValueError(f"Expected {expected}, got {actual}")
+
+
+def _check_episode(cfg, requested, report):
+    mode = cfg.port_env.get("STEWARD_RENDER_PIPELINE") if requested == "auto" else requested
+    if mode:
+        _check_renderer(cfg.bench, "native" if mode == "cpu" else mode, report)
 
 
 def plan(args: argparse.Namespace) -> list[DriverConfig]:
@@ -93,7 +96,7 @@ def plan(args: argparse.Namespace) -> list[DriverConfig]:
     mode = requested if requested != "auto" or os.getenv("NPU_DEVICE", "").isdecimal() else None
     if mode is None:
         import warnings
-        warnings.warn("T4 needs NPU_DEVICE, using the installed native adapter", RuntimeWarning)
+        warnings.warn("NPU rendering needs NPU_DEVICE, using the installed native adapter", RuntimeWarning)
     selected = getattr(args, "benchmark", None)
     split = "train" if training else "validation"
     root, scenes, _ = benchmark._catalog(argparse.Namespace(bench_root=args.bench_root, split=split, split_version="v2"))
@@ -126,6 +129,10 @@ def plan(args: argparse.Namespace) -> list[DriverConfig]:
             env = {key: value for key, value in resolved.items() if key in port_keys}
             if mode:
                 _comparison_port(repo, group, mode, command, env)
+            elif group == "robotwin":
+                from steward.render_policy import ROBOTWIN_DEFAULTS
+
+                env.update(ROBOTWIN_DEFAULTS)
             if env["STEWARD_BENCH_RENDERER"] == "t4" and group in ("libero", "robocasa"):
                 # Preserve the interpreter that the port would use to launch a standalone worker.
                 effective = {**os.environ, **env}
@@ -182,9 +189,9 @@ def main() -> int:
     if args.train_index is not None:
         cfg = configs[0]
         rc = run_episode(cfg)
-        if not rc and args.renderer in ("native", "cpu", "t2", "t3", "t4", "t5"):
+        if not rc:
             report = json.loads((cfg.out_dir / "eval.json").read_bytes())
-            _check_renderer(cfg.bench, "native" if args.renderer == "cpu" else args.renderer, report)
+            _check_episode(cfg, args.renderer, report)
         return rc
     if any(os.environ.get(name) for name in ("STEWARD_RSI_BRIDGE_URL", "STEWARD_RSI_MODEL_PATCH")):
         parser.error("Run the fixed validation set outside an existing RSI controller session")
@@ -208,8 +215,7 @@ def _validate(args, configs, session):
                 or reason not in {"success", "agent_done", "horizon_done", "timeout"}
                 or report["success"] != (reason == "success")):
             raise ValueError(f"Invalid verdict in {cfg.out_dir}")
-        if args.renderer in ("native", "cpu", "t2", "t3", "t4", "t5"):
-            _check_renderer(cfg.bench, "native" if args.renderer == "cpu" else args.renderer, report)
+        _check_episode(cfg, args.renderer, report)
         results.append(dict(case=cfg.out_dir.name, task=cfg.task, params=cfg.baseline_params,
                             success=report["success"], reason=reason, renderer=report.get("renderer"),
                             renderer_runtime=report.get("renderer_runtime")))

@@ -27,8 +27,8 @@ Environment variables (defaults in brackets):
   RT_CAMERA_TYPE         camera type of _camera_config.yml for the head and wrist cameras, or config for the task
                          config's own (D435, 320x240) [Large_D435: 640x480, same field of view]
   RT_FRAMES              1 = save served camera strips to <out>/frames [1]
-  RT_CPU_SHADER          optional SAPIEN raster shader override on CPU-Vulkan hosts (e.g. default) [unset]
-  RT_CPU_SHADOWS         with RT_CPU_SHADER: 0 disables light shadow maps for faster CPU raster [1]
+  RT_CPU_SHADER          SAPIEN raster shader on CPU-Vulkan hosts [default]
+  RT_CPU_SHADOWS         light shadow maps are disabled for benchmark runs [0]
   RT_WARMUP_CAPTURE      1 = warm up one initial camera capture before serving HTTP [1]
   RT_SEED_INSTRUCTION    1 = seed Python random with task:key for reproducible instruction selection [1]
   STEWARD_BENCH_RENDERER auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | t3_pre93 | torch_render | module:factory [auto]
@@ -144,7 +144,7 @@ def _install_expert_planner_stub(root: str) -> str:
 
 def _configure_cpu_shader() -> str:
     """Optional SAPIEN raster shader override for CPU Vulkan hosts without ray tracing."""
-    shader = os.environ.get("RT_CPU_SHADER", "").strip()
+    shader = os.environ.get("RT_CPU_SHADER", "default").strip()
     if not shader:
         return "native"
     import sapien
@@ -155,7 +155,7 @@ def _configure_cpu_shader() -> str:
         if hasattr(sapien.render, name):
             setattr(sapien.render, name, lambda *_a, **_k: None)
     note = f"{shader} (RT_CPU_SHADER)"
-    if os.environ.get("RT_CPU_SHADOWS", "1") == "0":
+    if os.environ.get("RT_CPU_SHADOWS", "0") == "0":
         for name in ("add_directional_light", "add_point_light"):
             orig_light = getattr(sapien.Scene, name)
 

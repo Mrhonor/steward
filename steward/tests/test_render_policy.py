@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from steward.render_policy import configure
+from steward.render_policy import MUJOCO_PORTS, check_render_report, configure
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -370,3 +370,65 @@ def test_t5_requires_a_supported_port_and_device(monkeypatch):
         configure("robocasa", "t5", {}, ROOT)
     with pytest.raises(ValueError, match="No T5"):
         configure("calvin", "t5", {"NPU_DEVICE": "0"}, ROOT)
+
+
+@pytest.mark.parametrize("group", sorted(MUJOCO_PORTS))
+def test_evaluated_defaults_survive_switching_from_t5_to_t4(group, monkeypatch):
+    defaults = dict(STEWARD_MUJOCO_SHADING="gouraud", STEWARD_MUJOCO_COVERAGE="gl8",
+                    STEWARD_T4_RGB_SSAA="1", STEWARD_NPU_PBR_CHECK_STATUS="1", STEWARD_NPU_PBR_BACKEND="ascendc")
+    for key in defaults:
+        monkeypatch.delenv(key, raising=False)
+    env = dict(NPU_DEVICE="0")
+    for mode in ("t5", "t4"):
+        configure(group, mode, env, ROOT)
+        assert defaults.items() <= env.items()
+    assert not {"RC_T4_RGB", "RC_T4_DEPTH_SAMPLE", "MS_T4_RGB"}.intersection(env)
+
+
+def test_robotwin_keeps_both_shadow_paths_disabled():
+    env = dict(NPU_DEVICE="0", RT_CPU_SHADOWS="1", SAPIEN3_NPU_SHADOWS="1")
+    for mode in ("native", "t4"):
+        configure("robotwin", mode, env, ROOT)
+        assert env["RT_CPU_SHADER"] == "default"
+        assert env["RT_CPU_SHADOWS"] == env["SAPIEN3_NPU_SHADOWS"] == "0"
+
+
+@pytest.mark.parametrize("group", sorted(MUJOCO_PORTS))
+@pytest.mark.parametrize("pipeline", ["t4", "t5"])
+def test_worker_profiles_cover_every_capture_and_reject_drift(group, pipeline, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "steward/benchmarks/robot_ports"))
+    import renderer_factory as rf
+
+    monkeypatch.setenv("STEWARD_RENDER_PIPELINE", pipeline)
+    casa = group == "robocasa" and pipeline == "t5"
+    room = group == "molmospaces" and pipeline == "t5"
+    timing = dict(operator="SapienBatchPbrShade", ascendc_batches=1, shading="gouraud", coverage="gl8",
+                  msaa4=casa, status_checked=True, adaptive_room=room, rgb_samples=4 if casa else 3 if room else 1,
+                  rgb_depth_sample=(.375, .875) if casa else None)
+    info = dict(mode="t4", pipeline=pipeline, captures=0)
+    renderer = SimpleNamespace(info=info, port=object())
+    report = dict(renderer="t4", official_comparable=False, renderer_runtime=info, camera_size=[640, 480])
+    for samples in (timing["rgb_samples"], 4 if room else timing["rgb_samples"]):
+        rf._record_capture(renderer, "view", 640, 480, dict(timing, rgb_samples=samples))
+    check_render_report(group, pipeline, report)
+    assert len(info["camera_profiles"]) == (2 if room else 1)
+    for changes in (dict(operator="other"), dict(status_checked=False), dict(coverage="legacy"),
+                    dict(shading="ggx"), dict(rgb_samples=2), dict(width=128), dict(rgb_depth_sample=[.5, .5])):
+        with pytest.raises(ValueError):
+            check_render_report(group, pipeline, dict(report, renderer_runtime=dict(
+                info, camera_profiles=[dict(info["camera_profiles"][0], captures=2, **changes)])))
+    rf._record_capture(renderer, "view", 640, 480, None)
+    with pytest.raises(ValueError, match="Incomplete"):
+        check_render_report(group, pipeline, report)
+
+
+def test_object_suite_needs_actual_external_camera_supersampling():
+    profile = dict(camera="agentview", width=640, height=480, captures=1, camera_samples=1, rgb_samples=1,
+                   operator="SapienBatchPbrShade", status_checked=True, shading="gouraud", coverage="gl8",
+                   msaa4=False, adaptive_room=False, rgb_depth_sample=None)
+    info = dict(mode="t4", pipeline="t5", captures=1, camera_profiles=[profile])
+    report = dict(renderer="t4", renderer_runtime=info, suite="libero_object")
+    with pytest.raises(ValueError, match="libero_object"):
+        check_render_report("libero", "t5", report)
+    profile.update(msaa4=True, camera_samples=2, rgb_samples=2)
+    check_render_report("libero", "t5", report)

@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-本包提供可选的昇腾渲染与感知后端。分配昇腾卡后，评测入口在支持的端口默认选择 T4。仅导入 `steward_npu` 不会开启渲染。早期 toy 装配测试见 validation 目录。模型权重需单独准备。
+本包提供可选的昇腾渲染与感知后端。分配昇腾卡后，评测入口在八套 MuJoCo 端口默认选择 T5，在 RoboTwin 和内置 World 默认选择 T4。仅导入 `steward_npu` 不会开启渲染。早期 toy 装配测试见 validation 目录。模型权重需单独准备。
 
 ## 组成
 
