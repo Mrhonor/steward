@@ -9,7 +9,7 @@
 | `cpu`（默认） | 42 个仿真任务和 12 个 `_random` 变体 | 用 MuJoCo 计算物理和 CPU 射线交点，读取双臂 X5 网格及官方布局。控制器、碰撞体、光照和表面材质是近似实现，用颜色区分纹理块。 |
 | `cpu-usd` | 全部 54 个 CPU 配置 | MuJoCo 动力学，使用 OpenUSD 网格和纹理生成 CPU RGB-D 观测。 |
 | `physx`、`isaac-cpu` | `stack_blocks`、`stack_blocks_by_language` | 独立 PhysX CPU 动力学配合 X5 摄影棚光照，可直接运行或通过修改后的 SimulationApp 启动。 |
-| `isaac-npu` | 42 个任务和 12 个随机变体 | 三个场景使用专用 X5 求解器，51 个使用混合求解器。两条路径都在昇腾上用 T2 渲染 RGB-D。查看构建步骤、覆盖范围和限制（[英文](ISAAC-NPU.md)、[中文](ISAAC-NPU.zh.md)）。 |
+| `isaac-npu` | 42 个任务和 12 个随机变体 | 四个场景使用专用 X5 求解器，50 个使用混合求解器。两条路径都在昇腾上用 T2 渲染 RGB-D。查看构建步骤、覆盖范围和限制（[英文](ISAAC-NPU.md)、[中文](ISAAC-NPU.zh.md)）。 |
 | `isaac`（实验性） | 上游安装中带双臂 X5 布局的任务 | 调用原生任务动作和奖励函数，需要已安装的 Isaac Sim 与 RTX 硬件。尚未在该硬件上实测。 |
 
 ## 启动 CPU 场景
@@ -24,6 +24,10 @@ python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-ro
 ```
 
 使用[固定版本的官方资产](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/7289160159f99f9a65d3dc56921b053e14676326/Assets)。CPU 需要 `Assets` 里的 `Robots/x5/meshes/*.STL` 和所选的 `Eval_Layout/RoboDojo/arx_x5/<seed>/<task>_<layout>.json`。除 `stack_blocks` 和 `stack_blocks_by_language` 外，还需挂载对应物体及干扰物的 `Object/RoboDojo/<kind>/<category>/<index>/metadata.json`。清单记录绝对路径，默认使用执行注册的 Python，可用 `--python` 另选解释器。移动代码或切换环境时，请换一个本地清单目录。
+
+对于[桌面抓取任务](dojo_contact.py)，安装 `usd-core` 并挂载 `Robots/x5/ARX.usd` 和相应的 `object.usdz`，即可读取机械臂的惯性参数并从网格生成碰撞体。轻量 CPU 安装按 STL 估算惯性，使用基础几何体。模仿分拣的录制顺序来自 `Traj/RoboDojo/imitate_sorting_sequence/<seed>/<layout>.pkl`。缺少此文件时，CPU 按从左到右的顺序演示，`isaac-npu` 会报错。
+
+CPU 和昇腾混合求解器的 X5 抓取场景均从上次夹爪指令开始插值，按实测开度限制夹指行程，并固定布局中的静态物体。[最新两局昇腾分拣回放](isaac-npu-sorting-materials.csv)均在用于校准的轨迹上整局通过。CPU 和 NPU 共用的 [USD 加载器](usd_scene.py)支持 `st` 和 `uv` 两种贴图坐标，能显示长耳玩偶原有的面部和衣服图案。
 
 `smoke` 检查三路 RGB-D、空等步数、任务指令和左肩实际运动。`serve` 打印端口地址。`ego` 和 `agent` 模式默认使用 Universal Lite，并保留在线 Python 沙箱、分割和三插件的动作门控。正式使用前请配置隔离镜像与分割服务。在 Windows 上调用 SAM 同样需要配置分割服务。`agent` 还需配置机器人智能体。
 

@@ -61,7 +61,14 @@ class Scene:
                 for name in self.engine.frames:
                     if name.startswith(side+"_"):
                         self.ops[name] = UsdGeom.Xformable(arm.GetChild(name[2:])).MakeMatrixXform()
-            if task == "fold_clothes":
+            if task in {"fold_clothes", "fold_clothes_random"}:
+                if layout.get("Rigid"):
+                    from dojo_tasks import object_records
+                    for key, obj, folder in object_records(assets, layout):
+                        if obj.get("type") == "cluttered":
+                            prim = self.reference(key, folder / "object.usdz")
+                            self.ops[key] = UsdGeom.Xformable(prim).MakeMatrixXform()
+                            UsdGeom.Xformable(prim).AddScaleOp().Set(Gf.Vec3f(*obj["scale"]))
                 garment, = layout["Garment"]["Top_Long"]
                 file = assets / "Object/RoboDojo/Garment/Top_Long" / f"{garment['category_idx']:05d}" / "object.usdz"
                 target = self.reference("target", file)

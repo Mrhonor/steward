@@ -2,7 +2,7 @@
 
 English | [中文](ISAAC-NPU.zh.md)
 
-`--bench-set backend=isaac-npu` runs 54 dual X5 configurations on one Ascend device. The patched Isaac Sim 5.1 SimulationApp manages the OpenUSD stage. The two stacking tasks without clutter and the single-shirt folding scene have dedicated AscendC solvers. The other 51 use the hybrid solver below. All results are for development only.
+`--bench-set backend=isaac-npu` runs 54 dual X5 configurations on one Ascend device. The patched Isaac Sim 5.1 SimulationApp manages the OpenUSD stage. The two stacking tasks without clutter and both shirt folding scenes have dedicated AscendC solvers. The other 50 use the hybrid solver below. All results are for development only.
 
 ## Build and launch
 
@@ -56,15 +56,91 @@ python "$port/preview_usd.py" all --backend isaac-npu --assets "$ROBODOJO_ASSETS
 python "$port/check_task_dynamics.py" --out "$build/constraints.csv"
 ```
 
-[All 54 configurations](isaac-npu-scenes.csv) returned three 640 × 480 RGB-D pairs and moved the left shoulder after a 0.01 rad target change. All 162 depth maps had zero missing pixels. Median load time was 11.22 s. Median time for three initial views was 0.521 s, including shared light passes. The test covers one saved layout per configuration, one control and ten physics ticks. It measures compatibility, not task success.
+Before the grasp and cloth changes, [all 54 configurations](isaac-npu-scenes.csv) returned three 640 × 480 RGB-D pairs and moved the left shoulder after a 0.01 rad target change. All 162 depth maps had zero missing pixels. Median load time was 11.22 s. Median time for three initial views was 0.521 s, including shared light passes. The test covers one saved layout per configuration, one control and ten physics ticks. It measures compatibility, not task success.
 
-The dedicated renderer reports `ascend-t2-isaac-npu`. For other tasks, `ascend-t2-mujoco-pgs` reports `hybrid=true` in `eval.json`. MuJoCo computes kinematics, collisions, actuator and bias forces and contact Jacobians on the host. NumPy inverts the mass matrix with implicit joint and drive damping once per tick. Both contact resolution and velocity integration use that inverse. AscendC solves the coupled pyramidal friction constraints with projected Gauss-Seidel and updates velocity with implicit joint and servo damping. MuJoCo integrates positions, including free-body quaternions. T2 renders the moving meshes, including hinges, levers, buttons and the two conveyor scenes. The host scores the [development tasks](README.md). The general layouts retain approximate collision geometry, scripted opponents, opaque particles for liquids and a hinged proxy driving the original shirt mesh in `fold_clothes_random`.
+The dedicated renderer reports `ascend-t2-isaac-npu`. For other tasks, `ascend-t2-mujoco-pgs` reports `hybrid=true` in `eval.json`. MuJoCo computes kinematics, collisions, actuator and bias forces and contact Jacobians on the host. NumPy inverts the mass matrix with implicit joint and drive damping once per tick. Both contact resolution and velocity integration use that inverse. AscendC solves the coupled pyramidal friction constraints with projected Gauss-Seidel and updates velocity with implicit joint and servo damping. MuJoCo integrates positions, including free-body quaternions. T2 renders the moving meshes, including hinges, levers, buttons and the two conveyor scenes. The host scores the [development tasks](README.md). The general layouts retain approximate collision geometry, scripted opponents and opaque particles for liquids. Both folding scenes run deformable cloth. In `fold_clothes_random`, a separate rigid solve moves clutter in response to the measured arm motion. Clutter does not push back on the cloth or robot.
 
 Before this update, [the paired dynamics check](isaac-npu-constraints.csv) applied the same 25 gentle bilateral shoulder commands per general layout to the hybrid solver and MuJoCo with the same pyramidal cone. In 12,750 ticks the NPU processed 3,985,057 constraint rows. Of these ticks, 9,030 reached the 256-sweep limit. The median of the per-scene maximum free-body center distances was 0.0635 mm. The largest was 11.63 mm for `deposit_coin`. These motions do not test every manipulation or establish native GPU agreement.
 
+## X5 sorting with material contacts
+
+[Both Ascend 910B3 replays](isaac-npu-sorting-materials.csv) completed the tasks that failed in the [previous run](isaac-npu-sorting-replay.csv). Seed 0, layout 0, the 2,505 actions, step limits and scoring were unchanged. Contact calibration used these two third-party [Hybrid episodes](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb). The controller receives neither reference images nor recorded object poses. The results measure open-loop reproduction on these two episodes only. Unseen layouts, policy success and native Isaac Sim parity remain untested.
+
+| Episode | Task | Previous → current | Steps | Replay time (s) | Two-arm tool position RMS error (mm) |
+|---|---|---|---|---|---|
+| 15 | Classify by language | 5/6 → 6/6 in the right baskets | 987 | 109.9 | 1.170 → 1.191 |
+| 46 | Imitate sorting | 3/5 → 5/5 consecutive placements | 1,518 | 276.2 | 1.683 → 1.752 |
+
+The [contact model](dojo_contact.py) separates grip on the sloped roof of car 12 from grip on the lower shell and lets watch band 4 slide against the car. The car overturned, reached its basket by step 410 and left the watch for the later pickup. Figure 15 has separate sliding coefficients for the table and finger pads. The left finger displaced it before the fourth pickup. The camera still reached the basket too early, skipping a regrasp visible in the reference. Both arms returned home in both episodes. All 66 sampled RGB-D pairs had complete depth.
+
+The [shared USD importer](usd_scene.py) reads vertex or face-varying coordinates from `st` or `uv`. The figure, wooden toys and cars use `uv`. Previously they displayed a single average color. Changing only the texture import preserved the motion file and all six initial and final depth images for each episode. For episode 46 this control used the previous contacts and still stopped at three consecutive placements.
+
+## Earlier X5 sorting replay
+
+[Two Ascend 910B3 replays](isaac-npu-sorting-replay.csv) repeat the two unfinished [pad contact runs](isaac-npu-pad-replay.csv) with the same layouts, 2,505 actions, budgets and scoring. Neither completed the task. These third-party [Hybrid episodes](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) informed the contact settings. The controller received no images or recorded object poses. The runs do not establish native Isaac Sim parity or measure policy success.
+
+| Episode | Task | Previous → current | Two-arm tool position RMS error (mm) | Replay time (s) |
+|---|---|---|---|---|
+| 15 | Classify by language | 5/6 → 5/6 in the right baskets | 1.325 → 1.170 | 91.8 |
+| 46 | Imitate sorting | 3/5 → 3/5 consecutive placements, four objects in the basket | 1.673 → 1.683 | 268.9 |
+
+The [finger contacts](dojo_contact.py) use less sliding friction on car 12. The [extra friction limit](npu_constraints.py) increases with the weaker finger load and never exceeds it. The car stays on the table at frame 176. Its projected center is about 13 pixels from the green region in the reference head view, down from 134. This single-frame estimate uses the centroid of the largest connected green area in the 640 × 480 image. At frame 288 the reference shows the underside, while the simulated car remains upright and misses the later pickup.
+
+Camera 1 uses separate housing, foot and lens contacts. It uses the ordinary friction cone. Watch 2 uses both loaded finger surfaces. At steps 985–1115 the camera stays within 15° of vertical in 129 of 131 samples, up from zero. It reaches the basket too early, before the reference regrasp that displaces the doll. The gripper misses the doll. Each motion file matched an independent run byte for byte. All 12 initial and final RGB-D pairs had complete depth.
+
+## X5 pad contact replay
+
+[Four replays on an Ascend 910B3](isaac-npu-pad-replay.csv) use the same 3,803 actions, layouts, budgets and task checks as the [previous grasp comparison](isaac-npu-grasp-replay.csv). These are open-loop [Hybrid recordings](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) at seed 0 and layout 0. They informed the contact settings. The two complete successes measure reproduction of these episodes. Generalization and agreement with native Isaac Sim remain untested.
+
+| Episode | Task | Previous → current | Complete | Two-arm TCP RMS in mm |
+|---|---|---|---|---|
+| 15 | Classify by language | 5/6 → 5/6, green car left on table | No | 1.325 → 1.325 |
+| 29 | Fill pen holder | 3/4 → 4/4, holder upright | Yes | 0.946 → 0.892 |
+| 46 | Imitate sorting | 3/5 → 3/5 in order, doll missed | No | 1.673 → 1.673 |
+| 87 | Pour balls into vase | 1/7 → 7/7, cup upright on table | Yes | 0.486 → 0.512 |
+
+The two successes reproduced the same motion files on independent runs from reset. A separate regression replay of episode 12, which uses the same round pen in `classify_objects`, still sorted all seven objects in 837 controls. The two sorting trajectories matched the previous version byte for byte. Pooled TCP position RMS changed from 1.349 to 1.340 mm. The larger error on episode 87 illustrates why arm tracking alone cannot score object placement. Of 39 RGB-D pairs, one left wrist image at step 177 of episode 29 lacked depth at 2,552 pixels. Images and recorded poses never entered the controller.
+
+The [pad contacts](dojo_contact.py) allow pen 4 to roll during release and regrasp. Its torsional and rolling coefficients are 1 mm and 0.2 mm. These settings affect only finger contacts. The [Ascend solver](npu_constraints.py) uses the weaker pad load once for that barrel and twice for narrow pen shafts. For cup 6, contact points less than 20 mm apart indicate a pinch across the lip. The effective radius for friction torque is 1.5 mm there and 3 mm across opposing walls. The torque remains bounded by finger pressure.
+
+## Earlier X5 grasp replay
+
+[Eight rigid-body replays](isaac-npu-grasp-replay.csv) compare the grasp solver with the [previous contact results](isaac-npu-contact-replay.csv) on an Ascend 910B3. The four previous successes still passed. None of the four failures passed the complete task. The runs use the original [Hybrid](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) actions at seed 0 and layout 0. The controller receives no recorded body poses or image feedback. The four difficult episodes informed the contact settings. They do not measure performance on unseen tasks or establish agreement with native Isaac Sim.
+
+| Episode | Previous result | Grasp result | Two-arm TCP position RMS in mm, previous → current |
+|---|---|---|---|
+| 15 | 5/6 sorted, watch in the car basket | 5/6 sorted, both watches correct, green car on the table | 1.443 → 1.325 |
+| 29 | 2/4 pens inserted | 3/4 pens inserted, black pen missed on regrasp, holder upright | 1.330 → 0.946 |
+| 46 | 1/5 stages in order | 3/5 stages in order, doll missed, four objects in the basket | 1.841 → 1.673 |
+| 87 | 0/7 balls retained, cup on its side | 1/7 retained, cup upright | 2.039 → 0.486 |
+
+Over the 3,803 controls in these four episodes, pooled TCP position RMS fell from 1.646 to 1.349 mm. Each final motion archive matched a separate replay with the same contact settings byte for byte. The CSV compares the shared prefix of each pair. Across all eight episodes the runs shared 5,550 controls. The 81 RGB-D pairs had 2,552 missing depth pixels, all on the left wrist at control 177 of episode 29. The separate cloth solver did not change.
+
+The [grasp layouts](dojo_contact.py) use the X5 interpolation and finger travel limit described below. Baskets and the vase stay fixed. The collider for the cup uses tapered sectors. Overlapping wall segments close the gap at the vase floor. The pen holder has 1.5 mm walls. A 0.45 mm contact margin applies only between markers and pads. The cup and markers accumulate at most 1 mm of shear and 0.06 rad of rotation per axis under opposing pressure. Losing either contact clears that history.
+
+## Earlier replay of the nine failures
+
+[Per-episode results](isaac-npu-contact-replay.csv) cover the nine failures in the 13-sequence comparison below. Five now reach the development goal on a 910B3. All nine use seed 0, layout 0 and the unmodified action streams from [Hybrid](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb). The bottle and bowl checks terminate one control before the recording ends. The pooled two-arm TCP position RMS over 5,859 matched controls fell from 2.337 to 1.556 mm. The prior per-task column retains the full recording lengths. The 93 RGB-D pairs include 2,563 missing depth pixels on the left wrist at control 177 in `fill_pen_holder`. No images feed back into the replay.
+
+| Episode | Result on the recorded controls |
+|---|---|
+| 12 | All seven items sorted into the correct category groups |
+| 15 | Five of six correct. One watch landed with the cars. |
+| 29 | Two of four pens satisfy all insertion checks |
+| 32 | Both sleeves folded before the hem, both hands released and returned home |
+| 38 | Only the scissors lifted above the 100 mm threshold |
+| 46 | First of five ordered stages completed. The watch missed the basket. |
+| 87 | Cup transferred to the left hand, no balls retained in the vase |
+| 103 | All four bottles fully inside the liner at control 481 |
+| 124 | Three bowls nested at control 369 |
+
+The [grasp scenes](dojo_contact.py) read X5 masses and inertia tensors, approximate irregular objects with convex hulls and derive mass distribution from collision volumes. The NPU solver adds bounded shear and torque only during loaded two-finger contact. A single round primitive uses the ordinary rolling and torsion cone. The sorting demonstration uses the label lists in `Traj/RoboDojo/imitate_sorting_sequence/<seed>/<layout>.pkl`, with scripted support motion. Checks use projected box footprints, root heights and task-specific placement rules. The bowl check additionally excludes vertically separated bowls in flight.
+
+These recordings were used during development. The four previous successes were not repeated. The selected recordings are third-party trajectories, without a matched native RTX run or ground-truth object poses. TCP error alone cannot establish matching object motion. In particular it increased on random folding and pouring.
+
 ## Contact, conveyor and lighting checks
 
-We compared the previous solver, which used the undamped mass matrix for contacts, with the implicit contact update using one [Hybrid recording](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) per configuration at seed 0, layout 0. Of 18 recorded successes, five exceeded the local control budget. We replayed the other [13 action sequences](isaac-npu-replay.csv) in order with no policy feedback, 7,442 controls per version. Local checks passed for 2 of 13 before and 4 of 13 after. `arrange_largest_number` and `cover_blocks` joined `fold_clothes` and `stack_blocks_by_language`. Nine still failed. TCP position RMS from forward kinematics rose from 1.36 to 4.80 mm on `fill_pen_holder`. These figures measure reproduction of selected third-party successes. No matched RTX run or closed-loop policy evaluation was available.
+We compared the previous solver, which used the undamped mass matrix for contacts, with the implicit contact update using one [Hybrid recording](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) per configuration at seed 0, layout 0. Of 18 recorded successes, five exceeded the local control budget. We replayed the other [13 action sequences](isaac-npu-replay.csv) in order with no policy feedback, 7,442 controls per version. Local checks passed for 2 of 13 before and 4 of 13 after. `arrange_largest_number` and `cover_blocks` joined `fold_clothes` and `stack_blocks_by_language`. Nine failed at that revision. TCP position RMS from forward kinematics rose from 1.36 to 4.80 mm on `fill_pen_holder`. These figures measure reproduction of selected third-party successes. No matched RTX run or closed-loop policy evaluation was available.
 
 Two independent runs of episode 18 reproduced all 540 sampled joint, flange and body poses exactly, including reset. Covers and removals completed at controls 64, 142, 238, 310, 391 and 539. The third cup peaked at 9.812° against a 10° limit. An invalid rigid-body measurement on the single shirt was excluded and repeated with the garment recorder.
 

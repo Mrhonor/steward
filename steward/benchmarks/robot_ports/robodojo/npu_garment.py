@@ -110,7 +110,16 @@ class GarmentView:
         self.mounts = {c["id"]: (c["body"], pose(c["mount"]) @ optical) for c in rig.profile["cameras"]}
         self.frames = self._frames(rig.profile["arms"][0]["home"])
         self.updates = 0
-        self.view = NpuView(meshes, assets, layout, device)
+        if layout.get("Rigid"):
+            from dojo_tasks import object_records
+            from usd_scene import load_parts
+            for key, obj, folder in object_records(assets, layout):
+                if obj.get("type") == "cluttered":
+                    for i, mesh in enumerate(load_parts(folder / "object.usdz", tuple(obj["scale"])).values()):
+                        meshes[f"{key}#{i}"] = mesh
+            self.view = NpuView(meshes, assets, layout, device, studio=False)
+        else:
+            self.view = NpuView(meshes, assets, layout, device)
 
     def _frames(self, joints):
         home = self.rig.profile["arms"][0]["home"]
