@@ -20,7 +20,7 @@ def policy_files():
     files = {**FILES, "core": "lite_policy_core.py"} if core_enabled() else FILES.copy()
     if os.getenv("RSI_RESEARCH") == "1":
         if not core_enabled() or os.getenv("RSI_LITE_BIDIRECTIONAL") != "1":
-            raise ValueError("Research requires bidirectional Lite and the native core")
+            raise ValueError("Research requires bidirectional Universal and the native core")
         files["robot"] = "robot.json"
     return files
 
@@ -43,9 +43,8 @@ def load_baseline():
     """Select only the policy payload. Never forward the approval's audit data to an actor."""
     if os.getenv("RSI_NATIVE_CORE") == "1" and (
         not core_enabled() or os.getenv("RSI_LITE_BIDIRECTIONAL") != "1"
-        or os.getenv("STEWARD_LITE_LEGACY_SKILLS") == "1"
     ):
-        raise ValueError("Native evolution requires explicit bidirectional Lite")
+        raise ValueError("Native evolution requires bidirectional Universal")
     if "RSI_BASELINE" not in os.environ:
         empty = dict.fromkeys(FILES, "")
         if "robot" in policy_files():

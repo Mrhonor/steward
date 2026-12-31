@@ -19,6 +19,7 @@ from steward.assembly_profile import enabled as _assembly_enabled, harness_envir
 
 import json
 import os
+import runpy
 import signal
 import subprocess
 import tempfile
@@ -247,6 +248,19 @@ def robot_brief(identity: EgoIdentity | None) -> str:
                 + "按当前提供的工具和已确认的能力执行任务。\n\n" + ROBOT_FOLLOW_UP)
 
     label = identity.robot_id.removeprefix("w:")
+    if identity.universal:
+        agentic = Path(__file__).resolve().parents[3] / "experiments" / "agentic"
+        if "move_arms" in identity.skills:
+            guidance = (agentic / "universal" / "prompt.txt").read_text(encoding="utf-8")
+        else:
+            guidance = (
+                "先用 ego_state 和 ego_estimator_inspect 查看机器人状态和回调接口。"
+                "运动前，在本局自行编写 Python 并成功执行 ego_run_python(sam=true)，根据实际 RGB-D 和标定核对目标。"
+                "用 ego_plugin_install 同时安装 on_estimate、on_plan、on_motion，分别负责持续观测、审查计划、监控执行。"
+                "用 ego_predict 预测，确认回执可行后再用 skill_run。运动后重新观测，核对任务目标。"
+            )
+        return (f"你是机器人 {label}，机体 {identity.embodiment}。当前可用技能有{'、'.join(identity.skills)}。"
+                + _ROBOT_CONTROL_BRIEF + guidance + "\n\n" + ROBOT_FOLLOW_UP)
     if (identity.embodiment == "steward-bot" and not identity.arms and identity.prediction
             and identity.head_recording and set(PUBLIC_SKILLS) <= set(identity.skills)):
         return (f"你是家用服务机器人 {label}。" + _ROBOT_CONTROL_BRIEF + _STEWARD_BODY_BRIEF
@@ -440,8 +454,7 @@ class HarnessChat:
             key="robot", label="机器人", profile="ego", home=robot_home,
             cwd=(robot_home / "workspace") if robot_home else config.cwd,
             brief=robot_brief(None), follow_up=ROBOT_FOLLOW_UP,
-            patch=lambda: (f"- id: steward-ego-runtime\n  config:\n    endpoint: {json.dumps(self.robot_endpoint)}\n"
-                           f"    owner: {ROBOT_OWNER}\n"),
+            patch=self._robot_patch,
             before_turn=lambda: self._robot_control("acquire"),
             after_turn=lambda: self._robot_control("release"),
             on_failure=lambda message: self._robot_alert(message),
@@ -842,6 +855,17 @@ class HarnessChat:
                 _terminate(proc)
 
     # -------------------------------------------------------------- internals
+    def _robot_patch(self) -> str:
+        """Select R24 tools only for a connected Universal endpoint."""
+        patch = (f"- id: steward-ego-runtime\n  config:\n    endpoint: {json.dumps(self.robot_endpoint)}\n"
+                 f"    owner: {ROBOT_OWNER}\n")
+        identity = self._robot_target.identity if self._robot_target else None
+        if identity and identity.universal:
+            root = Path(__file__).resolve().parents[3] / "experiments" / "agentic"
+            overlay = runpy.run_path(str(root / "lite_policy.py"))["tool_overlay"]()
+            patch += "    timeoutMs: 220000\n" + overlay
+        return patch
+
     def _robot_control(self, action: str) -> None:
         target = self._robot_target
         if target is not None and target.identity is not None and action == "acquire":
@@ -966,7 +990,8 @@ class HarnessChat:
                                                  encoding="utf-8", errors="replace",  # dsh speaks UTF-8; the Windows
                                                  start_new_session=True)  # locale (GBK) would kill the reader
             prefix = agent.brief if first else agent.follow_up
-            if first and agent.key == "robot" and self.controller == "robot-1":
+            if (first and agent.key == "robot" and self.controller == "robot-1"
+                    and not (self._robot_target and self._robot_target.identity and self._robot_target.identity.universal)):
                 # Reflection quotes the text after the last follow_up marker as the instruction.
                 prefix = prefix.removesuffix(agent.follow_up) + capabilities_digest(agent.home) + agent.follow_up
             err_reader = threading.Thread(target=lambda: stderr_tail.extend(proc.stderr), daemon=True)

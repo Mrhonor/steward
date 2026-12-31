@@ -1,4 +1,4 @@
-"""Unit + mock-HTTP integration tests for Arm C (UniversalEgoRuntime)."""
+"""Unit + mock-HTTP integration tests for Arm C (NativeEgoRuntime)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from steward.ego.universal_runtime import UniversalEgoRuntime, DirectRobotLink, _build_body_spec, _is_valid_vlm_annotation
+from steward.ego.universal_runtime import NativeEgoRuntime, DirectRobotLink, _build_body_spec, _is_valid_vlm_annotation
 from steward.ego.segmenter import Sam3Client, Segmenter, SegmenterConfig
 from steward.math3d import matrix_from_quat, pose_compose, pose_inverse, wrap_angle
 from steward.net import call
@@ -33,6 +33,21 @@ from steward.perception_services import Endpoint, Service
 # ---------------------------------------------------------------------------
 # Helpers: synthetic pin-hole rendering + mock HTTP Robot Port & SAM 3 servers
 # ---------------------------------------------------------------------------
+def _start_native_ego(url, port, out_dir, *, body, segmenter=None):
+    """Test the native planner against its synthetic port, which reports no encoder chain."""
+    from steward.ego.server import ego_api
+
+    link = DirectRobotLink(url)
+    identity = link.require_body(body)
+    runtime = NativeEgoRuntime(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
+    runtime.start()
+    try:
+        return runtime, ego_api(runtime, port=port, robot_identity=identity).start()
+    except Exception:
+        runtime.stop()
+        raise
+
+
 def _encode_mask_b64(mask: np.ndarray) -> str:
     buf = io.BytesIO()
     Image.fromarray((mask.astype(np.uint8) * 255)).save(buf, format="PNG")
@@ -238,11 +253,11 @@ class _MockRobotPort:
         self.url = ""
 
     def _cam_pose(self, cam_id: str) -> dict:
-        # Compute map-frame pose of camera using UniversalEgoRuntime kinematics
-        dummy = UniversalEgoRuntime.__new__(UniversalEgoRuntime)
+        # Compute map-frame pose of camera using NativeEgoRuntime kinematics
+        dummy = NativeEgoRuntime.__new__(NativeEgoRuntime)
         dummy.estimator = type("_Est", (), {"robot_model": self.robot_model})()
-        dummy._joint_tree = UniversalEgoRuntime._index_joint_tree(self.robot_model)
-        dummy._cameras = UniversalEgoRuntime._index_cameras(self.robot_model)
+        dummy._joint_tree = NativeEgoRuntime._index_joint_tree(self.robot_model)
+        dummy._cameras = NativeEgoRuntime._index_cameras(self.robot_model)
         dummy._primary_camera = next(iter(dummy._cameras))
         dummy.odometry = self.odometry
         dummy.joints = self.joints
@@ -607,8 +622,7 @@ def test_metaworld_base_pivot_envelope_cap_pick_and_contact_stop_place(monkeypat
     sam_url = sam.start()
     try:
         seg = _make_test_segmenter(sam_url, extra_vocab={"green cube": "cube", "blue bin": "bin"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_mw", segmenter=seg, body="metaworld-sawyer")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_mw", segmenter=seg, body="metaworld-sawyer")
         try:
             summary = call("GET", f"{api.url}/ego/summary")
             by_cat = {o["category"]: o for o in summary["objects"]}
@@ -701,14 +715,14 @@ def test_refusal_safety_contract_and_dsh_schema_routes(monkeypatch, tmp_path):
     try:
         seg = _make_test_segmenter(sam_url, extra_vocab={"cup": "cup", "mug": "mug"})
         link = DirectRobotLink(robot_url)
-        runtime = UniversalEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "ego_bot", segmenter=seg)
+        runtime = NativeEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "ego_bot", segmenter=seg)
         from steward.ego.server import ego_api
         runtime.start()
         api = ego_api(runtime, port=0, robot_identity=port.identity).start()
         try:
             # Fixed-base refusal check on a second fixed-base runtime
             spec_mw, _ = _build_body_spec("calvin-panda", None)
-            rt_cv = UniversalEgoRuntime(link, body="calvin-panda", segmenter=seg)
+            rt_cv = NativeEgoRuntime(link, body="calvin-panda", segmenter=seg)
             rt_cv.objects = copy.deepcopy(runtime.objects)
             summary_cv = rt_cv.summary()
             far_id = next(o["id"] for o in summary_cv["objects"] if o["category"] == "mug")
@@ -813,8 +827,7 @@ def test_calvin_stackable_pick_place_and_grid_arm_snapping(monkeypatch, tmp_path
     try:
         # Leave red block / blue block OUT of initial vocabulary to verify candidates dynamic SAM 3 query!
         seg = _make_test_segmenter(sam_url, extra_vocab={})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_cv", segmenter=seg, body="calvin-panda")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_cv", segmenter=seg, body="calvin-panda")
         try:
             assert call("GET", f"{api.url}/ego/summary")["objects"] == []
             c_red = call("POST", f"{api.url}/ego/candidates", {"name": "red block"})
@@ -851,7 +864,7 @@ def test_universal_runtime_subprocess_has_zero_legacy_or_mujoco_imports():
     code = (
         "import sys; "
         "from steward.ego import server; "
-        "from steward.ego.universal_runtime import UniversalEgoRuntime, DirectRobotLink; "
+        "from steward.ego.universal_runtime import NativeEgoRuntime, DirectRobotLink; "
         "from steward import cli; "
         "forbidden = ('mujoco', 'steward.ego.estimator', 'steward.ego.esim', 'steward.ego.skills', 'steward.ego.runtime'); "
         "loaded = [m for m in forbidden if m in sys.modules]; "
@@ -902,8 +915,7 @@ def test_robocasa_mobile_navigate_open_close_press_and_stall(monkeypatch, tmp_pa
             sam_url,
             extra_vocab={"drawer": "drawer", "microwave": "microwave", "button": "button"},
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_rc", segmenter=seg, body="robocasa-panda-omron")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_rc", segmenter=seg, body="robocasa-panda-omron")
         try:
             ident = call("GET", f"{api.url}/ego/identity")
             assert ident.get("fixedBase", False) is False
@@ -1013,8 +1025,7 @@ def test_hollow_bowl_rim_grasp_and_128px_sam3_upscale(monkeypatch, tmp_path):
     sam_url = sam.start()
     try:
         seg = _make_test_segmenter(sam_url, extra_vocab={"bowl": "bowl", "plate": "plate"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_lb", segmenter=seg, body="libero-mounted-panda")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_lb", segmenter=seg, body="libero-mounted-panda")
         try:
             # Verify 128x128 RGB was upscaled 2x -> (256, 256) when sent to SAM 3!
             assert any(req["size"] == (256, 256) for req in sam.requests)
@@ -1109,8 +1120,7 @@ def test_dsh_sensor_routes_and_schema_validation_without_head_camera(monkeypatch
     )
     robot_url = port.start()
     try:
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_mw_cam", segmenter=None, body="metaworld-sawyer")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_mw_cam", segmenter=None, body="metaworld-sawyer")
         try:
             for path in ("/ego/cameras/calibration", "/ego/camera-calibration"):
                 _assert_dsh_calibration(call("GET", f"{api.url}{path}"))
@@ -1163,8 +1173,7 @@ def test_sam3_chunking_max8_and_500_oom_failover(monkeypatch, tmp_path):
             endpoints={"segment": Endpoint("POST", "/api/segment")},
         )
         seg = Segmenter(cfg, Sam3Client(svc))
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_sx", segmenter=seg, body="simplerenv-google-robot")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_sx", segmenter=seg, body="simplerenv-google-robot")
         try:
             summary = call("GET", f"{api.url}/ego/summary")
             assert any(o["category"] == "coke_can" for o in summary["objects"])
@@ -1230,8 +1239,7 @@ def test_robocasa_v3_lateral_align_press_hold_hinged_arc_and_open_fridge_close(m
             sam_url,
             extra_vocab={"button": "button", "drawer": "drawer", "cabinet door": "cabinet_door"},
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_v3", segmenter=seg, body="robocasa-panda-omron")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_v3", segmenter=seg, body="robocasa-panda-omron")
         try:
             by_cat = {o["category"]: o for o in call("GET", f"{api.url}/ego/summary")["objects"]}
 
@@ -1367,8 +1375,7 @@ def test_robocasa_v31_parent_normal_p98_handle_core_cup_and_fast_abort(monkeypat
             extra_vocab={"counter": "counter", "button": "button"},
             crop_prompts=("bowl", "cup"),
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_v31", segmenter=seg, body="robocasa-panda-omron")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_v31", segmenter=seg, body="robocasa-panda-omron")
         try:
             # 1) Small control inherits enclosing flat appliance normal (-1, 0) instead of robot sightline angle
             xs_m, ys_m, zs_m = np.meshgrid(
@@ -1598,8 +1605,7 @@ def test_robocasa_v34_keypad_tall_handles_and_shelf_place(monkeypatch, tmp_path)
     sam_url = sam.start()
     try:
         seg = _make_test_segmenter(sam_url, extra_vocab={"counter": "counter", "button": "button"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_v34", segmenter=seg, body="robocasa-panda-omron")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_v34", segmenter=seg, body="robocasa-panda-omron")
         try:
             # 1) Stage-2 zoomed keypad disambiguation picks START/ENTER even when Stage-1 "start button" scores higher on STOP/CLEAR
             runtime._cameras["robot0_eye_in_hand"] = {"fovy": 60.0}
@@ -2261,7 +2267,7 @@ def test_housing_outward_normal_and_fixed_base_press(tmp_path):
             return self.t
 
     link = _PressLink()
-    rt = UniversalEgoRuntime(link, body="metaworld-sawyer", out_dir=tmp_path / "press")
+    rt = NativeEgoRuntime(link, body="metaworld-sawyer", out_dir=tmp_path / "press")
     rt.objects["e:box"] = _TrackedObject(
         id="e:box", category="box", categories={"box": 0.9}, prompts=["box"],
         prompt_scores={"box": 0.9}, center=np.array([0.0, 0.175, 0.122]),
@@ -2334,7 +2340,7 @@ def test_fixed_base_drawer_open_top_down_and_same_object_dedup(tmp_path):
             return self.t
 
     link = _DrawerLink()
-    rt = UniversalEgoRuntime(link, body="metaworld-sawyer", out_dir=tmp_path / "drawer")
+    rt = NativeEgoRuntime(link, body="metaworld-sawyer", out_dir=tmp_path / "drawer")
     recs = [
         {
             "category": "drawer", "categories": {"drawer": 0.7, "box": 0.6}, "confidence": 0.7,
@@ -2404,7 +2410,7 @@ def test_floating_target_place_height_vs_resting_block(tmp_path):
                 "gripper": {"state": "closed", "holding": True, "fingerQpos": [0.02, -0.02]},
             }
 
-    rt = UniversalEgoRuntime(_DummyLink(), body="metaworld-sawyer", out_dir=tmp_path / "float")
+    rt = NativeEgoRuntime(_DummyLink(), body="metaworld-sawyer", out_dir=tmp_path / "float")
     rt.objects["e:cnt"] = _TrackedObject(
         id="e:cnt", category="counter", categories={"counter": 0.9}, prompts=["counter"],
         prompt_scores={"counter": 0.9}, center=np.array([0.0, 0.0, 0.04]),
@@ -2487,7 +2493,7 @@ def test_rim_grasp_uses_actual_clamped_tcp_and_recent_placed_reassociates(tmp_pa
             return self.t
 
     link = _ClampLink()
-    rt = UniversalEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "rim")
+    rt = NativeEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "rim")
     rt.odometry = dict(link.odom)
     rt.objects["e:cup"] = _TrackedObject(
         id="e:cup", category="cup", categories={"cup": 0.9}, prompts=["cup"],
@@ -2607,7 +2613,7 @@ def test_open_drawer_close_outer_face_protruding_handle_and_forward_probe(tmp_pa
             return self.t
 
     link = _DrawerCloseLink()
-    rt = UniversalEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "drw_close")
+    rt = NativeEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "drw_close")
     rt.odometry = dict(link.odom)
     drw_obj = _TrackedObject(
         id="e:drw", category="drawer", categories={"drawer": 0.95}, prompts=["drawer"],
@@ -2679,7 +2685,7 @@ def test_container_bleed_outlier_and_half_rim_preservation(tmp_path):
                 "gripper": {"state": "open", "holding": False},
             }
 
-    rt = UniversalEgoRuntime(_DummyLink(), body="steward-bot", out_dir=tmp_path / "bleed")
+    rt = NativeEgoRuntime(_DummyLink(), body="steward-bot", out_dir=tmp_path / "bleed")
     rt.odometry = {"x": -0.27, "y": -0.10, "yaw": -0.12}
     bowl_pts, _ = _box_points_grid((0.65, -0.21, 0.80), (0.12, 0.12, 0.06), hollow_interior_z=0.78, step=0.008)
     bleed = np.array([[0.90, -0.21, 0.76], [0.91, -0.20, 0.76]], dtype=float)  # <2% distant tabletop bleed
@@ -2764,7 +2770,7 @@ def test_base_escape_from_overhang_object_spot_points_translation_and_linear_ope
             return self.t
 
     link = _BasePlaceLink()
-    rt = UniversalEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "r4")
+    rt = NativeEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "r4")
     rt._refresh_perception = lambda **kw: {"t": link.t, "visible": [], "objects": []}
     rt._safe_post_motion_reobserve = lambda **kw: frozenset()
 
@@ -2974,7 +2980,7 @@ def test_obb_slab_front_normal_and_fixed_base_cartesian_push(tmp_path):
             return self.t
 
     link = _LinearCheckLink()
-    rt = UniversalEgoRuntime(link, body="metaworld-sawyer", out_dir=tmp_path / "lin_close")
+    rt = NativeEgoRuntime(link, body="metaworld-sawyer", out_dir=tmp_path / "lin_close")
     l_obj = _TrackedObject(
         id="e:drw_l", category="box", categories={"box": 0.9}, prompts=["box"],
         prompt_scores={"box": 0.9}, center=np.array([-0.083, 0.05, 0.09]),
@@ -3003,14 +3009,14 @@ def test_sparse_bg_depth_tail_trim_preserves_compact_marker():
     fg_d = np.linspace(1.724, 1.743, 137)
     bleed_d = np.array([1.949, 1.954, 1.971])
     dv_bleed = np.concatenate([fg_d, bleed_d])
-    keep = UniversalEgoRuntime._trim_sparse_bg_depth_tail(dv_bleed, min_points=6)
+    keep = NativeEgoRuntime._trim_sparse_bg_depth_tail(dv_bleed, min_points=6)
     assert keep is not None
     assert int(keep.sum()) == 137
     assert float(dv_bleed[keep].max()) <= 1.75
 
     # Continuous tilted surface (>6cm over median..p85 without air cliff) is untouched
     dv_tilt = np.linspace(1.00, 1.25, 140)
-    assert UniversalEgoRuntime._trim_sparse_bg_depth_tail(dv_tilt, min_points=6) is None
+    assert NativeEgoRuntime._trim_sparse_bg_depth_tail(dv_tilt, min_points=6) is None
 
 
 def test_drawer_own_planar_normal_linear_stroke_and_hinged_arc_overflow(tmp_path):
@@ -3050,7 +3056,7 @@ def test_drawer_own_planar_normal_linear_stroke_and_hinged_arc_overflow(tmp_path
             return self.t
 
     link = _DoorDrawerLink()
-    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "drw_arc")
+    rt = NativeEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "drw_arc")
     rt.odometry = {"x": 3.44, "y": -1.15, "yaw": math.pi / 2.0}
 
     xs_c, ys_c = np.meshgrid(np.linspace(2.60, 4.20, 14), np.linspace(-0.70, -0.25, 8))
@@ -3307,7 +3313,7 @@ def test_explore_zero_turn_early_exit_progressive_sweep_and_body_stop(monkeypatc
             self.t = float(t_target)
             return self.t
 
-    def _wire_mug_seg(rt_inst: UniversalEgoRuntime) -> None:
+    def _wire_mug_seg(rt_inst: NativeEgoRuntime) -> None:
         mug_mask = np.zeros((128, 128), dtype=bool)
         mug_mask[44:84, 44:84] = True
         monkeypatch.setattr(rt_inst, "_sam_client", lambda: object())
@@ -3322,7 +3328,7 @@ def test_explore_zero_turn_early_exit_progressive_sweep_and_body_stop(monkeypatc
 
     # Case 1: Wrist camera ('fetch_hand') already sees mug at pose 0 -> 0 base turns!
     link0 = _ExploreLink(visible_yaws_deg={0.0})
-    rt0 = UniversalEgoRuntime(link0, body="maniskill3-fetch", out_dir=tmp_path / "exp0")
+    rt0 = NativeEgoRuntime(link0, body="maniskill3-fetch", out_dir=tmp_path / "exp0")
     _wire_mug_seg(rt0)
     j0 = rt0.explore("agent-1")
     res0 = rt0.wait(j0["id"], timeout=10.0)
@@ -3333,7 +3339,7 @@ def test_explore_zero_turn_early_exit_progressive_sweep_and_body_stop(monkeypatc
 
     # Case 2: Nothing at 0 deg or +35 deg, mug appears at -35 deg -> progressive sweep stops at -35 deg (never turns +90 or 360)!
     link_sw = _ExploreLink(visible_yaws_deg={-35.0})
-    rt_sw = UniversalEgoRuntime(link_sw, body="maniskill3-fetch", out_dir=tmp_path / "expsw")
+    rt_sw = NativeEgoRuntime(link_sw, body="maniskill3-fetch", out_dir=tmp_path / "expsw")
     _wire_mug_seg(rt_sw)
     jsw = rt_sw.explore("agent-1")
     res_sw = rt_sw.wait(jsw["id"], timeout=10.0)
@@ -3344,7 +3350,7 @@ def test_explore_zero_turn_early_exit_progressive_sweep_and_body_stop(monkeypatc
     # Case 3: body_stop (stop_motion) cancels explore cleanly inside _refresh_perception in <1s without breaking observe()
     gate = threading.Event()
     link_stop = _ExploreLink(visible_yaws_deg={-90.0}, block_ev=gate)
-    rt_stop = UniversalEgoRuntime(link_stop, body="maniskill3-fetch", out_dir=tmp_path / "expstop")
+    rt_stop = NativeEgoRuntime(link_stop, body="maniskill3-fetch", out_dir=tmp_path / "expstop")
     _wire_mug_seg(rt_stop)
     jstop = rt_stop.explore("agent-1")
     assert link_stop.entered_rgbd.wait(timeout=2.0)
@@ -3400,7 +3406,7 @@ def test_mobile_base_stall_guard_pick_and_open_close(tmp_path):
 
     # Out-of-reach pick when mobile base stalls 1.35m from mug (eff_max ~ 0.81m -> threshold 0.93m)
     link_pk = _StallBaseLink(allow_move=False)
-    rt_pk = UniversalEgoRuntime(link_pk, body="maniskill3-fetch", out_dir=tmp_path / "stall_pick")
+    rt_pk = NativeEgoRuntime(link_pk, body="maniskill3-fetch", out_dir=tmp_path / "stall_pick")
     rt_pk.objects["e:mug_far"] = _TrackedObject(
         id="e:mug_far", category="mug", categories={"mug": 0.95}, prompts=["mug"],
         prompt_scores={"mug": 0.95}, center=np.array([1.35, 0.0, 0.85]),
@@ -3419,7 +3425,7 @@ def test_mobile_base_stall_guard_pick_and_open_close(tmp_path):
 
     # Out-of-reach open when mobile base stalls 1.40m from cabinet door
     link_op = _StallBaseLink(allow_move=False)
-    rt_op = UniversalEgoRuntime(link_op, body="maniskill3-fetch", out_dir=tmp_path / "stall_open")
+    rt_op = NativeEgoRuntime(link_op, body="maniskill3-fetch", out_dir=tmp_path / "stall_open")
     rt_op.objects["e:door_far"] = _TrackedObject(
         id="e:door_far", category="cabinet_door", categories={"cabinet_door": 0.95}, prompts=["cabinet door"],
         prompt_scores={"cabinet door": 0.95}, center=np.array([1.40, 0.0, 0.90]),
@@ -3437,7 +3443,7 @@ def test_mobile_base_stall_guard_pick_and_open_close(tmp_path):
 
     # Near-reach control: stalled drive within eff_max + 0.12m still proceeds into arm execution
     link_near = _StallBaseLink(allow_move=False)
-    rt_near = UniversalEgoRuntime(link_near, body="maniskill3-fetch", out_dir=tmp_path / "stall_near")
+    rt_near = NativeEgoRuntime(link_near, body="maniskill3-fetch", out_dir=tmp_path / "stall_near")
     rt_near.objects["e:mug_near"] = _TrackedObject(
         id="e:mug_near", category="mug", categories={"mug": 0.95}, prompts=["mug"],
         prompt_scores={"mug": 0.95}, center=np.array([0.85, 0.0, 0.85]),
@@ -3461,7 +3467,7 @@ def test_ego_pixel_to_3d_and_move_tcp_delta_routes(tmp_path):
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        runtime = UniversalEgoRuntime(link, out_dir=tmp_path / "atomic_routes", body="maniskill3-fetch")
+        runtime = NativeEgoRuntime(link, out_dir=tmp_path / "atomic_routes", body="maniskill3-fetch")
         api = ego_api(runtime, port=0)
         api.start()
         try:
@@ -3554,7 +3560,7 @@ def test_dual_camera_distinct_wrist_fallback_never_collides_entity_ids(monkeypat
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "dual_cam_vlm", body="maniskill3-fetch")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "dual_cam_vlm", body="maniskill3-fetch")
         try:
             head_pose = port._cam_pose("fetch_head")
             hand_pose = port._cam_pose("fetch_hand")
@@ -3674,7 +3680,7 @@ def test_mobile_pick_post_grasp_lift_clearance_with_headroom(tmp_path):
     url_rby = port_rby.start()
     try:
         link_rby = DirectRobotLink(url_rby)
-        rt_rby = UniversalEgoRuntime(link_rby, out_dir=tmp_path / "rby_reach", body="molmospaces-rby1m")
+        rt_rby = NativeEgoRuntime(link_rby, out_dir=tmp_path / "rby_reach", body="molmospaces-rby1m")
         try:
             assert rt_rby.spec.reach_max == pytest.approx(0.82, abs=1e-4)
             assert rt_rby._effective_reach_max(0.90) >= 0.78
@@ -3720,7 +3726,7 @@ def test_mobile_pick_post_grasp_lift_clearance_with_headroom(tmp_path):
     url_clr = port_clr.start()
     try:
         link_clr = DirectRobotLink(url_clr)
-        rt_clr = UniversalEgoRuntime(link_clr, out_dir=tmp_path / "clr_lift", body="maniskill3-fetch")
+        rt_clr = NativeEgoRuntime(link_clr, out_dir=tmp_path / "clr_lift", body="maniskill3-fetch")
         try:
             rt_clr.objects["e:bowl_clr"] = _TrackedObject(
                 id="e:bowl_clr", category="bowl", categories={"bowl": 0.96}, prompts=["bowl"],
@@ -3751,7 +3757,7 @@ def test_mobile_pick_post_grasp_lift_clearance_with_headroom(tmp_path):
     url_cap = port_cap.start()
     try:
         link_cap = DirectRobotLink(url_cap)
-        rt_cap = UniversalEgoRuntime(
+        rt_cap = NativeEgoRuntime(
             link_cap,
             identity={"robotId": "robot-1", "embodiment": "molmospaces-rby1m", "arm": {"lift": [0.22, 1.00]}},
             out_dir=tmp_path / "clr_cap",
@@ -3845,9 +3851,9 @@ class _MockDualArmPort:
 
     def _fk_tcp_map(self, side: str) -> np.ndarray:
         if self.mode == "robotwin":
-            dummy = UniversalEgoRuntime.__new__(UniversalEgoRuntime)
+            dummy = NativeEgoRuntime.__new__(NativeEgoRuntime)
             dummy.estimator = type("_Est", (), {"robot_model": self.robot_model})()
-            dummy._joint_tree = UniversalEgoRuntime._index_joint_tree(self.robot_model)
+            dummy._joint_tree = NativeEgoRuntime._index_joint_tree(self.robot_model)
             poses = dummy._link_poses(joints=self.joints, odometry=self.odometry)
             flange = "model/fl_link6" if side == "left" else "model/fr_link6"
             tcp_p = pose_compose(poses[flange], {"p": [0.12, 0.0, 0.0], "q": [1.0, 0.0, 0.0, 0.0]})["p"]
@@ -4131,7 +4137,7 @@ def test_dual_arm_auto_selection_proximity_and_holding(tmp_path):
     url = port.start()
     try:
         link = DirectRobotLink(url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "sel", body="robotwin-aloha-agilex")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "sel", body="robotwin-aloha-agilex")
         try:
             assert rt.is_dual_arm is True
             assert rt.selectable_arms == ("L", "R")
@@ -4183,8 +4189,7 @@ def test_dual_arm_tcp_dispatch_simultaneous_pick_place_press_move_tcp_delta_and_
     )
     url = port.start()
     try:
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(url, 0, tmp_path / "dual_tcp", body="robotwin-aloha-agilex")
+        runtime, api = _start_native_ego(url, 0, tmp_path / "dual_tcp", body="robotwin-aloha-agilex")
         try:
             ident = call("GET", f"{api.url}/ego/identity")
             assert ident["arms"] == ["L", "R"]
@@ -4338,7 +4343,7 @@ def test_dual_arm_robotwin_and_aloha_joints_gripper_fallback(tmp_path):
     )
     url_rt = port_rt.start()
     try:
-        rt = UniversalEgoRuntime(DirectRobotLink(url_rt), out_dir=tmp_path / "rt_joints", body="robotwin-aloha-agilex")
+        rt = NativeEgoRuntime(DirectRobotLink(url_rt), out_dir=tmp_path / "rt_joints", body="robotwin-aloha-agilex")
         try:
             rt.objects["e:cube"] = _TrackedObject(
                 id="e:cube", category="cube", categories={"cube": 0.95}, prompts=["cube"],
@@ -4376,7 +4381,7 @@ def test_dual_arm_robotwin_and_aloha_joints_gripper_fallback(tmp_path):
     )
     url_al = port_al.start()
     try:
-        rt_al = UniversalEgoRuntime(DirectRobotLink(url_al), out_dir=tmp_path / "aloha_joints", body="aloha-vx300s")
+        rt_al = NativeEgoRuntime(DirectRobotLink(url_al), out_dir=tmp_path / "aloha_joints", body="aloha-vx300s")
         try:
             assert rt_al.is_dual_arm is True
             assert rt_al.selectable_arms == ("L", "R")
@@ -4426,7 +4431,7 @@ def test_dual_arm_mobile_bimanual_rby1m(tmp_path):
     )
     url_rby = port_rby.start()
     try:
-        rt = UniversalEgoRuntime(DirectRobotLink(url_rby), out_dir=tmp_path / "rby_bimanual", body="molmospaces-rby1m")
+        rt = NativeEgoRuntime(DirectRobotLink(url_rby), out_dir=tmp_path / "rby_bimanual", body="molmospaces-rby1m")
         try:
             assert rt.fixed_base is False
             assert rt.is_dual_arm is True
@@ -4497,7 +4502,7 @@ def test_mobile_base_progress_stall_and_grid_arm_pitched_reach(tmp_path):
             return self.t
 
     link = _JitterBlockedLink()
-    rt = UniversalEgoRuntime(link, body="maniskill3-fetch", out_dir=tmp_path / "fetch_stall")
+    rt = NativeEgoRuntime(link, body="maniskill3-fetch", out_dir=tmp_path / "fetch_stall")
     ok = rt._drive_base(-0.62, 0.0, 0.0, max_steps=60, avoid_obstacles=False)
     assert ok is False
     assert link.ticks <= 8
@@ -4540,7 +4545,7 @@ def test_per_skill_budget_cap_aborts_runaway_skill(monkeypatch, tmp_path):
             return self.t
 
     link = _SlowLink()
-    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "budget_cap")
+    rt = NativeEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "budget_cap")
     rcpt = rt.predict("navigate", {"x": 2.0, "y": 0.0, "yaw": 0.0})
     job = rt.run(rcpt["id"])
     res = rt.wait(job["id"], timeout=10.0)
@@ -4567,8 +4572,8 @@ def test_articulation_lever_sweep_and_sync_grip_loss(tmp_path):
         interior_z=None, rim_z=None, color="silver", affordances=["pressable"],
         confidence=0.9, uncertainty_m=0.01, last_seen=0.0,
     )
-    assert UniversalEgoRuntime._is_lever_like_control(btn) is False
-    assert UniversalEgoRuntime._is_lever_like_control(faucet) is True
+    assert NativeEgoRuntime._is_lever_like_control(btn) is False
+    assert NativeEgoRuntime._is_lever_like_control(faucet) is True
 
     class _PressSyncLink:
         def __init__(self):
@@ -4601,7 +4606,7 @@ def test_articulation_lever_sweep_and_sync_grip_loss(tmp_path):
             return self.t
 
     link = _PressSyncLink()
-    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "lever_sweep")
+    rt = NativeEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "lever_sweep")
     rt.objects["e:faucet"] = faucet
     # When faucet does NOT move on reobserve, Round-4 lever executor must report unverified failure honestly
     rcpt = rt.predict("open", {"target": "e:faucet"})
@@ -4650,7 +4655,7 @@ def test_recessed_receptacle_interior_placement_clearance(tmp_path):
         def command(self, cmd):
             return {"ok": True, "t": 0.0}
 
-    rt = UniversalEgoRuntime(_DummyLink(), body="robocasa-panda-omron", out_dir=tmp_path / "receptacle_place")
+    rt = NativeEgoRuntime(_DummyLink(), body="robocasa-panda-omron", out_dir=tmp_path / "receptacle_place")
 
     # 1) Sink container uses clean support.center[:2] and safe interior_z + 0.025 + 0.35 * held_h release height
     sink = _TrackedObject(
@@ -4732,7 +4737,7 @@ def test_round2_progress_stall_and_productive_motion_past_180_ticks(tmp_path):
 
     # 1) Productive motion smoothly exceeds 180 ticks (e.g. 210 ticks) on long-horizon mobile robot
     link_ok = _StepLink(stalled=False, holding=True)
-    rt_ok = UniversalEgoRuntime(link_ok, body="robocasa-panda-omron", out_dir=tmp_path / "prod_210")
+    rt_ok = NativeEgoRuntime(link_ok, body="robocasa-panda-omron", out_dir=tmp_path / "prod_210")
     tick_lim, sim_lim = rt_ok._skill_budget_limits("place")
     assert tick_lim >= 320
     rt_ok._skill_clock_ticks = 0
@@ -4753,7 +4758,7 @@ def test_round2_progress_stall_and_productive_motion_past_180_ticks(tmp_path):
 
     # 2) Stalled motion aborts cleanly within stall window without opening gripper
     link_st = _StepLink(stalled=True, holding=True)
-    rt_st = UniversalEgoRuntime(link_st, body="robocasa-panda-omron", out_dir=tmp_path / "stall_abort")
+    rt_st = NativeEgoRuntime(link_st, body="robocasa-panda-omron", out_dir=tmp_path / "stall_abort")
     rt_st._skill_clock_ticks = 0
     rt_st._skill_tick_limit = tick_lim
     rt_st._skill_sim_t0 = 0.0
@@ -4776,7 +4781,7 @@ def test_round2_progress_stall_and_productive_motion_past_180_ticks(tmp_path):
     assert not any(c.get("gripper") == "open" for c in link_st.cmds)
 
     # 3) Short-horizon (horizon=100) manipulation cap stays <= 70 so 1 pick cannot burn 100/100
-    rt_g1 = UniversalEgoRuntime(
+    rt_g1 = NativeEgoRuntime(
         _StepLink(stalled=False, horizon=100),
         body="robocasa-panda-omron",
         out_dir=tmp_path / "short_h100",
@@ -4827,21 +4832,21 @@ def test_round2_short_horizon_nav_cap_and_no_false_stall(tmp_path):
 
     # 1) horizon=50: even with max_steps=120, _drive_base MUST cap at max(8, int(50 * 0.25)) = 12 steps!
     link50 = _SlowNavLink(horizon=50, step_dx=0.01)
-    rt50 = UniversalEgoRuntime(link50, body="maniskill3-fetch", out_dir=tmp_path / "nav_h50")
+    rt50 = NativeEgoRuntime(link50, body="maniskill3-fetch", out_dir=tmp_path / "nav_h50")
     ok = rt50._drive_base(2.0, 0.0, 0.0, max_steps=120, avoid_obstacles=False)
     assert ok is False
     assert link50.ticks == 12
 
     # 2) Slow cumulative progress (2.5mm/step < 4mm threshold per step, but 5mm over 2 steps!) MUST NOT false-stall!
     link_slow = _SlowNavLink(horizon=500, step_dx=0.0025)
-    rt_slow = UniversalEgoRuntime(link_slow, body="maniskill3-fetch", out_dir=tmp_path / "nav_slow")
+    rt_slow = NativeEgoRuntime(link_slow, body="maniskill3-fetch", out_dir=tmp_path / "nav_slow")
     ok_slow = rt_slow._drive_base(0.04, 0.0, 0.0, max_steps=30, avoid_obstacles=False)
     assert ok_slow is True
     assert link_slow.ticks <= 15
 
     # 3) Valid in-place heading turn on waypoint (0mm translation, decreasing heading error) MUST NOT false-stall!
     link_turn = _SlowNavLink(horizon=500, step_dx=0.02, turn_first_steps=5)
-    rt_turn = UniversalEgoRuntime(link_turn, body="maniskill3-fetch", out_dir=tmp_path / "nav_turn")
+    rt_turn = NativeEgoRuntime(link_turn, body="maniskill3-fetch", out_dir=tmp_path / "nav_turn")
     ok_turn = rt_turn._drive_base(0.10, 0.0, 0.0, max_steps=25, avoid_obstacles=False)
     assert ok_turn is True
 
@@ -4878,7 +4883,7 @@ def test_round2_lever_summary_hint_and_dual_arm_envelope(tmp_path):
             return self.t
 
     link = _MiniLink()
-    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "lever_hint")
+    rt = NativeEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "lever_hint")
     faucet = _TrackedObject(
         id="e:faucet", category="sink_faucet", categories={"sink_faucet": 0.92}, prompts=["faucet"],
         prompt_scores={"faucet": 0.92}, center=np.array([0.8, 0.0, 1.02]),
@@ -4914,7 +4919,7 @@ def test_round2_lever_summary_hint_and_dual_arm_envelope(tmp_path):
     assert res["postcondition"].get("routed_from_pick") is True
 
     # Dual-arm ALOHA-Agilex reach_max includes flange grasp_bias_m so valid 0.67m tabletop targets pass envelope
-    rt_aloha = UniversalEgoRuntime(_MiniLink(), body="robotwin-aloha-agilex", out_dir=tmp_path / "aloha_reach")
+    rt_aloha = NativeEgoRuntime(_MiniLink(), body="robotwin-aloha-agilex", out_dir=tmp_path / "aloha_reach")
     assert rt_aloha.spec.reach_max >= 0.68
     assert rt_aloha._check_envelope(0.67, 0.78) == []
 
@@ -4956,7 +4961,7 @@ def test_round3_turn_on_turn_off_press_advertised_and_dispatched(monkeypatch, tm
             return self.t
 
     link = _LeverLink()
-    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "r4_lever")
+    rt = NativeEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "r4_lever")
     faucet = _TrackedObject(
         id="e:faucet", category="sink_faucet", categories={"sink_faucet": 0.94}, prompts=["faucet handle"],
         prompt_scores={"faucet handle": 0.94}, center=np.array([0.80, 0.0, 1.02]),
@@ -5006,8 +5011,7 @@ def test_round3_bimanual_handover_releases_source_gripper_and_transfers_ownershi
     )
     url = port.start()
     try:
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(url, 0, tmp_path / "r3_handover", body="robotwin-aloha-agilex")
+        runtime, api = _start_native_ego(url, 0, tmp_path / "r3_handover", body="robotwin-aloha-agilex")
         try:
             pts, _ = _box_points_grid((0.45, -0.05, 0.82), (0.045, 0.045, 0.045), step=0.01)
             runtime.objects["e:cube"] = _TrackedObject(
@@ -5095,7 +5099,7 @@ def test_round3_real_port_steps_delta_budget_caps_short_horizon_env(tmp_path):
             return self.t
 
     link = _MultiStepPortLink(horizon=50, substeps_per_tick=3)
-    rt = UniversalEgoRuntime(link, body="maniskill3-fetch", out_dir=tmp_path / "r3_steps_cap")
+    rt = NativeEgoRuntime(link, body="maniskill3-fetch", out_dir=tmp_path / "r3_steps_cap")
     rt.objects["e:cube"] = _TrackedObject(
         id="e:cube", category="cube", categories={"cube": 0.95}, prompts=["cube"],
         prompt_scores={"cube": 0.95}, center=np.array([1.20, 0.0, 0.92], float),
@@ -5147,7 +5151,7 @@ def test_round4_drawer_close_drift_guard_and_protrusion_check(tmp_path):
             return self.t
 
     link = _DrawerLink()
-    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "r4_drawer_drift")
+    rt = NativeEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "r4_drawer_drift")
     rng = np.random.default_rng(11)
     # Cabinet housing front plane at x=3.18 (normal points -X toward robot)
     cab_pts = np.column_stack([rng.uniform(3.18, 3.60, 40), rng.uniform(-1.30, -0.50, 40), rng.uniform(0.60, 0.92, 40)])
@@ -5282,7 +5286,7 @@ def test_round5_dual_arm_no_grid_warp_and_midline_handover(tmp_path):
             return self.t
 
     link = _DualLink()
-    rt = UniversalEgoRuntime(link, body="robotwin-aloha-agilex", out_dir=tmp_path / "aloha_r5")
+    rt = NativeEgoRuntime(link, body="robotwin-aloha-agilex", out_dir=tmp_path / "aloha_r5")
 
     # 1) Even if grid_arm is present and reports unreachable, dual-arm _reachable_lift_target must NOT warp XY 79cm
     rt.spec = types.SimpleNamespace(
@@ -5369,7 +5373,7 @@ def test_round5_close_drawer_signed_displacement_and_unverified_protrusion(tmp_p
         def proprioception(self):
             return {"stamp": 0.0, "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0}, "joints": {}, "gripper": {"state": "open"}}
 
-    rt = UniversalEgoRuntime(_MiniLink(), body="robocasa-panda-omron", out_dir=tmp_path / "drawer_r5")
+    rt = NativeEgoRuntime(_MiniLink(), body="robocasa-panda-omron", out_dir=tmp_path / "drawer_r5")
     n_vec = np.array([-1.0, 0.0], float)  # drawer opens toward -x, closes inward toward +x
     before_pos = np.array([3.08, -0.90, 0.82], float)
 
@@ -5446,7 +5450,7 @@ def test_round5_move_planar_pose_exhausted_returns_reached_false(tmp_path):
             return self.t
 
     link = _SlowLink()
-    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "move_r5")
+    rt = NativeEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "move_r5")
     reached, contact_stopped = rt._move_planar_pose(0.0, 0.55, 0.85, tol=0.015, step_m=0.50, max_steps_per_wp=4)
     assert contact_stopped is False
     assert reached is False
@@ -5468,7 +5472,7 @@ def test_round5_lever_target_filters_robot_gripper_contamination(tmp_path):
                 "gripper": {"state": "closed"},
             }
 
-    rt = UniversalEgoRuntime(_LeverFiltLink(), body="robocasa-panda-omron", out_dir=tmp_path / "lever_r5")
+    rt = NativeEgoRuntime(_LeverFiltLink(), body="robocasa-panda-omron", out_dir=tmp_path / "lever_r5")
     live_tcp = np.array([0.40, 0.00, 0.99], float)
     rt._tcp_map_pos = lambda header=None, arm=None: live_tcp.copy()
 
@@ -5533,7 +5537,7 @@ def test_round6_atomic_sensor_endpoints_depth_patch_color_blobs_and_pixel_to_3d(
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        runtime = UniversalEgoRuntime(link, out_dir=tmp_path / "r6_sensors", body="maniskill3-fetch")
+        runtime = NativeEgoRuntime(link, out_dir=tmp_path / "r6_sensors", body="maniskill3-fetch")
         api = ego_api(runtime, port=0)
         api.start()
         try:
@@ -5611,7 +5615,7 @@ def test_round6_atomic_motion_endpoints_move_tcp_gripper_and_base_delta(tmp_path
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        runtime = UniversalEgoRuntime(link, out_dir=tmp_path / "r6_motion_mobile", body="maniskill3-fetch")
+        runtime = NativeEgoRuntime(link, out_dir=tmp_path / "r6_motion_mobile", body="maniskill3-fetch")
         api = ego_api(runtime, port=0)
         api.start()
         try:
@@ -5657,7 +5661,7 @@ def test_round6_atomic_motion_endpoints_move_tcp_gripper_and_base_delta(tmp_path
     rf_url = port_fixed.start()
     try:
         link_f = DirectRobotLink(rf_url)
-        rt_f = UniversalEgoRuntime(link_f, out_dir=tmp_path / "r6_motion_fixed", body="vlabench-franka")
+        rt_f = NativeEgoRuntime(link_f, out_dir=tmp_path / "r6_motion_fixed", body="vlabench-franka")
         api_f = ego_api(rt_f, port=0)
         api_f.start()
         try:
@@ -5680,7 +5684,7 @@ def test_round6_atomic_api_discovery_hint_only_on_failure_or_missing_targets(tmp
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r6_hint", body="maniskill3-fetch")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "r6_hint", body="maniskill3-fetch")
         api = ego_api(rt, port=0)
         api.start()
         try:
@@ -5763,7 +5767,7 @@ def test_round7_atomic_api_delivered_via_dsh_whitelisted_fields(tmp_path):
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r7_whitelisted", body="maniskill3-fetch")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "r7_whitelisted", body="maniskill3-fetch")
         api = ego_api(rt, port=0)
         api.start()
         try:
@@ -5840,7 +5844,7 @@ def test_round7_aloha_negative_x_workspace_and_bimanual_handover_note(tmp_path):
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r7_aloha", body="aloha-viperx")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "r7_aloha", body="aloha-viperx")
         try:
             assert rt.is_dual_arm is True
             assert rt.fixed_base is True
@@ -5892,7 +5896,7 @@ def test_round8_precision_escape_hatch_gating_and_inline_schemas(tmp_path):
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r8_gating", body="maniskill3-fetch")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "r8_gating", body="maniskill3-fetch")
         api = ego_api(rt, port=0)
         api.start()
         try:
@@ -6033,7 +6037,7 @@ def test_round9_atomic_api_openapi_hint_lever_tall_faucet_opposite_sweep_and_vlm
             self.t = float(t_target)
             return self.t
 
-    rt = UniversalEgoRuntime(_R9Link(), body="robocasa-panda-omron", out_dir=tmp_path / "r9_unit")
+    rt = NativeEgoRuntime(_R9Link(), body="robocasa-panda-omron", out_dir=tmp_path / "r9_unit")
     rt._ego_api_url = "http://127.0.0.1:29999"
 
     # 1) atomicApi hint explicitly warns against GET/OPTIONS/openapi and points to tools.ego_state()
@@ -6057,8 +6061,8 @@ def test_round9_atomic_api_openapi_hint_lever_tall_faucet_opposite_sweep_and_vlm
         yaw=0.0, top_z=0.945, bottom_z=0.755, interior_z=None, rim_z=None,
         color="silver", affordances=["pressable"], confidence=0.80, uncertainty_m=0.01, last_seen=0.0,
     )
-    assert UniversalEgoRuntime._is_lever_like_control(tall_faucet) is True
-    assert UniversalEgoRuntime._is_lever_like_control(wide_basin) is False
+    assert NativeEgoRuntime._is_lever_like_control(tall_faucet) is True
+    assert NativeEgoRuntime._is_lever_like_control(wide_basin) is False
 
     # 3) Opposite-tangent lever fallback: lever stays fixed on 1st sweep (reobs #2), moves on opposite sweep (reobs #3)
     lever = _TrackedObject(
@@ -6148,7 +6152,7 @@ def test_vlm_grounding_budget_skips_trailing_batches(monkeypatch, tmp_path, live
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", "http://127.0.0.1:9999/v1")
     monkeypatch.setenv("STEWARD_STARTUP_VLM_BUDGET_S", "70.0")
     monkeypatch.setenv("STEWARD_VLM_TIMEOUT_S", "12.0")
-    rt = UniversalEgoRuntime(_MiniLink(), body="robocasa-panda-omron", out_dir=tmp_path / "r10_vlm_budget")
+    rt = NativeEgoRuntime(_MiniLink(), body="robocasa-panda-omron", out_dir=tmp_path / "r10_vlm_budget")
     rt.stamp = 0.5
 
     # Populate 14 unverified objects across 3 cameras (would trigger primary + batch2 + secondary + wrist without budget)
@@ -6256,7 +6260,7 @@ def test_round10_bimanual_handover_non_colliding_offset_retract_and_lift(tmp_pat
 
     def _run_case(drop_after_donor_open: bool):
         link = _DualHandoverLink(drop_after_donor_open=drop_after_donor_open)
-        rt = UniversalEgoRuntime(link, body="robotwin-aloha-agilex", out_dir=tmp_path / f"r10_ho_{int(drop_after_donor_open)}")
+        rt = NativeEgoRuntime(link, body="robotwin-aloha-agilex", out_dir=tmp_path / f"r10_ho_{int(drop_after_donor_open)}")
         rt.objects["e:1"] = _TrackedObject(
             id="e:1",
             category="cube",
@@ -6370,7 +6374,7 @@ def test_round11_atomic_api_dynamic_camera_and_graceful_fallback(tmp_path):
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r11_cam", body="maniskill3-fetch")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "r11_cam", body="maniskill3-fetch")
         api = ego_api(rt, port=0)
         api.start()
         try:
@@ -6437,7 +6441,7 @@ def test_place_distinguishes_release_from_visual_confirmation(tmp_path, partial,
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r11_place_retract", body="maniskill3-fetch")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "r11_place_retract", body="maniskill3-fetch")
         rt.held_id = "e:cup"
         rt.gripper_state = {"state": "closed", "holding": True}
         rt._drive_base = lambda *a, **kw: True
@@ -6536,7 +6540,7 @@ def test_round11_hinged_cabinet_open_partial_warning_and_close_flush_seat(tmp_pa
     r_url = port.start()
     try:
         link = DirectRobotLink(r_url)
-        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r11_cab", body="maniskill3-fetch")
+        rt = NativeEgoRuntime(link, out_dir=tmp_path / "r11_cab", body="maniskill3-fetch")
         rt.odometry = {"x": 0.0, "y": 0.0, "yaw": 0.0}
         rt.joints["reach"] = 0.50
         rt._drive_base = lambda *a, **kw: True

@@ -29,7 +29,7 @@ python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-ro
 
 CPU 和昇腾混合求解器的 X5 抓取场景均从上次夹爪指令开始插值，按实测开度限制夹指行程，并固定布局中的静态物体。[最新两局昇腾分拣回放](isaac-npu-sorting-materials.csv)均在用于校准的轨迹上整局通过。CPU 和 NPU 共用的 [USD 加载器](usd_scene.py)支持 `st` 和 `uv` 两种贴图坐标，能显示长耳玩偶原有的面部和衣服图案。
 
-`smoke` 检查三路 RGB-D、空等步数、任务指令和左肩实际运动。`serve` 打印端口地址。`ego` 和 `agent` 模式默认使用 Universal Lite，并保留在线 Python 沙箱、分割和三插件的动作门控。正式使用前请配置隔离镜像与分割服务。在 Windows 上调用 SAM 同样需要配置分割服务。`agent` 还需配置机器人智能体。
+`smoke` 检查三路 RGB-D、空等步数、任务指令和左肩实际运动。`serve` 打印端口地址。`ego` 和 `agent` 模式默认使用 Universal。动作前需在沙箱中成功执行一次启用 SAM 的 Python 观测，并安装包含三个回调的插件。正式使用前请配置隔离镜像与分割服务。在 Windows 上调用 SAM 同样需要配置分割服务。`agent` 还需配置机器人智能体。
 
 查看 V0 的 CPU 实验报告与复测步骤（[英文](REPORT.md) | [中文](REPORT.zh.md)）和 [10 局数据](results.csv)。
 

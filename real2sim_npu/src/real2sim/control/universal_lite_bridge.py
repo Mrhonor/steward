@@ -1,8 +1,8 @@
 """Steward Universal Lite HTTP RobotPort bridge, profile generator, and Student rollout recorder for Real2Sim.
 
 Provides a standalone, zero-oracle-leakage HTTP RobotPort server and Steward embodiment YAML
-generator so unmodified Steward Universal Lite (``STEWARD_EGO_ENGINE=universal_lite``,
-``STEWARD_ASSEMBLY_PROFILE=off``, ``STEWARD_RUNTIME_PLUGINS=1``) can perceive and control
+generator so Steward Universal (``STEWARD_EGO_ENGINE=universal``,
+``STEWARD_ASSEMBLY_PROFILE=off``) can perceive and control
 Real2Sim MuJoCo scenes across mobile single-arm (``robocasa``), fixed single-arm (``libero``),
 and fixed dual-arm (``robotwin``) embodiments, while recording every real MuJoCo ``data.ctrl``
 step to ``<out>/student_ctrl.npz`` for independent replay verification.
@@ -3412,7 +3412,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
     print(
-        f"real2sim universal_lite port up on {server.url} "
+        f"real2sim universal port up on {server.url} "
         f"group={backend.group} body={backend.body_id} cameras={list(backend.cameras)}",
         flush=True,
     )

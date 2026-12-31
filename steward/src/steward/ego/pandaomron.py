@@ -8,7 +8,7 @@ import time
 
 from steward.authoring.imported_kitchens import PANDAOMRON, pandaomron_robot
 from steward.ego.planner import Box2D, Grid, astar, build_grid, floor_obstacles
-from steward.ego.universal_runtime import DEFAULT_RECEIPT_TTL_S, DirectRobotLink, UniversalEgoRuntime, _SkillJob
+from steward.ego.universal_runtime import DEFAULT_RECEIPT_TTL_S, DirectRobotLink, NativeEgoRuntime, _SkillJob
 from steward.ego.view import EgoViewRenderer
 from steward.math3d import wrap_angle
 from steward.scene.schema import Entity, SceneState, exact
@@ -68,7 +68,7 @@ class PandaOmronEgoRuntime:
 
     _perception_members = frozenset({
         "acknowledge", "alert", "alerts_view", "annotate", "apply", "camera_calibration", "candidates",
-        "capture_cameras", "compute_face_match", "control", "dropped", "estimator", "fixed_base",
+        "capture_cameras", "compute_face_match", "dropped", "estimator", "fixed_base",
         "fixed_heading", "forget", "gripper_pose", "inputs", "inspect", "localization_preview",
         "localization_status", "match_face", "perception_mode", "plan_view", "prepare_face_match",
         "prepare_novelanything", "query", "recording_evidence", "reflect", "screw_holes",
@@ -78,7 +78,7 @@ class PandaOmronEgoRuntime:
     def __init__(self, link: DirectRobotLink, *, identity, out_dir, segmenter):
         self.link = link
         model = pandaomron_robot()
-        self.perception = UniversalEgoRuntime(link, body=PANDAOMRON, identity=identity, robot_model=model,
+        self.perception = NativeEgoRuntime(link, body=PANDAOMRON, identity=identity, robot_model=model,
                                               out_dir=out_dir, segmenter=segmenter)
         self._body = Entity.from_dict(self.perception.estimator.robot_model).rigid
         renderer = EgoViewRenderer()
@@ -219,17 +219,22 @@ class PandaOmronEgoRuntime:
             receipt = copy.deepcopy(self._receipts[receipt_id])
         return {**receipt, "now": round(now, 3), "expired": now > receipt["expiresAt"]}
 
+    def control(self) -> dict:
+        """Advertise dedicated navigation even when the host selects Universal for other bodies."""
+        return {**self.perception.control(), "nativePandaOmron": True}
+
     def acquire_control(self, owner: str) -> dict:
         """Assign the control owner and request cancellation of any running navigation."""
         with self._lock:
-            result = self.perception.acquire_control(owner)
+            self.perception.acquire_control(owner)
             self._cancel.set()
-            return result
+            return self.control()
 
     def release_control(self, owner: str) -> dict:
         """Release control if the supplied owner holds it."""
         with self._lock:
-            return self.perception.release_control(owner)
+            self.perception.release_control(owner)
+            return self.control()
 
     def run(self, receipt_id: str, owner: str | None = None) -> dict:
         """Consume a feasible receipt when no other navigation is active."""

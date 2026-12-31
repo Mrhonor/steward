@@ -24,6 +24,8 @@ class InstallerTest(unittest.TestCase):
             install(dsh)
             self.assertEqual(path.read_bytes(), first)
             self.assertIn("return stock();", first.decode())
+            self.assertIn("return portTools(", first.decode())
+            self.assertNotIn("function universalTools(", first.decode())
             for broken in ("// unknown build", first.decode().replace(END, ""), fixture * 2):
                 path.write_text(broken, encoding="utf8")
                 with self.assertRaises(ValueError):

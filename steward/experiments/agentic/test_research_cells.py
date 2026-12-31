@@ -151,6 +151,14 @@ class CellProtocol(unittest.TestCase):
         self.assertTrue(all(i == IMAGE[0] and not p.exists() for p, i in self.executions))
         self.lookup.assert_called_once_with()
 
+    def test_multi_view_snapshot_and_path_validation(self):
+        (self.frames / "cam_wrist-1.npz").write_bytes(b"wrist")
+        python_worker.run_code("result = {}", self.frames, self.case)
+        self.assertEqual((self.case / "inputs/data/cam_wrist-1.npz").read_bytes(), b"wrist")
+        for extras in (["cam_../side.npz"], ["cam_.npz"], [f"cam_{n}.npz" for n in range(17)]):
+            with self.assertRaises(ValueError):
+                rc._names(["f0.npz", *extras])
+
     def test_failure_preserves_inputs_and_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "bad script"):
             python_worker.run_code("raise", self.frames, self.case)

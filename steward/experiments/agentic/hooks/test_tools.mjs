@@ -10,15 +10,17 @@ const ego = {
   wait: async j => ({id:j, state:'succeeded', log:['ok']}),
 };
 async function tools(engine) {
+  const provider = engine === "universal" ? {...ego, universalCapabilities: () => ({explicitWaypoints:true})} : ego;
   process.env.STEWARD_EGO_ENGINE = engine;
   const ts = new Map();
-  await apply({ego, attachments:{}, tools:{register(t) {assert(!ts.has(t.name));ts.set(t.name,t);}}});
+  await apply({ego:provider, attachments:{}, tools:{register(t) {assert(!ts.has(t.name));ts.set(t.name,t);}}});
   return ts;
 }
-const native = await tools('universal');
+const universal = await tools('universal');
+for (const k of ['ego_observe','ego_run_python','ego_plugin_install','ego_gripper']) assert(universal.has(k), k);
+const native = await tools('stock');
 assert(native.has('ego_observe'));
 assert(!native.has('ego_run_python'));
-assert.deepEqual([...(await tools('stock')).keys()], [...native.keys()]);
 delete process.env.STEWARD_EGO_ENGINE;
 const defaults = new Set();
 await apply({ego, attachments:{}, tools:{register(t) {defaults.add(t.name);}}});

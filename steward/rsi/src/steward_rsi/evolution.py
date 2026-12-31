@@ -53,8 +53,7 @@ def worker_settings(profile: str, controls: int, memory: str) -> dict[str, str]:
     lite = profile != "bridge"
     research = profile == "research"
     return dict(
-        STEWARD_EGO_ENGINE="universal_lite" if lite else "bridge",
-        STEWARD_LITE_LEGACY_SKILLS="0",
+        STEWARD_EGO_ENGINE="universal" if lite else "bridge",
         RSI_LITE_BIDIRECTIONAL=str(int(lite)),
         RSI_NATIVE_CORE=str(int(research)),
         RSI_RESEARCH=str(int(research)),
@@ -127,7 +126,7 @@ def report(state: Path) -> dict:
     if type(votes) is not int or votes not in (1, 3):
         raise ValueError("Invalid control votes")
     profile = ("research" if protocol.get("research") is True else
-               "lite" if protocol.get("engine") == "universal_lite" else "bridge")
+               "lite" if protocol.get("engine") in ("universal", "universal_lite") else "bridge")
     summary = dict(profile=profile, controls=votes, memory="v0" if protocol.get("world_icl") else "off",
                    rounds=rows)
     if (state / "baseline.json").exists():

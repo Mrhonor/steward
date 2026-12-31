@@ -31,7 +31,7 @@ def receipt(robot, challenge, values):
 class Certificate(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal_lite", RSI_RESEARCH="1",
+        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal", RSI_RESEARCH="1",
                                       RSI_NATIVE_CORE="1", RSI_LITE_BIDIRECTIONAL="1"))
         self.frozen = dict(core=DEFAULT_SOURCE, guidance="", guards="", helpers="",
                            robot=json.dumps(dict(changes={})))

@@ -21,7 +21,7 @@ class MotionLogs(unittest.TestCase):
         (self.d / "port/eval.json").write_text('{"success": false}')
         self.log("actor", dict(type="final", text="TASK_UNCONFIRMED"))
         self.report = dict(
-            case, group=case["benchmark"], engine="universal_lite", split="train", splitVersion="v2",
+            case, group=case["benchmark"], engine="universal", split="train", splitVersion="v2",
             trainSha256=evidence96.PANEL_SHA, manifestSha256=panel["manifestSha256"],
             selection="panel", caseSha256=evidence96.digest(case), success=False,
             official_success=False, infra_error=False, reason="agent_done",
@@ -59,7 +59,8 @@ class MotionLogs(unittest.TestCase):
                  self.terminal("one", 3))
         self.log("actions", self.sample("one", 0), self.sample("one", 0, "tracking"),
                  self.sample("one", 1), self.sample("one", 1, "tracking"))
-        summary = trial.motion_evidence(self.d, "universal_lite")
+        summary = trial.motion_evidence(self.d, "universal")
+        self.assertEqual(summary, trial.motion_evidence(self.d, "universal_lite"))
         for totals in ({"jobs": 1}, summary):
             row = self.results(**totals)
             self.assertEqual((row["commands"], row["sent_commands"], row["unsampled_commands"]), (2, 3, 1))
@@ -95,7 +96,7 @@ class MotionLogs(unittest.TestCase):
                 for stream in ("native_hooks", "actions"):
                     self.log(stream, *(call.kwargs for call in motion.rt.audit.call_args_list
                                        if call.args[0] == stream))
-                row = self.results(**trial.motion_evidence(self.d, "universal_lite"))
+                row = self.results(**trial.motion_evidence(self.d, "universal"))
                 self.assertEqual(row["commands"], 2)
                 self.assertEqual(row["actions"], 13)
                 self.assertEqual(row["sent_commands"], 2 if declined else 3)
@@ -253,7 +254,7 @@ class MotionLogs(unittest.TestCase):
                               for stage in ("before_command", "tracking")))
         self.log("jobs", records[1])
         self.log("plans", records[0])
-        summary = trial.motion_evidence(self.d, "universal_lite")
+        summary = trial.motion_evidence(self.d, "universal")
         self.assertNotIn("PRIVATE", json.dumps(summary))
         for totals in ({"jobs": 3}, summary):
             row = self.results(**totals)

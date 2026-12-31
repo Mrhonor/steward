@@ -853,7 +853,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dsh-bin", help="path to dsh binary (auto-detected if omitted)")
     p.add_argument("--dsh-template", help="robot Harness template dir (default: steward/var/dsh/robot-1)")
     p.add_argument("--seg-config", help="segmentation config TOML path")
-    p.add_argument("--ego-engine", default=os.environ.get("STEWARD_EGO_ENGINE", "universal"),
+    p.add_argument("--ego-engine", choices=("universal", "stock", "bridge"), default=os.environ.get("STEWARD_EGO_ENGINE", "universal"),
                    help="STEWARD_EGO_ENGINE for the ego process; an explicit value beats the inherited "
                         "environment (default: $STEWARD_EGO_ENGINE or universal)")
     p.add_argument("--body", help="explicit body profile override (default: port /identity embodiment)")

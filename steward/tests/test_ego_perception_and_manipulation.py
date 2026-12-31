@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 import steward.ego.universal_runtime as ur
-from steward.ego.universal_runtime import UniversalEgoRuntime, _SkillJob, _TrackedObject
+from steward.ego.universal_runtime import NativeEgoRuntime, _SkillJob, _TrackedObject
 from steward.ego.vlm_grounder import SomBox, VlmBoxAnnotation, VlmConfig, VlmGroundResult, VlmGrounder
 from steward.ego.segmenter import Sam3Client, SegmenterError
 from steward.ego.server import ego_api
@@ -46,15 +46,15 @@ class _StubLink:
         return self.proprioception()
 
 
-def _make_runtime(*, fixed_base: bool = False) -> UniversalEgoRuntime:
+def _make_runtime(*, fixed_base: bool = False) -> NativeEgoRuntime:
     link = _StubLink(fixed_base=fixed_base)
-    rt = UniversalEgoRuntime(link, body=link.identity()["body"], identity=link.identity())
+    rt = NativeEgoRuntime(link, body=link.identity()["body"], identity=link.identity())
     rt.spec = dataclasses.replace(rt.spec, fixed_base=fixed_base)
     return rt
 
 
 def _add_obj(
-    rt: UniversalEgoRuntime,
+    rt: NativeEgoRuntime,
     eid: str,
     category: str,
     center: tuple[float, float, float],

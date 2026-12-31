@@ -112,32 +112,33 @@ class TestTrial(unittest.TestCase):
                         "from port_motion import Rig; Rig('libero-mounted-panda')"],
                        cwd=trial.ROOT / "hooks", env=env, check=True, timeout=30)
 
-    def test_lite_agent_configuration(self):
-        for flag in (None, "0", "1"):
-            env = dict(STEWARD_EGO_ENGINE="universal_lite", DEEPSEEK_BASE_URL="https://example.invalid")
-            if flag is not None:
-                env["STEWARD_LITE_LEGACY_SKILLS"] = flag
-            with (self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp,
-                  patch.dict(os.environ, env, clear=True), patch.object(trial, "profile"),
-                  patch.object(trial, "credential", return_value="dummy"),
-                  patch.object(trial.subprocess, "Popen") as launch, patch.object(trial.threading, "Thread")):
-                launch.return_value.pid = 1
-                _, version = trial.policy()
-                trial.launch_agent(Path(tmp), 12345, "test", "", version)
-                child = launch.call_args.kwargs["env"]
-                self.assertEqual(child.get("STEWARD_LITE_LEGACY_SKILLS"), flag)
-                self.assertEqual(child["DEEPSEEK_BASE_URL"], env["DEEPSEEK_BASE_URL"])
-                self.assertEqual("原生技能" in launch.call_args.args[0][-1], flag == "1")
+    def test_universal_agent_configuration(self):
+        env = dict(STEWARD_EGO_ENGINE="universal", DEEPSEEK_BASE_URL="https://example.invalid")
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True),
+              patch.object(trial, "profile"), patch.object(trial, "credential", return_value="dummy"),
+              patch.object(trial.subprocess, "Popen") as launch, patch.object(trial.threading, "Thread")):
+            launch.return_value.pid = 1
+            _, version = trial.policy()
+            trial.launch_agent(Path(tmp), 12345, "test", "", version)
+            child = launch.call_args.kwargs["env"]
+            self.assertEqual(child["STEWARD_EGO_ENGINE"], "universal")
+            self.assertEqual(child["DEEPSEEK_BASE_URL"], env["DEEPSEEK_BASE_URL"])
+            prompt = launch.call_args.args[0][-1]
+            for atom in ("原生技能", "ego_plugin_install", "sam=true", "on_estimate", "on_plan", "on_motion",
+                         "render_multiview_grid", "summarize_cameras", "depth_to_odom", "mask_points_3d",
+                         "reachability_precheck", "orient_tcp", "check_placement_3d", "require_hold",
+                         "pose_check", "carry_check", "slide_check", "locate_mask"):
+                self.assertIn(atom, prompt)
 
-    def test_rsi_requires_bridge_or_explicit_slim_lite(self):
-        for engine in ("universal_lite", "universal_plus", "unknown"):
-            with patch.dict(os.environ, {"STEWARD_EGO_ENGINE": engine, "RSI_REV": "base"}, clear=True):
+    def test_rsi_requires_bridge_or_bidirectional_universal(self):
+        for engine in ("universal_lite", "universal_plus", "direct_macro", "unknown"):
+            with patch.dict(os.environ, {"STEWARD_EGO_ENGINE": engine}, clear=True):
                 with self.assertRaises(ValueError):
                     trial.engine_name()
         with patch.dict(os.environ, {"RSI_REV": "base", "RSI_LITE_BIDIRECTIONAL": "1",
-                                     "STEWARD_EGO_ENGINE": "universal_lite"}, clear=True):
-            self.assertEqual(trial.engine_name(), "universal_lite")
-            os.environ["STEWARD_LITE_LEGACY_SKILLS"] = "1"
+                                     "STEWARD_EGO_ENGINE": "universal"}, clear=True):
+            self.assertEqual(trial.engine_name(), "universal")
+            del os.environ["RSI_LITE_BIDIRECTIONAL"]
             with self.assertRaises(ValueError):
                 trial.engine_name()
 
@@ -235,7 +236,7 @@ class TestTrial(unittest.TestCase):
     def test_isolated_terminal_seals_motion_before_log_and_actor_shutdown(self):
         from research_proxy import ExplorerLaunch
 
-        with patch.dict(os.environ, {"STEWARD_EGO_ENGINE": "universal_lite"}, clear=True):
+        with patch.dict(os.environ, {"STEWARD_EGO_ENGINE": "universal"}, clear=True):
             guidance, version = trial.policy()
         version["researchMode"] = True
         for failed_log in (False, True):
@@ -261,9 +262,9 @@ class TestTrial(unittest.TestCase):
                     runtime.return_value.start.return_value = isolated
                     if failed_log:
                         with self.assertRaisesRegex(OSError, "terminal log"):
-                            self.simulate(Path(tmp), "universal_lite", True, isolated=isolated)
+                            self.simulate(Path(tmp), "universal", True, isolated=isolated)
                     else:
-                        self.simulate(Path(tmp), "universal_lite", True, isolated=isolated)
+                        self.simulate(Path(tmp), "universal", True, isolated=isolated)
                 isolated.close.assert_called_once()
 
     def simulate(self, root, engine, passed, managed=False, isolated=None):

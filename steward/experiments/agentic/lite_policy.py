@@ -1,4 +1,26 @@
-"""Reversible reductions of optional Lite guidance. Motion checks always stay enabled."""
+"""Agentic experiment profiles and reversible reductions of optional guidance."""
+
+import os
+from pathlib import Path
+
+PROMPTS = {"bridge": "hooks", "universal": "universal"}
+
+
+def tool_overlay() -> str:
+    """Keep the native tool profile identical for the console, CI and Explorer."""
+    template = (Path(__file__).parent / "profile" / "tools.yml").read_text(encoding="utf-8")
+    runtime, marker, policy = template.partition("\n- id: tools\n")
+    if not marker or not runtime.startswith("- id: steward-ego-runtime\n") or "mode: native" not in policy:
+        raise ValueError("Invalid Universal DSH tool profile")
+    return marker.lstrip("\n") + policy
+
+
+def experiment_engine():
+    engine = os.environ.get("STEWARD_EGO_ENGINE", "bridge").strip().lower()
+    if engine not in PROMPTS:
+        raise ValueError(f"Choose one of {', '.join(PROMPTS)}")
+    return engine
+
 
 OPTIONAL = {
     "inspect": "，ego_estimator_inspect 核对接口",
@@ -29,15 +51,15 @@ def compose(instructions, guidance):
     omitted, body = split_guidance(guidance)
     for name in omitted.intersection(OPTIONAL):
         if instructions.count(OPTIONAL[name]) != 1:
-            raise ValueError(f"Changed Lite prompt atom: {name}")
+            raise ValueError(f"Changed Universal prompt atom: {name}")
         instructions = instructions.replace(OPTIONAL[name], "")
     return instructions + "\n" + LOCATION + "\n" + body
 
 
-def render(instruction, template, guidance, *, bidirectional):
+def render(instruction, template, guidance, *, bidirectional, wall_s=1800):
     """Render only the editable body and host rules before inserting the port's task verbatim."""
     suffix = (
-        "\n请在模拟器中实际完成该任务。正式计时 1800 秒，步数上限以 ego_state 和 trialClock 为准。"
+        f"\n请在模拟器中实际完成该任务。正式计时 {wall_s:g} 秒，步数上限以 ego_state 和 trialClock 为准。"
         "你只能使用公开的 Ego 工具。根据自己的传感器观测决定每个动作，不允许查询仿真器内部状态、源码文件或评分信息。"
         "每次运行图像算法都需要用 result 返回对决策有用的数值、坐标和诊断。请使用当前传感器标定。"
         "不可把规划可行或技能执行完毕当成任务成功。直到有充分证据为止，继续观测、验证和改进。"

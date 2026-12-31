@@ -1,4 +1,4 @@
-"""Opt-in Universal runtime with agent-written perception, scene updates and motion guards."""
+"""Online Python, point localization and per-episode motion guards for Universal."""
 import io
 import json
 import threading
@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 import numpy as np
 
-from steward.ego.universal_runtime import UniversalEgoRuntime
 from steward.ego.perception_python import PythonPerception, public_frame
 from steward.ego.plus_bench_hooks import Hooks
 from steward.ego.point_location import LOCATE, PointLocator
@@ -112,14 +111,14 @@ class _Cells:
             return r
 
 
-class UniversalPlusRuntime(UniversalEgoRuntime):
+class UniversalPrograms:
     """Use unmodified Universal perception, native predict, skills and Robot Port commands."""
-    engine_name = 'universal_plus'
+    engine_name = 'universal'
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.out_dir is None:
-            raise ValueError("universal_plus requires an episode output directory")
+            raise ValueError("Universal requires an episode output directory")
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.corrections = universal_objects.attach(self)
         self.cells = _Cells(self)
@@ -128,7 +127,7 @@ class UniversalPlusRuntime(UniversalEgoRuntime):
         self.binding = universal_hooks.install(self, self.hooks, lambda: self.cells.sam_cells > 0, self.after_motion)
         self.trial_clock = None
         self.audit("engine", engine=self.engine_name, runtime=type(self).__name__,
-                   native=UniversalEgoRuntime.__module__, body=self.body, cameras=list(self._cameras))
+                   body=self.body, cameras=list(self._cameras))
 
     def audit(self, file, **kw):
         with (self.out_dir/(file+'.jsonl')).open('a', encoding='utf8') as stream:
@@ -162,19 +161,27 @@ class UniversalPlusRuntime(UniversalEgoRuntime):
                 raise ValueError("Wait for motion before locating a target")
             if (self.out_dir / "terminal.json").exists():
                 raise ValueError("Trial ended before localization")
+            self.cells.python._point = None
             version = self.cells.review_version()
-            result = self.locator.locate(body)
+            result, frame, mask = self.locator.locate(body, with_sensor=True)
+            episode = self.cells.link.local.header['episode']
             if version != self.cells.review_version() or (self.out_dir / "terminal.json").exists():
                 raise ValueError("Trial or robot state changed during localization")
+            if result['found']:
+                snapshot = {k: np.array(frame[k], copy=True) for k in (
+                    'camera', 'stamp', 'K', 'T_odom_camera', 'rgb', 'depth_mm')}
+                sensor = snapshot, mask.astype(bool), result['target'], result['status'], list(result['point_xy'])
+                self.cells.python._point = episode, version, sensor
             self.audit("locations", **result)
             return result
 
     def control(self):
         return dict(super().control(), engine=self.engine_name, assemblyProfile='off',
                     perceptionPython=True, pythonBeliefMode='correct-egostate', runtimePlugins=True,
+                    explicitWaypoints=self.lite is not None, requirePlugin=True,
                     rgbdEstimator='universal', **(self.locator.capabilities() if self.locator else {}))
 
-    def plus_routes(self):
+    def program_routes(self):
         routes = {('POST','/ego/perception/python'): lambda q,b: self.cells.run(b),
                   ('POST','/ego/estimator/plugin'): lambda q,b: self.hooks.manage(b)}
         if self.locator:

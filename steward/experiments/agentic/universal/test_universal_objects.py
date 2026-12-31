@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from steward.ego.universal_runtime import UniversalEgoRuntime
+from steward.ego.universal_runtime import NativeEgoRuntime
 from steward.ego.universal_objects import attach
 
 
@@ -24,7 +24,7 @@ class PublicPort:
 class TestOverlay(unittest.TestCase):
     def setUp(self):
         self.port = PublicPort()
-        self.rt = UniversalEgoRuntime(self.port)
+        self.rt = NativeEgoRuntime(self.port)
         self.reg = attach(self.rt)
         self.row = dict(key="part", label="object", center_m=[.65, 0., .81], size_m=[.045, .039, .08])
 
@@ -105,7 +105,7 @@ class TestOverlay(unittest.TestCase):
             self.write(self.row, stamp=.25)
 
     def test_unchanged_other_runtime_and_concurrent_updates(self):
-        other = UniversalEgoRuntime(self.port)
+        other = NativeEgoRuntime(self.port)
         self.assertFalse(hasattr(other, "_python_measurements"))
         with ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda i:self.write(dict(self.row, key=f"k_{i}")), range(12)))

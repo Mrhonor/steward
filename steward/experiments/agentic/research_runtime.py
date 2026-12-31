@@ -15,7 +15,7 @@ import time
 import uuid
 
 from baseline96 import load_baseline, policy_files
-from research_cells import CellBroker
+from research_cells import CellBroker, FRAME
 from research_diagnostic import _project
 from research_policy import decode, source
 from research_proxy import ExplorerLaunch, Proxy, SamStartup
@@ -41,7 +41,7 @@ REPORTS = {
     "core.jsonl",
 }
 CELL = re.compile(
-    r"perception-python/obs_[a-zA-Z0-9_-]{1,96}/(?:inputs/(?:data/f[0-4]\.npz|program\.py)|"
+    r"perception-python/obs_[a-zA-Z0-9_-]{1,96}/(?:inputs/(?:data/" + FRAME.pattern + r"|program\.py)|"
     r"observation\.json|manifest\.json|result\.json|writes\.json|action-review\.json|view\.png|"
     r"error\.txt|commit-error\.txt)"
 )
@@ -49,7 +49,7 @@ PUBLIC_ENV = dict(
     PYTHONPATH="/work/src:/work/experiments/agentic:/work",
     HOME="/tmp",
     STEWARD_SOURCE="/work",
-    STEWARD_EGO_ENGINE="universal_lite",
+    STEWARD_EGO_ENGINE="universal",
     STEWARD_ASSEMBLY_PROFILE="off",
     STEWARD_RUNTIME_PLUGINS="1",
     STEWARD_RGBD_ESTIMATOR="tracks",

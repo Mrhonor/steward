@@ -171,7 +171,7 @@ class PointLocator:
     def capabilities(self):
         return dict(pointSegmentation=True, rgbdCameras=list(self.cameras))
 
-    def locate(self, body):
+    def locate(self, body, *, with_sensor=False):
         if not isinstance(body, dict) or set(body) - {"target", "camera"}:
             raise ValueError("Specify only target and optional camera")
         target = body.get("target")
@@ -196,12 +196,14 @@ class PointLocator:
                 raise ValueError("Invalid calibrated RGB-D frame")
             reply, mask = _validated_result(_request(self.port, rgb, target), rgb, target)
             box, xyz, odom = _measure(mask, depth, k, transform)
-            return dict(ok=True, target=target, camera=camera, stamp=stamp,
+            result = dict(ok=True, target=target, camera=camera, stamp=stamp,
                         status=reply["review"], found=box is not None, bbox_xyxy=box,
                         position_camera_m=xyz, position_odom_m=odom, pixel_count=int(mask.sum()),
                         mask=_runs(mask), **{key: reply[key] for key in (
                             "point_xy", "quality", "reason", "rounds", "accepted_round",
                             "sam_calls", "vlm_calls", "trace_id")})
+            # The raw, validated packet stays inside the robot process.
+            return (result, sample, mask) if with_sensor else result
         finally:
             self.busy.release()
 

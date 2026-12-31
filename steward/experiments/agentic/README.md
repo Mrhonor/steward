@@ -1,15 +1,15 @@
-# Bridge and Universal Lite with online Python
+# Bridge and Universal with online Python
 
 English | [中文](README.zh.md)
 
-Bridge and Universal Lite share public Robot Port sensors, independent scoring and the Python sandbox. The experiment launcher `boot.sh` defaults to `bridge`. Steward keeps its usual default outside these experiments.
+Bridge and Universal share public Robot Port sensors, independent scoring and the Python sandbox. The experiment launcher `boot.sh` defaults to `bridge`. Ordinary Steward scenes default to Universal. The benchmark driver uses the same native tool profile, callback requirements and measured-motion instructions as Explorer. Its `driver.json` records observed SAM cells and live callbacks in `universalProtocol` separately from the official score.
 
 | Experiment | Selection | Motion and perception |
 | --- | --- | --- |
 | [Bridge](hooks/bridge.py) | `STEWARD_EGO_ENGINE=bridge` | The agent writes RGB-D and SAM 3 estimation code, then plans via explicit waypoints or a current `program_id`. Bridge serves its own HTTP API. |
-| [Universal Lite](../../src/steward/ego/universal_lite.py) | `STEWARD_EGO_ENGINE=universal_lite` | Native perception with explicit waypoints, TCP adjustments, gripper and base actions. Set `STEWARD_LITE_LEGACY_SKILLS=1` to restore the previous skills and prompt. |
+| [Universal](../../src/steward/ego/universal.py) | `STEWARD_EGO_ENGINE=universal` | Native skills and perception. Supported robots also expose waypoints, TCP adjustments, gripper and base actions. Before motion, run Python with SAM and install all three callbacks. |
 
-On synchronous dual-arm ports, Bridge and Lite send one command per waypoint. Omit `ticks`. The port advances the simulation, so Lite skips the RSI timing rules and neither engine sends an extra clock request.
+On synchronous dual-arm ports, Bridge and Universal send one command per waypoint. Omit `ticks`. The port advances the simulation, so Universal skips the RSI timing rules and neither engine sends an extra clock request.
 
 ## Run a validation episode
 
@@ -24,7 +24,7 @@ bash boot.sh port96.py check
 bash sam/serve.sh start 0
 bash sam/serve.sh probe 0
 STEWARD_EGO_ENGINE=bridge bash boot.sh trial.py libero 1 0 37220 bridge-lb1
-STEWARD_EGO_ENGINE=universal_lite bash boot.sh trial.py libero 1 0 37220 lite-lb1
+STEWARD_EGO_ENGINE=universal bash boot.sh trial.py libero 1 0 37220 universal-lb1
 bash sam/serve.sh stop 0
 ```
 
@@ -41,16 +41,16 @@ Use a separate controller state directory and two isolated Linux copies of the s
 | Mode | Settings on the controller and both workers | What Evolver can change |
 | --- | --- | --- |
 | Bridge | `STEWARD_EGO_ENGINE=bridge` | Guidance, shared Python functions and plugin components |
-| Bidirectional Lite | `STEWARD_EGO_ENGINE=universal_lite` and `RSI_LITE_BIDIRECTIONAL=1`, with legacy skills off | Evolver first checks whether removing or narrowing a behavior would help. Set `RSI_NATIVE_CORE=1` to include native estimation, planning and execution rules. |
-| Lite research | Add `RSI_NATIVE_CORE=1` and `RSI_RESEARCH=1` to the bidirectional Lite settings | Evolver can replay public RGB-D recordings, run diagnostics, edit permitted Steward source files and revise a returned draft in the same round. |
+| Bidirectional (`lite`) | `STEWARD_EGO_ENGINE=universal` and `RSI_LITE_BIDIRECTIONAL=1` | Evolver first checks whether removing or narrowing a behavior would help. Set `RSI_NATIVE_CORE=1` to include native estimation, planning and execution rules. |
+| Research (`research`) | Add `RSI_NATIVE_CORE=1` and `RSI_RESEARCH=1` to the `lite` settings | Evolver can replay public RGB-D recordings, run diagnostics, edit permitted Steward source files and revise a returned draft in the same round. |
 
-Follow the [RSI setup and promotion guide](RSI.md) for worker and SSH configuration. For Lite, apply the settings above before staging the workers. See the [research guide in Chinese](RESEARCH.md) for isolation, checkpoints and recovery. Once both workers are ready, run `python -B campaign96.py` from this directory on the controller. To rehearse on recorded public evidence without scheduling episodes or promoting a candidate, use [the offline lab](offline_lab.py).
+Follow the [RSI setup and promotion guide](RSI.md) for worker and SSH configuration. For Universal, apply the settings above before staging the workers. See the [research guide in Chinese](RESEARCH.md) for isolation, checkpoints and recovery. Once both workers are ready, run `python -B campaign96.py` from this directory on the controller. To rehearse on recorded public evidence without scheduling episodes or promoting a candidate, use [the offline lab](offline_lab.py).
 
 ## Review results
 
 * In `runs/<tag>/result.json`, `official_success` comes from the independent port. The `success` field also requires valid run evidence, a successful SAM Python cell and recorded calls to `on_estimate`, `on_plan` and `on_motion`. A clean process exit alone cannot establish success. Custom NPU rendering results do not qualify for official leaderboards.
-* [Online programs](../../src/steward/ego/perception_python.py) can process only the data provided to the sandbox. [Callbacks](../../src/steward/ego/plus_bench_hooks.py) participate in estimation, planning and motion. Bridge and Lite revoke previous waypoints and receipts before reusing source, even if the new run fails or returns no waypoints.
-* Bridge and Lite share the [motion implementation](../../src/steward/ego/lite_port_motion.py). The `sources` entry in `policy.json` records its SHA-256 digest.
+* [Online programs](../../src/steward/ego/perception_python.py) can process only the data provided to the sandbox. [Callbacks](../../src/steward/ego/plus_bench_hooks.py) participate in estimation, planning and motion. Bridge and Universal revoke previous waypoints and receipts before reusing source, even if the new run fails or returns no waypoints.
+* Bridge and Universal share the [motion implementation](../../src/steward/ego/lite_port_motion.py). The `sources` entry in `policy.json` records its SHA-256 digest.
 
 ## Offline checks
 

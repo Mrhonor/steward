@@ -22,7 +22,7 @@ import uuid
 from research_evidence import collect_public, materialize
 from research_workspace import Workspace, _check, _text, patch_sha256
 
-# Imports needed by the real Universal Lite runtime, plus public robot FK profiles.
+# Imports needed by the real Universal runtime, plus public robot FK profiles.
 _SUPPORT = (
     "src/steward/__init__.py",
     "src/steward/net.py",
@@ -42,7 +42,7 @@ import base64, io, os, pathlib, runpy, sys
 from PIL import Image
 os.environ.clear()
 os.environ.update(HOME='/tmp', OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1',
-                  STEWARD_SOURCE='/work', STEWARD_EGO_ENGINE='universal_lite')
+                  STEWARD_SOURCE='/work', STEWARD_EGO_ENGINE='universal')
 sys.path[:0] = ['/work/src', '/work/experiments/agentic', '/work']
 try:
     runpy.run_path('/work/diagnostic.py', run_name='__main__')

@@ -24,8 +24,21 @@ class EvolutionTest(unittest.TestCase):
             code, out = self.invoke("evolve", "--worker-env", "--profile", "bridge")
         self.assertEqual(code, 0)
         self.assertIn("export RSI_NATIVE_CORE=0\n", out)
-        self.assertIn("export STEWARD_LITE_LEGACY_SKILLS=0\n", out)
+        self.assertIn("export STEWARD_EGO_ENGINE=bridge\n", out)
         self.assertNotIn("private", out)
+
+    def test_universal_profiles_have_distinct_policy_access_and_historical_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for profile in ("lite", "research"):
+                env = evolution.worker_settings(profile, 3, "off")
+                self.assertEqual(env["STEWARD_EGO_ENGINE"], "universal")
+                self.assertEqual(env["RSI_LITE_BIDIRECTIONAL"], "1")
+                self.assertEqual(env["RSI_NATIVE_CORE"], "1" if profile == "research" else "0")
+                for engine in ("universal", "universal_lite"):
+                    protocol = dict(engine=engine, research=env["RSI_RESEARCH"] == "1")
+                    (root / "protocol.json").write_text(json.dumps(protocol))
+                    self.assertEqual(evolution.report(root)["profile"], profile)
 
     def test_native_requires_research_and_explicit_budget(self):
         for args in (("--profile", "lite", "--backend", "native"), ("--rounds", "100"), ("--rounds", "0")):
@@ -41,6 +54,7 @@ class EvolutionTest(unittest.TestCase):
         self.assertEqual(status, 12)
         env = run.call_args.kwargs["env"]
         self.assertFalse({"RSI_REV", "RSI_CASE", "RSI_BASELINE"}.intersection(env))
+        self.assertEqual(env["STEWARD_EGO_ENGINE"], "universal")
         self.assertEqual(env["RSI_NATIVE_CORE"], "1")
         self.assertEqual(env["RSI_CONTROL_VOTES"], "3")
         self.assertIn("--dry-run", run.call_args.args[0])

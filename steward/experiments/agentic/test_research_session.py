@@ -107,11 +107,10 @@ class TestResearchSession(unittest.TestCase):
         self.enterContext(
             patch.dict(
                 os.environ,
-                STEWARD_EGO_ENGINE="universal_lite",
+                STEWARD_EGO_ENGINE="universal",
                 RSI_RESEARCH="1",
                 RSI_NATIVE_CORE="1",
                 RSI_LITE_BIDIRECTIONAL="1",
-                STEWARD_LITE_LEGACY_SKILLS="0",
                 RSI_RESEARCH_PROBES="0",
                 RSI_RESEARCH_INSPECT="4",
                 RSI_RESEARCH_TURNS="6",

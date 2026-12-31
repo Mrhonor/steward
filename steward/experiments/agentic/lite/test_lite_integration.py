@@ -1,5 +1,4 @@
 """Offline integration checks. The only robot port in these tests is a fake."""
-import os
 import tempfile
 import threading
 import unittest
@@ -11,7 +10,7 @@ from unittest.mock import patch
 from steward.ego import lite_motion
 from steward.ego import server
 from steward.ego.lite_port_motion import Rig
-from steward.ego.universal_lite import UniversalLiteRuntime
+from steward.ego.universal import UniversalEgoRuntime
 from steward.net import HttpError
 
 
@@ -43,14 +42,13 @@ class FakePort:
 
 
 class TestLiteIntegration(unittest.TestCase):
-    def runtime(self, body="libero-mounted-panda", *, legacy=False):
+    def runtime(self, body="libero-mounted-panda"):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         patcher = patch.object(lite_motion, "call", return_value={})
         patcher.start()
         self.addCleanup(patcher.stop)
-        with patch.dict(os.environ, {"STEWARD_LITE_LEGACY_SKILLS": "1" if legacy else "0"}):
-            rt = UniversalLiteRuntime(FakePort(body), body=body, out_dir=Path(folder.name))
+        rt = UniversalEgoRuntime(FakePort(body), body=body, out_dir=Path(folder.name))
         self.addCleanup(rt.stop)
         rt._read_proprio()
         self.events = []
@@ -83,50 +81,41 @@ class TestLiteIntegration(unittest.TestCase):
         self.assertEqual(rt.link.commands, [])
 
     def test_program_requests_stay_out_of_world_replay(self):
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy):
-                rt = self.runtime(legacy=legacy)
-                with patch.object(server, "JsonServer", side_effect=lambda handlers, **kw: handlers):
-                    routes = server.ego_api(rt)
-                with (patch.object(rt, "apply") as record,
-                      patch.object(rt.cells, "run", return_value={"ok": True})):
-                    self.assertTrue(routes["POST", "/ego/perception/python"]({}, {"source": "result = {}"})["ok"])
-                    self.assertIn("api", routes["POST", "/ego/estimator/plugin"]({}, {"action": "inspect"}))
-                    record.assert_not_called()
+        rt = self.runtime()
+        with patch.object(server, "JsonServer", side_effect=lambda handlers, **kw: handlers):
+            routes = server.ego_api(rt)
+        with (patch.object(rt, "apply") as record,
+              patch.object(rt.cells, "run", return_value={"ok": True})):
+            self.assertTrue(routes["POST", "/ego/perception/python"]({}, {"source": "result = {}"})["ok"])
+            self.assertIn("api", routes["POST", "/ego/estimator/plugin"]({}, {"action": "inspect"}))
+            record.assert_not_called()
 
-    def test_explicit_only(self):
+    def test_native_and_explicit_routes_share_an_instance(self):
+        from research_proxy import _ROUTES
+
         rt = self.runtime("robocasa-panda-omron")
         with patch.object(server, "JsonServer", side_effect=lambda handlers, **kw: handlers):
             routes = server.ego_api(rt, robot_identity=rt.link.identity())
         ident = routes["GET", "/ego/identity"]({}, {})
-        self.assertEqual(ident["skills"], ["move_arms"])
+        self.assertTrue({"move_arms", "pick", "navigate"} <= set(ident["skills"]))
         prefix = "/instance/" + ident["instance"]
-        for path in ("/ego/observe", "/ego/explore", "/ego/query", "/ego/match-face", "/clock/sleep"):
-            for method in ("GET", "POST"):
-                self.assertNotIn((method, path), routes)
-                self.assertNotIn((method, prefix + path), routes)
-        rt.receipts["old"] = {"id": "old", "skill": "navigate", "feasible": True}
-        for func, args in ((rt.predict, ("pick", {})), (rt.run, ("old",)), (rt.receipt, ("old",)),
-                           (rt.observe, ()), (rt.explore, ()), (rt.job, ("old",)), (rt.wait, ("old",)),
-                           (rt.binding.predict, ("pick", {})), (rt.binding.run, ("old",))):
-            with self.assertRaisesRegex(ValueError, "disabled"):
-                func(*args)
-        for path, args in (("/ego/predict", {"skill": "navigate"}), ("/skill/run", {"receipt": "old"})):
-            with self.assertRaises(HttpError) as caught:
-                routes["POST", prefix + path]({}, args)
-            self.assertEqual(caught.exception.status, 409)
-        rec = routes["POST", "/ego/predict"]({}, dict(skill="move_arms", params=dict(waypoints=[dict(gripper="open")])))
-        job = routes["POST", "/skill/run"]({}, dict(receipt=rec["id"]))
-        self.assertEqual(rt.wait(job["id"], 3)["state"], "stopped")
-        self.assertEqual(rt.link.commands, [])
-        rt._ego_api_url = "http://localhost"
-        self.assertNotIn("atomicApi", rt.summary())
-        self.assertNotIn("navigate", rt.summary()["motionAPI"].lower())
-        self.assertNotIn("native geometric plan", rt.hooks.manage({"action": "inspect"})["api"])
+        for method, path in (("POST", "/ego/observe"), ("POST", "/ego/explore"),
+                             ("GET", "/ego/query"), ("POST", "/ego/move-tcp-delta"),
+                             ("POST", "/ego/gripper"), ("POST", "/ego/base-delta")):
+            self.assertIn((method, path), routes)
+            self.assertIn((method, prefix + path), routes)
+        for method, paths in _ROUTES["ego"].items():
+            for path in paths - {"/ego/perception/locate"}:
+                self.assertIn((method, path), routes)
+        control = rt.control()
+        self.assertEqual(control["engine"], "universal")
+        for name in ("perceptionPython", "runtimePlugins", "explicitWaypoints"):
+            self.assertIs(control[name], True)
+        self.assertIn("motionAPI", rt.summary())
 
     def test_inspect_help(self):
-        rt = self.runtime(legacy=True)
-        inspect = rt.plus_routes()["POST", "/ego/estimator/plugin"]
+        rt = self.runtime()
+        inspect = rt.program_routes()["POST", "/ego/estimator/plugin"]
         api = inspect({}, {"action": "inspect"})["api"]
         self.assertIn("Native manipulation cannot drive the base.", api)
         self.assertIn("ego_base_delta", api)
@@ -136,7 +125,7 @@ class TestLiteIntegration(unittest.TestCase):
             self.assertIn(callback, api)
 
     def test_http_native_and_lite_ids(self):
-        rt = self.runtime("robocasa-panda-omron", legacy=True)
+        rt = self.runtime("robocasa-panda-omron")
         with patch.object(server, "JsonServer", side_effect=lambda handlers, **kw: handlers):
             routes = server.ego_api(rt)
         def post(path, **body):
@@ -167,7 +156,7 @@ class TestLiteIntegration(unittest.TestCase):
         self.assertEqual(rt.link.commands, [])
 
     def test_implicit_base_motion_returns_to_agent(self):
-        rt = self.runtime("robocasa-panda-omron", legacy=True)
+        rt = self.runtime("robocasa-panda-omron")
         self.pause = False
         with patch.object(rt, "_execute_explore", side_effect=lambda job: rt._send_cmd({"base":[0.,0.,.2]})):
             job = rt.wait(rt.explore()["id"], 3)
@@ -268,7 +257,7 @@ class TestLiteIntegration(unittest.TestCase):
         self.assertEqual(rt.link.commands, [])
 
     def test_native_pick(self):
-        rt = self.runtime(legacy=True)
+        rt = self.runtime()
         rows = [dict(key="part", label="object", center_m=[.5,0.,.08], size_m=[.05,.05,.10])]
         rt.corrections.commit(rows, "obs_1", .5, dict(stamp=.5, camera=rt._primary_camera))
         tid = rt.corrections.snapshot()[0]["id"]

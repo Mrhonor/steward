@@ -21,7 +21,7 @@ if str(ROOT / "src") not in sys.path:
 if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
-from steward.ego.universal_runtime import UniversalEgoRuntime, _TrackedObject
+from steward.ego.universal_runtime import NativeEgoRuntime, _TrackedObject
 from steward.ego.vlm_grounder import (
     SomBox,
     VlmBoxAnnotation,
@@ -35,6 +35,7 @@ from steward.ego.vlm_grounder import (
 from steward.net import call
 from test_universal_runtime import (
     _MockRobotPort,
+    _start_native_ego,
     _MockSam3Server,
     _make_test_segmenter,
 )
@@ -243,8 +244,7 @@ def test_universal_ego_vlm_grounding_end_to_end_and_manual_annotate_preserved(mo
             sam_url,
             extra_vocab={"teddy bear": "teddy_bear", "can": "can", "box": "box"},
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_vlm", segmenter=seg, body="libero-mounted-panda")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_vlm", segmenter=seg, body="libero-mounted-panda")
         try:
             assert len(vlm.requests) == 1
             summary = call("GET", f"{api.url}/ego/summary")
@@ -328,8 +328,7 @@ def test_furniture_avoidance_and_pick_place_postconditions(monkeypatch, tmp_path
             sam_url,
             extra_vocab={"table": "table", "bowl": "bowl", "plate": "plate"},
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_a3_pp", segmenter=seg, body="steward-bot")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_a3_pp", segmenter=seg, body="steward-bot")
         try:
             summary = call("GET", f"{api.url}/ego/summary")["objects"]
             bowl_id = next(o["id"] for o in summary if o["category"] == "bowl")
@@ -433,8 +432,7 @@ def test_open_close_press_postconditions_and_close_grasp_fallback(monkeypatch, t
             sam_url,
             extra_vocab={"drawer": "drawer", "button": "button"},
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_a3_ocp", segmenter=seg, body="steward-bot")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_a3_ocp", segmenter=seg, body="steward-bot")
         try:
             summary = call("GET", f"{api.url}/ego/summary")["objects"]
             drawer_id = next(o["id"] for o in summary if o["category"] == "drawer")
@@ -527,8 +525,7 @@ def test_base_detour_around_table_and_pressable_pick_redirect(monkeypatch, tmp_p
             sam_url,
             extra_vocab={"table": "table", "bowl": "bowl", "plate": "plate", "start button": "start_button"},
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_detour", segmenter=seg, body="steward-bot")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_detour", segmenter=seg, body="steward-bot")
         try:
             # Verify full furniture OBB corner detour even when RGB-D only saw tabletop surface (bottom_z ~ 0.70)
             tbl = next(o for o in runtime.objects.values() if o.category == "table")
@@ -630,8 +627,7 @@ def test_vlm_missing_prompt_generic_fallback_and_pressable_note(monkeypatch, tmp
             sam_url,
             extra_vocab={"giftbox": "giftbox", "start button": "start_button", "ironman": "ironman"},
         )
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_fallback", segmenter=seg, body="libero-mounted-panda")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_fallback", segmenter=seg, body="libero-mounted-panda")
         try:
             summary = call("GET", f"{api.url}/ego/summary")["objects"]
             by_cat = {o["category"]: o for o in summary}
@@ -700,8 +696,7 @@ def test_vlm_multibatch_secondary_camera_and_cabinet_shelf_promotion(monkeypatch
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", vlm_url)
     try:
         seg = _make_test_segmenter(sam_url, extra_vocab={"cabinet": "cabinet", "counter": "counter", "drawer": "drawer"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_multi_vlm", segmenter=seg, body="robocasa-panda-omron")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_multi_vlm", segmenter=seg, body="robocasa-panda-omron")
         try:
             vlm.requests.clear()
             runtime.objects.clear()
@@ -884,7 +879,7 @@ def test_relative_size_ranks_and_drawer_normal_and_compact_relations(tmp_path):
         def proprioception(self):
             return {"stamp": 0.0, "odometry": {"x": -0.30, "y": 0.10, "yaw": 0.0}, "joints": {}, "gripper": {"state": "open", "holding": False}}
 
-    rt = UniversalEgoRuntime(_DummyLink(), body="steward-bot", out_dir=tmp_path / "r1_checks")
+    rt = NativeEgoRuntime(_DummyLink(), body="steward-bot", out_dir=tmp_path / "r1_checks")
     rt.odometry = {"x": -0.30, "y": 0.10, "yaw": 0.0}
     rt.objects["e:1"] = _TrackedObject(
         id="e:1", category="table", categories={"table": 0.9}, prompts=["table"],
@@ -981,8 +976,7 @@ def test_abstract_destination_marker_promotion_and_physical_overwrite_guard(monk
     sam_url = sam.start()
     try:
         seg = _make_test_segmenter(sam_url, extra_vocab={"red cylinder": "red_cylinder", "circle": "circle"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(robot_url, 0, tmp_path / "ego_abs", segmenter=seg, body="metaworld-sawyer")
+        runtime, api = _start_native_ego(robot_url, 0, tmp_path / "ego_abs", segmenter=seg, body="metaworld-sawyer")
         try:
             runtime.objects.clear()
             runtime.stamp = 0.5
@@ -1111,8 +1105,7 @@ def test_vlm_physical_consistency_robot_eviction_and_sliver_dedup(monkeypatch, t
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", v_url)
     try:
         seg = _make_test_segmenter(s_url, extra_vocab={"car wheel": "car_wheel", "can": "can", "basket": "basket"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(r_url, 0, tmp_path / "ego_evict", segmenter=seg, body="libero-mounted-panda")
+        runtime, api = _start_native_ego(r_url, 0, tmp_path / "ego_evict", segmenter=seg, body="libero-mounted-panda")
         try:
             # Verify sliver merge + duplicate suppression in _fuse_frame_instances
             can_rec = {
@@ -1257,8 +1250,7 @@ def test_r2_vlm_structural_guards_dual_image_subfragment_and_height_preserve(mon
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", v_url)
     try:
         seg = _make_test_segmenter(s_url, extra_vocab={"bottle": "bottle", "soup can": "soup_can"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(r_url, 0, tmp_path / "ego_r2_subfrag", segmenter=seg, body="libero-mounted-panda")
+        runtime, api = _start_native_ego(r_url, 0, tmp_path / "ego_r2_subfrag", segmenter=seg, body="libero-mounted-panda")
         try:
             body_pts = np.array(
                 [[0.704 + dx, -0.198 + dy, z]
@@ -1768,8 +1760,7 @@ def test_r3_lowres_retry_drawer_bounds_narrow_can_base_guard_and_top_cap(monkeyp
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", v_url)
     try:
         seg = _make_test_segmenter(s_url, extra_vocab={"can": "can", "carton": "carton", "orange juice": "orange_juice"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(r_url, 0, tmp_path / "ego_r3", segmenter=seg, body="libero-mounted-panda")
+        runtime, api = _start_native_ego(r_url, 0, tmp_path / "ego_r3", segmenter=seg, body="libero-mounted-panda")
         try:
             can_pts = np.array(
                 [[0.485 + dx, -0.228 + dy, z]
@@ -1898,8 +1889,7 @@ def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", v_url)
     try:
         seg = _make_test_segmenter(s_url, extra_vocab={"apple": "apple", "mug": "mug"})
-        from steward.cli import _start_ego
-        runtime, api = _start_ego(r_url, 0, tmp_path / "ego_wrist_fb", segmenter=seg, body="maniskill3-fetch")
+        runtime, api = _start_native_ego(r_url, 0, tmp_path / "ego_wrist_fb", segmenter=seg, body="maniskill3-fetch")
         try:
             rgb_h = np.full((256, 256, 3), 120, dtype=np.uint8)
             rgb_w = np.full((256, 256, 3), 160, dtype=np.uint8)

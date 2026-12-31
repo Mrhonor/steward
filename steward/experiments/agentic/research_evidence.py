@@ -1359,7 +1359,7 @@ def _motion_routes(d, report, calls):
     Join jobs by single-use receipt only. Never treat a sampled action as a job or
     classify an internal atomic waypoint as an explicit move_arms request.
     """
-    if (report.get("engine") != "universal_lite" or integer(report.get("tools")) != len(calls)
+    if (report.get("engine") not in ("universal", "universal_lite") or integer(report.get("tools")) != len(calls)
             or integer(report.get("jobs")) is None):
         return None
     notes, ledger, used, jobs = [], {}, set(), set()

@@ -2,7 +2,7 @@
 
 统一入口、公开程序回放和计分见 [Universal RSI](../../rsi/README.zh.md)。以下为研究模式的 worker 和 Evolver 详细配置。
 
-这条路径由 `RSI_RESEARCH=1` 开启。使用 [roles96.py](roles96.py) 原来的三角色控制器、[campaign96.py](campaign96.py) 的选题、复测和留出终审，底层为瘦身 Universal Lite。默认关闭，旧 Bridge 和原生规则模式仍可运行。
+这条路径由 `RSI_RESEARCH=1` 开启。使用 [roles96.py](roles96.py) 原来的三角色控制器、[campaign96.py](campaign96.py) 的选题、复测和留出终审，底层为Universal。默认关闭，旧 Bridge 和原生规则模式仍可运行。
 
 ## 原生 Codex 研发模式
 
@@ -88,7 +88,7 @@ Verifier 以独立会话比较每项的可复现净新增成功潜力、决策�
 
 ## 一轮是如何进行的
 
-1. **Explorer** 每局用新的 DeepSeek 会话跑任务。保留 RGB-D、在线 Python、SAM、三插件、显式路点和原子动作，按部署情况使用 `ego_locate`。独立端口给出任务分数。
+1. **Explorer** 每局用新的 DeepSeek 会话跑任务。保留 RGB-D、在线 Python、SAM、三个回调、原生技能、显式路点和原子动作，按部署情况使用 `ego_locate`。独立端口给出任务分数。
 2. **Evolver 调查与选题**。先读真实实现和公开训练记录，查找任务信息在哪一层丢失、默认值是否多余、下层是否已有上层用不到的能力。可以搜索、跳转、取帧、画图、写脚本、运行 Python 和复查异常。模型通过 [research_session.py](research_session.py) 请求动作，控制器执行并把结果送回模型。持久会话模式下调查与选题共用 Evolver 上下文。启用选题评审后，独立 Verifier 会先比较研究问题。
 3. **先做减法审查**。初稿和退回改稿都要分别考虑删除、简化、收窄触发条件、保留和必要的新增。写出被移除的保护、可替代的证据、反例、恢复办法和可证伪预测。审查完成前只能写临时文件。没有证据时可以保留父版。
 4. **Evolver 开发**。可跨多个机器人端文件解决一个问题。用同一脚本、同一批公开帧对照父版和修改版。提交源码前必须至少有一次对当前版本通过的离线执行。程序正常退出仅表示诊断跑通，Verifier 还要判断用例是否实际覆盖修改、断言是否有效。修改后原诊断不再作为新版本的证据。
@@ -97,7 +97,7 @@ Verifier 以独立会话比较每项的可复现净新增成功潜力、决策�
 
 ## 正确性修复
 
-新建的 Lite 研究批次在 `protocol.json` 中同时登记 `transfer-v4` 和 `correctness = invariant-v1`。旧批次保留原规则。上文的净增标准用于性能晋升。对于夹爪开合轴、单位、坐标系或接口实现等可直接核实的错误，[正确性审核](correctness96.py)允许在复测没有净增时晋升。
+新建的 Universal 研究批次在 `protocol.json` 中同时登记 `transfer-v4` 和 `correctness = invariant-v1`。旧批次保留原规则。上文的净增标准用于性能晋升。对于夹爪开合轴、单位、坐标系或接口实现等可直接核实的错误，[正确性审核](correctness96.py)允许在复测没有净增时晋升。
 
 1. Evolver 相对冻结基线单独提交修复。清理不相关的父版改动，保持基础提示、策略指引、辅助函数、保护与核心规则不变。若同时要求 Explorer 改变抓取策略，先拆稿。
 2. 派单前由 Verifier 独立编写检验程序，给出参照、容差和不应受影响的对照。以夹爪为例，可以从两指的位移差推导开合轴，检验输出方向与该轴是否平行，同时检查另一种夹爪的结果。方向轴的正负等价。
@@ -107,6 +107,8 @@ Verifier 以独立会话比较每项的可复现净新增成功潜力、决策�
 控制器可以检查数值、版本和重复性。参照是否独立、测试是否执行了真正出错的功能、对照是否合理，都需要 Verifier 审查源码与结果。按版本直接输出预设答案的测试应当驳回。
 
 `rNN-repair.json` 记录冻结版本和程序，四份 `repair-run` 回执与 `repair-certificate` 保留实际测量。两次评审分别绑定输入、任务记录和输出摘要。断点续跑和公开复盘都检查绑定关系。晋升后 `approved.json` 的 `promotion_route` 区分 `correctness` 和 `performance`，成功率及复测净增按原判分保留。
+
+研究工作区包含 `rsi_carry.py`、`rsi_jaw.py`、`rsi_plane.py`、`rsi_selection.py`、`rsi_slide.py` 和 `rsi_workspace.py`。这些模块随源码一同计算摘要。七个几何和可视化函数由只读的 [geometry_helpers.py](hooks/geometry_helpers.py) 提供。
 
 ## 执行策略如何演化
 
@@ -127,9 +129,9 @@ Evolver 可单独修改 [lite_execution_policy.py](../../src/steward/ego/lite_ex
 
 公开动作表通过 `tcp_targets` 给出双臂明确请求的目标。新日志直接取自动作记录。旧 Lite 日志只有在作业和预测回执一一对应、序号在实际发送范围内、指令与回执完全相同时才关联原始路点，标记为 `matched_receipt`。不能恢复的轨迹引用保持未知。TCP 跟踪误差不能用于判断物体是否在夹爪内或达到了任务姿态。
 
-为检验反馈，可在开发副本将 `report` 的返回表达式改为 `distance_mm > 30 or angle_deg > 15`。这是待验证的示例阈值。默认策略保持原行为。将原规则和候选作用于相同实测输入，`[evaluated]` 只计求值次数，普通命中计实际决定变化。函数调用、反馈送达、Agent 随后改变决策、独立判分是四项不同的证据。
+为检验反馈，可在开发副本将 `report` 的返回表达式改为 `distance_mm > 30 or angle_deg > 15`。这是待验证的示例阈值。默认反馈阈值是底盘偏差超过 50 毫米，或末端偏差超过 20 毫米。将原规则和候选作用于相同实测输入，`[evaluated]` 只计求值次数，普通命中计实际决定变化。函数调用、反馈送达、Agent 随后改变决策、独立判分是四项不同的证据。
 
-Lite 根据实际运动链检查计算末端位姿所需的物理编码器和里程计。缺失或非法读数不能当零参与计算。完整指定末端位姿或底盘位置后，测量无效将中止后续指令。仅有夹爪、原始关节或只给位置的双臂逆解不强制构造姿态偏差。上述测量和停止逻辑由执行核心负责。
+Universal 根据实际运动链检查计算末端位姿所需的物理编码器和里程计。缺失或非法读数不能当零参与计算。完整指定末端位姿或底盘位置后，测量无效将中止后续指令。仅有夹爪、原始关节或只给位置的双臂逆解不强制构造姿态偏差。上述测量和停止逻辑由执行核心负责。
 
 ## 逐轮复盘
 
@@ -180,7 +182,7 @@ Verifier 的 `revise` 会把具体意见交回 Evolver，继续用原始样本�
 ## 权限和执行证据
 
 - [research_workspace.py](research_workspace.py) 投影公开机器人源码、工具接口和配置。可以修改允许的感知、状态、规划和执行模块，或新增同级 Python 模块。身份、停止、回执、关键控制方法和控制器受保护。Evolver 可将源码与配套的 Explorer 指引放在同一稿中。原生三函数、helpers、guards 和会改变状态输出的 recent 开关仍与机器人源码分开修改。
-- 可以直接用 `edit` 或 `write` 编辑 `experiments/agentic/lite/prompt.txt` 的基础正文，也可以用 `policy(path="guidance", text=...)` 修改附加说明。两种改动都可独立提交，或和同一机制的源码一起提交。基础正文为非空 UTF-8 文本，最大 16 KiB。修改保存在候选的 `robot.json`，原工作树下的文件保持不变。继承了 `@omit=inspect` 时，如果删掉了该短语，应同步清除相应的省略指令。任务原文、时间和判分、运动前的在线 Python 与 SAM 要求、三个插件检查均由宿主保留。
+- 可以直接用 `edit` 或 `write` 编辑 `experiments/agentic/universal/prompt.txt` 的基础正文，也可以用 `policy(path="guidance", text=...)` 修改附加说明。两种改动都可独立提交，或和同一机制的源码一起提交。基础正文为非空 UTF-8 文本，最大 16 KiB。修改保存在候选的 `robot.json`，原工作树下的文件保持不变。继承了 `@omit=inspect` 时，如果删掉了该短语，应同步清除相应的省略指令。任务原文、时间和判分、运动前的在线 Python 与 SAM 要求、三个插件检查均由宿主保留。
 - `explorer_instructions` 按实际启动代码组合候选正文和附加说明，用占位符代替独立端口的题面。Evolver 和 Verifier 同时核对本轮父稿与冻结版差异。先考虑删减已有说明，再决定是否需要新增内容。说明应指出何时检查、可观察量以及应改变的下一步操作。CPU 同输入诊断能核对程序输出，无法验证模型采纳了指引。没有分别测试源码和文字时，收益只归于组合。
 - 启动时将传给 DSH 的完整文本写入 `task.txt`。结束时对比启动记录、策略版本和实际文本，分别归档 `templateSha256` 与 `promptSha256`。在 transfer-v4 中，若同时修改代码和提示词，按完整策略计分。首测和复测必须收到同一份修改后的提示，模板和完整文本均须与基线不同。提示可能让机器人改变路线，因此即使没有调用新增代码，复现的新增成功和退步也对称计入。缺少送达依据时两者均计零。代码运行记录保留用于诊断，无法据此单独归因。仅改代码时仍须核实代码接触记录。旧版 transfer-v3 的联合改动沿用两项核验。
 - DSH、计分器、调度器及容器宿主代码不可改。需要改变 Explorer 工具入参时，用 [research_tool_schema.py](research_tool_schema.py) 允许的声明式 `config/ego_research_tools.json` 增加最多四个可选字段，并在候选的机器人端处理。允许有界字符串、数字和布尔值。既有参数不能覆盖。DSH 进程不加载模型编写的 JavaScript。
@@ -211,7 +213,7 @@ Verifier 的 `revise` 会把具体意见交回 Evolver，继续用原始样本�
 先按 [RSI.md](RSI.md) 准备新的控制器状态目录和两个独立 worker 目录。可以在一台 Linux 服务器使用两个逻辑角色。三端使用同一份源码，包含工具包 TypeScript 源码和 `experiments/agentic`。按 [TOOLS.md](TOOLS.md) 编译并注入本版 DSH。在两类 worker 的受信任 `agentic.local.sh` 和控制器中设置以下环境，旧技能开关保持关闭。
 
 ```bash
-export STEWARD_EGO_ENGINE=universal_lite
+export STEWARD_EGO_ENGINE=universal
 export RSI_LITE_BIDIRECTIONAL=1
 export RSI_NATIVE_CORE=1
 export RSI_RESEARCH=1
@@ -269,7 +271,7 @@ export RSI_STATE_DIR=/absolute/path/to/new-state
 
 ### 区分指令发送和执行采样
 
-Lite 的 `commands` 沿用历史口径，统计每条动作等待后留下的首条采样。作业终态和日志一致时，`sent_commands` 统计端口接收的指令，`unsampled_commands` 是已发送但没有首条采样的数量。失败作业的最后一条指令可能遇到这种情况。证据不足时使用空值。发送、采样、执行到位和独立判分需分别核实。
+显式动作的 `commands` 沿用历史口径，统计每条动作等待后留下的首条采样。作业终态和日志一致时，`sent_commands` 统计端口接收的指令，`unsampled_commands` 是已发送但没有首条采样的数量。失败作业的最后一条指令可能遇到这种情况。证据不足时使用空值。发送、采样、执行到位和独立判分需分别核实。
 
 移动底盘后，机械臂可能仍在跟踪原先的世界坐标目标。RoboCasa 微调从实测 TCP 和当前底盘朝向计算可达目标。接近 120 毫米上限时可略微缩短前向和垂直位移。若请求或换算后的目标位移超过 120 毫米、目标位置误差超过 2 毫米，或平移无法沿请求方向取得进展，发令前拒绝微调。需要先观察当前姿态，再决定是否单独调整底盘或规划显式路点。微调检查只约束目标，无法证明路径无碰撞。
 
@@ -295,4 +297,4 @@ python -B -m unittest discover -s . -p 'test*.py'
 RSI_LIVE_CPU=1 bash boot.sh -m unittest test_research_broker_live test_research_runtime test_original_replay test_research_evidence test_research_robot
 ```
 
-最后一条需要 Linux、可用的 Docker 和本地已准备好的 `steward-perception-python:1` 镜像。模拟端口只在本机提供传感器输入，真实运行修改后的 Lite、HTTP 代理、Python 单元和插件。它无法替代 NPU 仿真任务成功率实验。
+最后一条需要 Linux、可用的 Docker 和本地已准备好的 `steward-perception-python:1` 镜像。模拟端口只在本机提供传感器输入，真实运行修改后的 Universal、HTTP 代理、Python 单元和插件。它无法替代 NPU 仿真任务成功率实验。

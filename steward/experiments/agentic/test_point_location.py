@@ -23,11 +23,10 @@ sys.path[:0] = [str(TREE / "src"), str(HERE), str(HERE / "hooks")]
 import bridge
 from lite.test_lite_integration import FakePort
 from steward.ego import point_location, server
-from steward.ego.universal_lite import UniversalLiteRuntime
-from steward.ego.universal_plus import UniversalPlusRuntime
+from steward.ego.universal import UniversalEgoRuntime
 from steward.net import HttpError
 
-ENGINES = (bridge.Bridge, UniversalPlusRuntime, UniversalLiteRuntime)
+ENGINES = (bridge.Bridge, UniversalEgoRuntime)
 CONTROL = ("GET", "/ego/control")
 LOCATE = ("POST", "/ego/perception/locate")
 FRONT = "robot0_agentview_left"
@@ -148,10 +147,8 @@ class TestPointLocation(unittest.TestCase):
             with self.subTest(engine=engine.__name__), runtime(engine) as (rt, port, _, locate):
                 if engine is bridge.Bridge:
                     rt.worker = threading.current_thread()
-                elif engine is UniversalLiteRuntime:
-                    rt.lite.idle.clear()
                 else:
-                    rt.binding.atomic = True
+                    rt.lite.idle.clear()
                 with self.assertRaisesRegex((ValueError, HttpError), "running job|motion"):
                     locate({"target": "kettle"})
                 self.assertFalse(port.reads)

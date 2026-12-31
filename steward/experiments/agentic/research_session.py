@@ -31,7 +31,7 @@ Preserve the independent port, observation boundaries, protocol, safety, identit
 clock, scoring, action budgets and sandbox. Explorer retains online Python/SAM, three callbacks and
 optional read-only VLM. A change can remove, simplify, narrow, add, keep or roll back.
 LiteMotion._execute and command, stop, receipt and audit paths are fixed.
-Explorer's editable base instructions are experiments/agentic/lite/prompt.txt. The actual
+Explorer's editable base instructions are experiments/agentic/universal/prompt.txt. The actual
 operator task, host protocol and scoring stay fixed. The same proposal may revise the base
 text, guidance and the robot implementation of ONE mechanism. Check what the Explorer gets
 before its next decision. Distinguish changed instructions, executed code, delivered results,
@@ -165,7 +165,7 @@ several editable robot files for ONE mechanism. config/ego_research_tools.json i
 declaration of extra ego_run_python inputs: {"ego_run_python":{"parameters":{"example":{"type":
 "string","description":"...","maxLength":96}}}}. A matching robot-side handler is needed.
 You can add new src/steward/ego/rsi_*.py modules. Revisit your own previous actions or tests.
-Use edit or write directly on experiments/agentic/lite/prompt.txt for the base instructions
+Use edit or write directly on experiments/agentic/universal/prompt.txt for the base instructions
 (up to 16 KiB). policy(path=guidance,text=whole file) edits the appended instructions. You may
 use either or both alongside robot changes. First try removing conflicting or redundant text.
 State what decision should change, which feedback is visible, when to use it and when to abstain.

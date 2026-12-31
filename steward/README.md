@@ -190,6 +190,8 @@ Use `PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi compare --baseline-stewa
 
 ## External benchmark scenarios
 
+Ordinary agent-controlled scenes default to Universal with native skills and online Python. Set `STEWARD_EGO_ENGINE=stock` to select Stock explicitly. Before predicting or moving, complete `ego_run_python` with `sam=true` and install `on_estimate`, `on_plan` and `on_motion` together. Check `GET /ego/body` for `move_arms`. The [migration guide](../docs/upgrade-guide/v0.2.2-alpha.2/universal-ego/guide.md) covers the worker image, supported engine names and control ownership.
+
 Universal Ego gives live perception 10.5 seconds. A `perceptionStatus` of `busy` or `budgetExceeded` on `/ego/observe` or `/ego/candidates` means results may be cached or empty. During a motion, `/ego/summary`, `/ego/state` and `/skill/status` can return the last response with `snapshotBusy: true` or HTTP 503 if none is available. Retry before acting on stale data.
 
 Use `operator` and `anchors` to rank candidates by `between`, `beside`, `on` or `in`. Pass two entity IDs for `between` and one for the other relations. Send an array to `POST /ego/candidates` or comma-separated IDs to `GET /ego/query`. Check `spatialContext` for nearby objects and relative heights. If `requiresReobserve` is true, observe again before choosing a target.

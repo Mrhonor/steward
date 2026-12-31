@@ -1,4 +1,4 @@
-"""Fixed-destination HTTP relay for a --network none Lite research container.
+"""Fixed-destination HTTP relay for a --network none Universal research container.
 
 Use a private, per-trial directory. Mount host-owned sockets read-only, and a
 separate writable directory for the container's Ego listener. Each side enforces
@@ -19,7 +19,7 @@ import threading
 import time
 from urllib.parse import parse_qsl, urlencode
 
-# Public robot ports, Sam3Client, point_location and UniversalLiteRuntime.
+# Public robot ports, Sam3Client, point_location and UniversalEgoRuntime.
 # Never derive a permission set from runtime/candidate modules.
 _ROUTES = {
     "robot": {
@@ -32,14 +32,32 @@ _ROUTES = {
             "/camera/rgb",
             "/sensors/cameras",
             "/sensors/cameras/calibration",
+            "/sensors/rgb/record/status",
         },
-        "POST": {"/command", "/telemetry", "/clock/wait", "/clock/release", "/clock/renew"},
+        "POST": {
+            "/command", "/telemetry", "/clock/wait", "/clock/release", "/clock/renew",
+            "/sensors/rgb/record/start", "/sensors/rgb/record/stop",
+        },
     },
     "sam": {"POST": {"/api/segment"}},
     "point": {"POST": {"/locate"}},
     "ego": {
-        "GET": {"/ego/control", "/ego/state", "/ego/summary", "/ego/receipt", "/skill/status"},
+        "GET": {
+            "/ego/control", "/ego/state", "/ego/summary", "/ego/receipt", "/skill/status",
+            "/ego/query", "/ego/cameras/calibration", "/ego/gripper/pose", "/ego/rgb/record/status",
+        },
         "POST": {
+            "/ego/observe",
+            "/ego/cameras/capture",
+            "/ego/rgb/record/start",
+            "/ego/rgb/record/stop",
+            "/ego/explore",
+            "/ego/screw-holes",
+            "/ego/inspect",
+            "/ego/match-face",
+            "/ego/annotate",
+            "/ego/forget",
+            "/ego/candidates",
             "/ego/perception/python",
             "/ego/perception/locate",
             "/ego/estimator/plugin",
@@ -57,6 +75,9 @@ _ROUTES = {
 _QUERY = {
     "/sensors/rgbd": {"camera"},
     "/camera/rgb": {"camera", "width", "height"},
+    "/ego/query": {"category", "near", "radius"},
+    "/ego/rgb/record/status": {"recording_id"},
+    "/sensors/rgb/record/status": {"recording_id"},
     "/ego/receipt": {"id"},
     "/skill/status": {"job"},
     "/ego/summary": {"entity", "position_tolerance_mm", "size_tolerance_mm", "max_age_s"},
@@ -185,7 +206,7 @@ def _route(kind, method, raw):
     path, sep, query = raw.partition("?")
     if path not in _ROUTES[kind].get(method, ()):
         raise _Denied()
-    if not sep:
+    if not sep or (path == "/ego/query" and not query):
         return path
     if path not in _QUERY or not query:
         raise _Denied()
@@ -193,7 +214,8 @@ def _route(kind, method, raw):
     if len(dict(args)) != len(args):
         raise _Denied()
     for key, value in args:
-        if key not in _QUERY[path] or not re.fullmatch(r"[a-zA-Z0-9_:.+-]{1,128}", value):
+        pattern = r"[\w .-]{1,128}" if key == "category" else r"[a-zA-Z0-9_:.+-]{1,128}"
+        if key not in _QUERY[path] or not re.fullmatch(pattern, value):
             raise _Denied()
         if key in {"width", "height"} and not (value.isdecimal() and 0 < int(value) <= 2048):
             raise _Denied()

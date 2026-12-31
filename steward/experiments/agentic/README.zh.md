@@ -1,15 +1,15 @@
-# Bridge 与 Universal Lite 在线 Python 和三插件
+# Bridge 与 Universal 在线 Python 和三插件
 
 [English](README.md) | 中文
 
-本目录提供Bridge 与 Universal Lite 两种控制方式。它们使用同一批公开 Robot Port 的传感器、独立评分器和在线 Python 沙箱。常规 Steward 保留原来的默认引擎。实验脚本 `boot.sh` 默认选择 `bridge`。
+本目录提供 Bridge 与 Universal 两种控制方式。它们使用同一批公开 Robot Port 的传感器、独立评分器和在线 Python 沙箱。普通 Steward 场景默认使用 Universal。评测驱动与 Explorer 使用相同的原生工具配置、回调要求和实测动作指令。每局的 `driver.json` 在 `universalProtocol` 下记录成功的 SAM 观测和实际回调次数，与官方得分分开。实验脚本 `boot.sh` 默认选择 `bridge`。
 
 | 实验 | 选择方式 | 动作与感知 |
 | --- | --- | --- |
 | [Bridge](hooks/bridge.py) | `STEWARD_EGO_ENGINE=bridge` | Agent 从 RGB-D 和 SAM 3 编写估计程序，通过显式路点或本轮的 `program_id` 规划。使用独立的 HTTP Bridge。 |
-| [Universal Lite](../../src/steward/ego/universal_lite.py) | `STEWARD_EGO_ENGINE=universal_lite` | 保留原生感知，默认仅用显式路点、末端微调、夹爪和底盘控制。设置 `STEWARD_LITE_LEGACY_SKILLS=1` 可恢复旧版技能和提示。 |
+| [Universal](../../src/steward/ego/universal.py) | `STEWARD_EGO_ENGINE=universal` | 保留原生感知和技能，已适配机体同时支持显式路点、末端微调、夹爪和底盘控制。首次运动前须用 SAM 运行感知 Python 并安装三个回调。 |
 
-使用同步双臂端口时，Bridge 和 Lite 每个路点只发送一条命令，请省略 `ticks`。端口自行推进仿真，Lite 跳过 RSI 计时规则，两种引擎都不会额外请求推进时钟。
+使用同步双臂端口时，Bridge 和 Universal 每个路点只发送一条命令，请省略 `ticks`。端口自行推进仿真，Universal 跳过 RSI 计时规则，两种引擎都不会额外请求推进时钟。
 
 ## 运行一个验证任务
 
@@ -24,7 +24,7 @@ bash boot.sh port96.py check
 bash sam/serve.sh start 0
 bash sam/serve.sh probe 0
 STEWARD_EGO_ENGINE=bridge bash boot.sh trial.py libero 1 0 37220 bridge-lb1
-STEWARD_EGO_ENGINE=universal_lite bash boot.sh trial.py libero 1 0 37220 lite-lb1
+STEWARD_EGO_ENGINE=universal bash boot.sh trial.py libero 1 0 37220 universal-lb1
 bash sam/serve.sh stop 0
 ```
 
@@ -41,16 +41,16 @@ Explorer 执行任务并在线编写 Python。Evolver 分析失败原因，提�
 | 模式 | 控制器和两个工作进程的配置 | Evolver 可修改的内容 |
 | --- | --- | --- |
 | Bridge | `STEWARD_EGO_ENGINE=bridge` | 任务指导、共享 Python 函数和插件组件 |
-| 双向演化 Lite | 设置 `STEWARD_EGO_ENGINE=universal_lite` 和 `RSI_LITE_BIDIRECTIONAL=1`，关闭旧版技能 | Evolver 先检查能否删去某种行为或缩小其适用范围。设置 `RSI_NATIVE_CORE=1` 可纳入原生估计、规划和执行规则。 |
-| Lite 研究 | 在双向演化 Lite 的基础上开启 `RSI_NATIVE_CORE=1` 和 `RSI_RESEARCH=1` | Evolver 可重放公开 RGB-D 记录、运行诊断、修改允许编辑的 Steward 源码，并在同一轮继续修改退回的草稿。 |
+| 双向演化（`lite`） | 设置 `STEWARD_EGO_ENGINE=universal` 和 `RSI_LITE_BIDIRECTIONAL=1` | Evolver 先检查能否删去某种行为或缩小其适用范围。设置 `RSI_NATIVE_CORE=1` 可纳入原生估计、规划和执行规则。 |
+| 研究（`research`） | 在 `lite` 配置的基础上开启 `RSI_NATIVE_CORE=1` 和 `RSI_RESEARCH=1` | Evolver 可重放公开 RGB-D 记录、运行诊断、修改允许编辑的 Steward 源码，并在同一轮继续修改退回的草稿。 |
 
-按 [RSI 部署与晋升说明](RSI.md) 配置工作进程和 SSH。使用 Lite 时先应用上表设置，再初始化工作进程。隔离、断点和恢复方法见 [研究模式说明](RESEARCH.md)。两个工作进程就绪后，在控制器的本目录运行 `python -B campaign96.py`。要使用公开历史记录演练，可运行 [离线研究入口](offline_lab.py)，不会派发新任务或晋升候选。
+按 [RSI 部署与晋升说明](RSI.md) 配置工作进程和 SSH。使用 Universal 时先应用上表设置，再初始化工作进程。隔离、断点和恢复方法见 [研究模式说明](RESEARCH.md)。两个工作进程就绪后，在控制器的本目录运行 `python -B campaign96.py`。要使用公开历史记录演练，可运行 [离线研究入口](offline_lab.py)，不会派发新任务或晋升候选。
 
 ## 验收与复核
 
 * 每局结果见 `runs/<tag>/result.json`。`official_success` 来自独立仿真端口。`success` 还要求存在有效运行证据、一次成功的带 SAM 的 Python 调用，以及 `on_estimate`、`on_plan` 和 `on_motion` 的调用记录。进程正常退出并不代表任务成功。使用自定义 NPU 渲染的实验不作为官方榜单结果。
-* [在线程序](../../src/steward/ego/perception_python.py) 只能处理提供给沙箱的数据。[三插件](../../src/steward/ego/plus_bench_hooks.py) 在估计、规划和运动边界参与决策。Bridge 与 Lite 每次复用程序前撤销上一次路点和相应回执。即使新程序报错或没有给出路点，也不能继续执行旧结果。
-* Bridge 和 Lite 共用 [运动实现](../../src/steward/ego/lite_port_motion.py)。`policy.json` 的 `sources` 记录该文件的 SHA-256 摘要。
+* [在线程序](../../src/steward/ego/perception_python.py) 只能处理提供给沙箱的数据。[三插件](../../src/steward/ego/plus_bench_hooks.py) 在估计、规划和运动边界参与决策。Bridge 与 Universal 每次复用程序前撤销上一次路点和相应回执。即使新程序报错或没有给出路点，也不能继续执行旧结果。
+* Bridge 和 Universal 共用 [运动实现](../../src/steward/ego/lite_port_motion.py)。`policy.json` 的 `sources` 记录该文件的 SHA-256 摘要。
 
 ## 离线检查
 

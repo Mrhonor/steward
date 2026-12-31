@@ -7,6 +7,7 @@ import random
 import re
 import secrets
 from actors96 import final
+from lite_policy import experiment_engine
 from experiment96 import (
     collect,
     control_votes,
@@ -600,7 +601,7 @@ def discovery(n):
 def protocol_spec(fixed):
     """Build the same immutable settings for preflight, first run and resume."""
     manifest = STATE / "protocol.json"
-    spec = dict(rules=campaign_rules(), baseline=policysha(base), engine=os.getenv("STEWARD_EGO_ENGINE","bridge"))
+    spec = dict(rules=campaign_rules(), baseline=policysha(base), engine=experiment_engine())
     if fixed is not None:
         spec["round_limit"] = fixed
     if "robot" in base:

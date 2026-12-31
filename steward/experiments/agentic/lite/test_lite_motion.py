@@ -256,20 +256,9 @@ class TestLite(unittest.TestCase):
         rec_bad_mode=lm.predict(dict(waypoints=[dict(gripper="open", mode="slam")]))
         self.assertFalse(rec_bad_mode["feasible"])
 
-    def test_optional_plugin_in_universal_lite_only(self):
+    def test_explicit_motion_requires_active_plugin(self):
         lm = setup("robocasa-panda-omron")
-        rt = lm.rt
-        rt.require_plugin = False
-        rt.hooks.active = False
-        # Without custom plugin installed, LiteMotion predict and run succeed
-        rec = lm.predict(dict(waypoints=[dict(gripper="open")]))
-        self.assertTrue(rec["feasible"])
-        self.assertEqual(rec["constraints"], [])
-        job = lm.run(rec["id"])
-        done = lm.wait(job["id"], 10.)
-        self.assertEqual(done["state"], "succeeded")
-        # With require_plugin=True (default for UniversalPlus), inactive plugin still fails
-        rt.require_plugin = True
+        lm.rt.hooks.active = False
         rec_req = lm.predict(dict(waypoints=[dict(gripper="open")]))
         self.assertFalse(rec_req["feasible"])
         self.assertIn("inactive", rec_req["issues"][0].lower())

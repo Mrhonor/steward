@@ -21,14 +21,15 @@ class EgoIdentity:
     prediction: bool = False
     fixed_base: bool = False
     fixed_heading: bool = False
+    universal: bool = False
 
     @classmethod
     def create(cls, robot_id: str, embodiment: str, *, skills: tuple[str, ...] = (),
                arms: tuple[str, ...] = (), head_recording: bool = False, prediction: bool = False,
-               fixed_base: bool = False, fixed_heading: bool = False) -> "EgoIdentity":
+               fixed_base: bool = False, fixed_heading: bool = False, universal: bool = False) -> "EgoIdentity":
         """Assign a fresh identity to an Ego API as it starts."""
         return cls(robot_id, embodiment, uuid4().hex, skills, arms, head_recording, prediction, fixed_base,
-                   fixed_heading)
+                   fixed_heading, universal)
 
     @property
     def path_prefix(self) -> str:
@@ -46,7 +47,8 @@ class EgoIdentity:
         return {"robotId": self.robot_id, "embodiment": self.embodiment, "instance": self.instance,
                 "skills": list(self.skills), "arms": list(self.arms), "headRecording": self.head_recording,
                 "prediction": self.prediction, **({"fixedBase": True} if self.fixed_base else {}),
-                **({"fixedHeading": True} if self.fixed_heading else {})}
+                **({"fixedHeading": True} if self.fixed_heading else {}),
+                **({"engine": "universal"} if self.universal else {})}
 
     @classmethod
     def read(cls, url: str) -> "EgoIdentity":
@@ -70,7 +72,8 @@ class EgoIdentity:
                     and all(isinstance(values, list) and all(isinstance(v, str) and v for v in values)
                             for values in (skills, arms))
                     and isinstance(recording, bool) and isinstance(prediction, bool) and isinstance(fixed, bool) and isinstance(heading, bool)):
-                return cls(robot, body, instance, tuple(skills), tuple(arms), recording, prediction, fixed, heading)
+                return cls(robot, body, instance, tuple(skills), tuple(arms), recording, prediction, fixed, heading,
+                           data.get("engine") == "universal")
         raise HttpError(502, f"Ego API at {url} returned invalid identity or capabilities")
 
 

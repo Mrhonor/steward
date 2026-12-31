@@ -153,6 +153,18 @@ class RuntimeTest(unittest.TestCase):
             copy_reports(out, dst)
             self.assertEqual(sorted(x.name for x in dst.iterdir()), ["cells.jsonl", "shared.jsonl"])
 
+    def test_export_keeps_only_public_frame_names(self):
+        with tempfile.TemporaryDirectory() as t:
+            out, dst = Path(t) / "out", Path(t) / "trial"
+            rel = Path("perception-python/obs_test/inputs/data")
+            (out / rel).mkdir(parents=True)
+            for name in ("f0.npz", "cam_eye_in_hand.npz", "cam_left-camera.npz",
+                         "cam_.npz", "cam_private.txt", "private.npz", "f5.npz"):
+                (out / rel / name).write_bytes(b"frame")
+            copy_reports(out, dst)
+            self.assertEqual({p.name for p in (dst / rel).iterdir()},
+                             {"f0.npz", "cam_eye_in_hand.npz", "cam_left-camera.npz"})
+
     def test_pure_removal_requires_control_line_and_two_visits(self):
         file = "src/steward/ego/example.py"
 
@@ -232,7 +244,7 @@ class RuntimeTest(unittest.TestCase):
                 STEWARD_POINT_SAM_PORT="1",
                 RSI_NATIVE_CORE="1",
                 RSI_RESEARCH="1",
-                STEWARD_EGO_ENGINE="universal_lite",
+                STEWARD_EGO_ENGINE="universal",
                 RSI_LITE_BIDIRECTIONAL="1",
                 SAM_PORT_BASE=str(srv.server_port),
             ):
@@ -273,7 +285,7 @@ class RuntimeTest(unittest.TestCase):
                     self.assertEqual(b.last_clock["remainingSeconds"], 60)
                     with urlopen(f"http://127.0.0.1:{srv.server_port+1}/ego/control", timeout=10) as response:
                         data = json.load(response)
-                    self.assertEqual(data.get("engine"), "universal_lite")
+                    self.assertEqual(data.get("engine"), "universal")
                     self.assertEqual(data.get("offlineProbe"), 42)
                     program = (
                         "import numpy as np\nwith np.load(DATA/'f0.npz') as d:\n"

@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.2-alpha.2/universal-ego/guide.md
+/:
+  en: 74e70853dfea0455
+  zh: d565bb70b9a3e75f
+/universal-ego-motion-requirements:
+  en: 58ea26395f16f7ea
+  zh: 3d639a63c059a80b
+/universal-ego-motion-requirements/change:
+  en: 7fd6c71a3a893c62
+  zh: 43aa304e4440df06
+/universal-ego-motion-requirements/migration:
+  en: 08278af27dc564db
+  zh: 69dbf687b0343191

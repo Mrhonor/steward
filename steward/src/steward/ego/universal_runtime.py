@@ -509,11 +509,11 @@ _ACTIVITY_MAX = 300
 
 
 def universal_ego_enabled() -> bool:
-    """Return True iff ``STEWARD_EGO_ENGINE=universal`` (or legacy ``direct_macro``) is selected."""
-    return os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}
+    """Return the configured default for an ordinary agent-controlled robot."""
+    from steward.assembly_profile import enabled as toy_enabled
 
-
-direct_macro_enabled = universal_ego_enabled
+    default = "stock" if toy_enabled() else "universal"
+    return os.environ.get("STEWARD_EGO_ENGINE", default).strip().lower() == "universal"
 
 
 # ---------------------------------------------------------------------------
@@ -1782,7 +1782,7 @@ def _expand_request_prompts(raw: list[str], vocab: dict[str, str]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# UniversalEgoRuntime
+# NativeEgoRuntime
 # ---------------------------------------------------------------------------
 _WORLD_ICL_ACTIVATIONS = frozenset({"on_demand", "auto", "always", "off"})
 _UNSET = object()
@@ -1793,11 +1793,10 @@ def _guidance_tokens(text: str) -> set[str]:
     return {t for t in _GUIDANCE_TOKEN_RE.findall(str(text or "").lower()) if len(t) >= 2}
 
 
-class UniversalEgoRuntime:
+class NativeEgoRuntime:
     """Clean single-frame SAM 3 + RGB-D perception and direct geometric execution runtime."""
 
     _is_universal = True
-    _is_direct_macro = True
     advertised_skills = _DIRECT_SKILLS
 
     def __init__(
@@ -22040,7 +22039,3 @@ class UniversalEgoRuntime:
 
 def key_is_kept(k: str) -> bool:
     return k != "joint_encoders"
-
-
-# Backward-compatible alias
-DirectMacroRuntime = UniversalEgoRuntime

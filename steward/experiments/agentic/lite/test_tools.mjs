@@ -9,13 +9,15 @@ const job = {id:'lite-job-1',state:'succeeded',log:[],postcondition:{actual:{sta
 const location = {ok:true,found:true,status:'confirmed',camera:'head_camera',target:'red shoe',stamp:12,
     point_xy:[1,1],bbox_xyxy:[1,1,2,2],pixel_count:4,mask:{size_hw:[3,4],counts:[5,2,2,2,1]},
     position_camera_m:[0,0.1,0.8],position_odom_m:null};
-let pointSegmentation=false;
+let pointSegmentation=false, explicitWaypoints=true;
 const server = createServer(async (req,res)=>{
     let data = '';
     for await (const chunk of req) data += chunk;
     const args = data ? JSON.parse(data) : null;
     calls.push([req.method,req.url,args]);
-    const response = req.url==='/ego/control' ? {assemblyProfile:'off',perceptionPython:true,runtimePlugins:true,pointSegmentation}
+    const response = req.url==='/ego/control' ? {
+        engine:process.env.STEWARD_EGO_ENGINE,assemblyProfile:'off',perceptionPython:true,
+        runtimePlugins:true,explicitWaypoints,pointSegmentation}
         : req.url==='/ego/perception/locate' ? location
         : req.url==='/ego/perception/python' ? {ok:true,program_id:'prog-1',sam:args.sam}
         : req.url==='/ego/estimator/plugin' ? args
@@ -33,35 +35,25 @@ try {
         base:'http://127.0.0.1:'+server.address().port,
         config:{timeoutMs:5000,owner:'test-owner'},
     });
-    async function tools(engine,client=ego){
+    async function tools(engine,client=Object.create(ego)){
         process.env.STEWARD_EGO_ENGINE=engine;
         const ts=new Map();
         await apply({ego:client,attachments:{},tools:{register(t){assert(!ts.has(t.name));ts.set(t.name,t);}}});
         return ts;
     }
-    delete process.env.STEWARD_LITE_LEGACY_SKILLS;
-    const slim=await tools('universal_lite');
-    assert.deepEqual([...slim.keys()].sort(), [
-        'ego_state','ego_run_python','ego_predict','skill_run','skill_status','body_stop','report_problem',
-        'ego_estimator_inspect','ego_plugin_status','ego_plugin_test','ego_plugin_install','ego_plugin_update',
-        'ego_plugin_rollback','ego_plugin_remove','ego_move_tcp_delta','ego_gripper','ego_base_delta',
-    ].sort());
-    const plan=slim.get('ego_predict');
-    assert.deepEqual(Object.keys(plan.parameters.properties).sort(), ['program_id','skill','waypoints']);
-    assert.deepEqual(plan.parameters.properties.skill.enum,['move_arms']);
-    await assert.rejects(plan.execute({skill:'pick',target:'e:2'},{signal}));
-    assert.deepEqual(calls,[['GET','/ego/control',null]]);
-    assert.equal((await plan.execute({skill:'move_arms',program_id:'py1'},{signal})).receipt,'lite-receipt-1');
-    assert.doesNotMatch(slim.get('ego_run_python').description,/predict a native skill/);
-    process.env.STEWARD_LITE_LEGACY_SKILLS='1';
-    const u=await tools('universal'),s=await tools('stock'),l=await tools('universal_lite');
-    assert.deepEqual([...u.keys()],[...s.keys()]);
-    assert.equal(l.size,32);
-    for(const k of u.keys())assert(l.has(k),k);
-    for(const standard of [u,s]) {
+    const s=await tools('stock');
+    explicitWaypoints=false;
+    const native=await tools('universal');
+    assert(native.has('ego_run_python') && native.has('ego_plugin_install'));
+    for (const standard of [s,native]) {
         assert(!standard.get('ego_predict').parameters.properties.skill.enum.includes('move_arms'));
         assert(!standard.has('ego_gripper'));
     }
+    explicitWaypoints=true;
+    const l=await tools('universal');
+    assert.equal(l.size,32);
+    for (const k of native.keys()) assert(l.has(k),k);
+    assert(l.get('ego_predict').parameters.properties.skill.enum.includes('move_arms'));
     const invoke=(name,args)=>l.get(name).execute(args,{signal});
     assert.deepEqual(await invoke('ego_state',{}),summary);
     assert.equal((await invoke('ego_run_python',{source:'result={}',sam:true})).sam,true);
@@ -120,7 +112,7 @@ try {
     await assert.rejects(invoke('ego_gripper',{action:'bad'}));
     await assert.rejects(invoke('ego_base_delta',{dx:0.01,dy:0}));
     assert.equal(calls.length,n);
-    for (const engine of ['bridge','universal_plus','universal_lite']) {
+    for (const engine of ['bridge','universal']) {
         const profiles=[];
         for (pointSegmentation of [false,true]) {
             const client=Object.assign(Object.create(EgoRuntimeClient.prototype),{
@@ -140,7 +132,7 @@ try {
         }
         assert.deepEqual(profiles[1],[...profiles[0],'ego_locate'],engine);
     }
-    console.log('PASS: stock, universal, lite',s.size,u.size,slim.size,l.size);
+    console.log('PASS: stock, universal native, universal with waypoints',s.size,native.size,l.size);
 } finally {
     await new Promise(resolve=>server.close(resolve));
 }

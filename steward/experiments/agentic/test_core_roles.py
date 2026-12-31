@@ -60,7 +60,7 @@ def proposal(source, operation="narrow", **overlay):
 
 class TestCoreRoles(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal_lite", RSI_NATIVE_CORE="1"))
+        self.enterContext(patch.dict(os.environ, STEWARD_EGO_ENGINE="universal", RSI_NATIVE_CORE="1"))
         self.enterContext(patch.object(roles, "base", BASE))
 
     def evolve(self, reply, parent=BASE, previous=None):
@@ -71,7 +71,7 @@ class TestCoreRoles(unittest.TestCase):
 
     def test_opt_in_requires_both_switches(self):
         self.assertTrue(actors.core_enabled())
-        for engine, mode in [("bridge", "1"), ("universal_lite", "0"), ("", "1")]:
+        for engine, mode in [("bridge", "1"), ("universal", "0"), ("", "1")]:
             with patch.dict(os.environ, STEWARD_EGO_ENGINE=engine, RSI_NATIVE_CORE=mode):
                 self.assertFalse(actors.core_enabled())
                 actors.validate_lite(EMPTY)

@@ -71,9 +71,9 @@ class _Binding:
         if req.get("action") in ("inspect", "status"):
             out = self._manage(req)
             if "api" in out:
-                help_text = _HELP if getattr(self.rt, "legacy_skills", True) else (
-                    "skill is move_arms, move_tcp_delta, gripper or base_delta. "
-                    "During testing skill is preview. Inspect params['waypoints'] and params['commands']. "
+                help_text = _HELP + (
+                    " For explicit waypoints inspect params['waypoints'] and params['commands']."
+                    if self.rt.lite is not None else ""
                 )
                 out["api"] = out["api"].replace(
                     "skill='move_arms', params (including waypoints, commands, tracks), execution.",
@@ -89,12 +89,10 @@ class _Binding:
             raise ValueError("A native motion is in progress, wait before replanning")
         if not self.ready():
             raise ValueError("First run a successful sam=true Python cell")
-        if getattr(self.rt, "require_plugin", True) and not self.hooks.active:
+        if not self.hooks.active:
             raise ValueError("First run a successful sam=true Python cell and install all three callbacks")
 
     def _check_plan(self, skill, params, plan):
-        if not self.hooks.active and not getattr(self.rt, "require_plugin", True):
-            return
         self.local.skill = skill
         try:
             out = self.hooks.event("on_plan", dict(params, plan=plan))
@@ -227,12 +225,8 @@ class _Binding:
             elapsed_physics_steps=max(0, int(rt._episode_step_count) - ctx.initial))
         try:
             if not self.hooks.active:
-                if not getattr(rt, "require_plugin", True):
-                    verdict = {"action": "continue"}
-                else:
-                    raise RuntimeError("plugin inactive")
-            else:
-                verdict = self.hooks.event("on_motion", ctx.params, execution)
+                raise RuntimeError("plugin inactive")
+            verdict = self.hooks.event("on_motion", ctx.params, execution)
         except Exception as exc:
             verdict = {"action": "request_agent", "reason": str(exc)[:800]}
         if verdict.get("action", "continue") != "continue":

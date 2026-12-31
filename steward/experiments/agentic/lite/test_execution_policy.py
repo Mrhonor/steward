@@ -188,7 +188,7 @@ class TestExecutionPolicy(unittest.TestCase):
 
     def test_boolean_programs_only(self):
         source = Path(execution.policy.__file__).read_text(encoding="utf8")
-        prefix = source.rsplit("return False", 1)[0]
+        prefix = source.rsplit("return ", 1)[0]
         validate_execution_policy(source)
         validate_execution_policy(prefix + "return distance_mm > 30 or angle_deg > 15")
         for expr in ("1", "'done'", "object()", "base.__class__", "job.update()",
@@ -199,7 +199,7 @@ class TestExecutionPolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_execution_policy(source + "\n" + extra)
         with self.assertRaises(ValueError):
-            validate_execution_policy(source.replace("return True", "return True if final else 1"))
+            validate_execution_policy(prefix + "return True if base else 1")
         with self.assertRaises(ValueError):
             validate_execution_policy("# coding: latin-1\n" + source)
 

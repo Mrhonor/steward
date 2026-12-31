@@ -107,8 +107,10 @@ def _bind(runtime):
     if not revision.is_absolute():
         raise ValueError("Require a pinned absolute revision")
     control = runtime.control()
-    if control.get("engine") != "universal_lite" or runtime.legacy_skills:
-        raise RuntimeError("Expected slim Universal Lite")
+    if control.get("engine") != "universal" or not all(
+        control.get(key) is True for key in ("explicitWaypoints", "runtimePlugins", "perceptionPython")
+    ):
+        raise RuntimeError("Expected Universal with explicit waypoints, plugins and online Python")
     if bool(control.get("pointSegmentation")) != bool(os.getenv("STEWARD_POINT_SAM_PORT")):
         raise RuntimeError("Point service configuration mismatch")
     run, manage = runtime.cells.run, runtime.hooks.manage
@@ -144,16 +146,16 @@ segment = "POST /api/segment"
 
 
 def _runtime(robot, sam):
-    # Same direct Universal Lite branch as steward.cli._start_ego, without the
+    # Same direct Universal branch as steward.cli._start_ego, without the
     # CLI's scene authoring, world and benchmark imports.
-    from steward.ego.universal_lite import UniversalLiteRuntime
+    from steward.ego.universal import UniversalEgoRuntime
     from steward.ego.universal_runtime import DirectRobotLink
 
     body = os.environ["RESEARCH_BODY"]
     link = DirectRobotLink(f"http://127.0.0.1:{robot}")
     identity = link.require_body(body)
     return (
-        UniversalLiteRuntime(link, body=body, identity=identity, out_dir=OUT, segmenter=_segmenter(sam)),
+        UniversalEgoRuntime(link, body=body, identity=identity, out_dir=OUT, segmenter=_segmenter(sam)),
         identity,
     )
 
@@ -225,9 +227,7 @@ def main(trace):
         _publish(state)
         if (INPUT / "stop").exists():
             return 0
-        if os.getenv("STEWARD_LITE_LEGACY_SKILLS") == "1":
-            raise ValueError("Legacy skills are disabled")
-        os.environ["STEWARD_EGO_ENGINE"] = "universal_lite"
+        os.environ["STEWARD_EGO_ENGINE"] = "universal"
         os.environ["STEWARD_SOURCE"] = str(WORK)
         os.environ.pop("STEWARD_SAM_LOCAL_URL", None)
         _serve(trace, state)

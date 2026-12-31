@@ -47,23 +47,17 @@ def _find_steward_src() -> Path | None:
     env_override = os.environ.get("STEWARD_SRC", "").strip()
     if env_override:
         p = Path(env_override)
-        if (p / "steward" / "ego" / "lite_port_motion.py").is_file():
+        if (p / "steward" / "ego" / "universal.py").is_file():
             return p
-    # Sibling checkout relative to workspace parent without hardcoding any user path
-    try:
-        cand = Path(__file__).resolve().parents[3] / "steward_rsi" / "robocasa_pr_1222" / "repo" / "steward" / "src"
-        if (cand / "steward" / "ego" / "lite_port_motion.py").is_file():
-            return cand
-    except IndexError:
-        pass
-    return None
+    checkout = Path(__file__).resolve().parents[2] / "steward" / "src"
+    return checkout if (checkout / "steward" / "ego" / "universal.py").is_file() else None
 
 
 def _require_steward_src(tc: unittest.TestCase) -> Path:
     steward_src = _find_steward_src()
     require = os.environ.get("REAL2SIM_REQUIRE_STEWARD_INTEROP", "").strip().lower() in ("1", "true", "yes")
     if steward_src is None:
-        msg = "Steward Universal Lite checkout not found (set STEWARD_SRC; set REAL2SIM_REQUIRE_STEWARD_INTEROP=1 to enforce)"
+        msg = "Steward Universal checkout not found (set STEWARD_SRC; set REAL2SIM_REQUIRE_STEWARD_INTEROP=1 to enforce)"
         if require:
             tc.fail(msg)
         tc.skipTest(msg)
@@ -896,24 +890,32 @@ class TestUniversalLiteBridge(unittest.TestCase):
                 self.assertGreater(z["ctrl"].shape[0], 0)
                 self.assertEqual(z["ctrl"].shape[1], backend.m.nu)
 
-    def test_steward_universal_lite_runtime_end_to_end(self) -> None:
-        """Verify unmodified Steward UniversalLiteRuntime drives Real2SimLitePortServer across all 3 groups."""
+    def test_steward_universal_runtime_end_to_end(self) -> None:
+        """Verify Steward UniversalEgoRuntime drives Real2SimLitePortServer across all 3 groups."""
         steward_src = _require_steward_src(self)
         if str(steward_src) not in sys.path:
             sys.path.insert(0, str(steward_src))
 
         prev_env = {
             k: os.environ.get(k)
-            for k in ("STEWARD_SOURCE", "STEWARD_EGO_ENGINE", "STEWARD_ASSEMBLY_PROFILE", "STEWARD_RUNTIME_PLUGINS")
+            for k in ("STEWARD_SOURCE", "STEWARD_EGO_ENGINE", "STEWARD_ASSEMBLY_PROFILE")
         }
-        os.environ["STEWARD_EGO_ENGINE"] = "universal_lite"
+        os.environ["STEWARD_EGO_ENGINE"] = "universal"
         os.environ["STEWARD_ASSEMBLY_PROFILE"] = "off"
-        os.environ["STEWARD_RUNTIME_PLUGINS"] = "1"
 
         import steward.assets.generated as sgen
         import steward.embodiments as semb
-        from steward.ego.universal_lite import UniversalLiteRuntime
+        from steward.ego.universal import UniversalEgoRuntime
         from steward.ego.universal_runtime import DirectRobotLink
+
+        class Observer:
+            hooks = ["on_estimate", "on_plan", "on_motion"]
+
+            def call(self, meta, pixels):
+                return {}
+
+            def close(self):
+                pass
 
         prev_gen_dir = sgen.GENERATED_DIR
         added_ids: list[str] = []
@@ -944,11 +946,11 @@ class TestUniversalLiteBridge(unittest.TestCase):
                     }
                     added_ids.append(backend.body_id)
                     with Real2SimLitePortServer(backend, port=0) as srv:
-                        rt = UniversalLiteRuntime(DirectRobotLink(srv.url), body=backend.body_id, out_dir=td / f"ego_{grp}")
+                        rt = UniversalEgoRuntime(DirectRobotLink(srv.url), body=backend.body_id, out_dir=td / f"ego_{grp}")
                         try:
                             rt.cells.sam_cells = 1
                             summ = rt.summary()
-                            self.assertEqual(summ["engine"], "universal_lite")
+                            self.assertEqual(summ["engine"], "universal")
 
                             frame, rob = rt.cells.frame()
                             cam_id = str(frame["camera"])
@@ -970,6 +972,9 @@ class TestUniversalLiteBridge(unittest.TestCase):
                                 p_cur = rob["tcp_left"]["p"]
                                 wp = {"tcp_left": [p_cur[0], p_cur[1], p_cur[2] - 0.02], "gripper_left": "close"}
 
+                            with self.assertRaisesRegex(ValueError, "all three callbacks"):
+                                rt.predict("move_arms", {"waypoints": [wp]})
+                            rt.hooks.worker = Observer()
                             rcpt = rt.predict("move_arms", {"waypoints": [wp]})
                             self.assertTrue(rcpt["feasible"], f"{grp} predict failed: {rcpt}")
                             job = rt.run(rcpt["id"])

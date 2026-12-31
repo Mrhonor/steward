@@ -1,4 +1,4 @@
-"""Guarded explicit motion for Universal Lite. No inferred grasp, drive, or recovery."""
+"""Guarded explicit motion for Universal. No inferred grasp, drive, or recovery."""
 from copy import deepcopy
 import math
 import threading
@@ -121,8 +121,6 @@ class LiteMotion:
 
     def _event(self, skill, phase, params, execution=None):
         if not self.rt.hooks.active:
-            if not getattr(self.rt, "require_plugin", True):
-                return {"action": "continue"}
             raise ValueError("The motion plugin is inactive. Check plugin status.")
         local = self.rt.binding.local
         local.skill = skill

@@ -446,7 +446,7 @@ class ResearchEvidence(unittest.TestCase):
 
         raw = [plan("a", "move_arms"), plan("b", "move_arms", False),
                plan("c", "gripper"), job("c", "gripper", 1), job("a", "move_arms", 0)]
-        report = dict(self.case, engine="universal_lite", tools=4, jobs=2, sent_commands=1, predictions=3)
+        report = dict(self.case, engine="universal", tools=4, jobs=2, sent_commands=1, predictions=3)
         args = dict(skill="move_arms", waypoints=[dict(gripper="close")])
         self.log("actor", *(dict(type="tool_call", callId=str(i), tool=tool, input=args if i<2 else {})
                              for i, tool in enumerate(("ego_predict","ego_predict","ego_gripper","ego_gripper"))))
@@ -474,7 +474,7 @@ class ResearchEvidence(unittest.TestCase):
         submit = dict(type="tool_call", callId="a", tool="ego_predict",
                       input=dict(skill="move_arms", program_id=pid))
         self.log("actor", submit, dict(type="tool_result", callId="a", status="completed", result={}))
-        report = dict(self.case, engine="universal_lite", tools=1, jobs=0)
+        report = dict(self.case, engine="universal", tools=1, jobs=0)
         self.log("native_hooks", dict(event="predict", receipt=record))
         access = ev.verifier_access(self.run, report)
         self.assertTrue(access["grip_channels_checked"])
