@@ -24,7 +24,7 @@ CONTAINER_WATCHDOG = 2700
 
 
 def metrics(output):
-    """Publish only bounded counters and the two SimplerEnv flags from the isolated container."""
+    """Publish only bounded counters and Boolean SimplerEnv evidence from the isolated container."""
     for line in reversed(output.splitlines()):
         if line.startswith(b"STEWARD_METRICS ") and len(line) < 200:
             try:
@@ -33,8 +33,8 @@ def metrics(output):
                 return {}
             if isinstance(values, dict):
                 return {k: v for k, v in values.items()
-                        if (k in {"steps", "limit"} and type(v) is int and 0 <= v < 2**31)
-                        or (k in {"port_snapshot", "end_at_80"} and type(v) is bool)}
+                        if (k in {"steps", "sim_steps", "limit"} and type(v) is int and 0 <= v < 2**31)
+                        or (k in cases.SIMPLER_FLAGS and type(v) is bool)}
     return {}
 
 
@@ -84,11 +84,12 @@ def run_matrix(row, key, archive, results):
             try:
                 code, counts = episode(archive, key, row["id"], group, index)
                 status = classify(code, counts)
-                if group == "simplerenv" and status in {"passed", "agent_done", "horizon_done", "timeout"}:
-                    if cases.valid_simpler_metrics(counts, status == "passed"):
-                        result["success_at_80"] = counts["port_snapshot"] and counts["end_at_80"]
-                    else:
+                if group == "simplerenv":
+                    if (status in {"passed", "agent_done", "horizon_done", "timeout"}
+                            and not cases.valid_simpler_metrics(counts, code)):
                         status = "error"
+                    if status != "passed":
+                        counts = dict(counts, success_at_80=False, success_within_80=False)
                 result.update(counts, status=status)
             except (OSError, ValueError, subprocess.SubprocessError):
                 logging.exception("Episode failed: %s %s", group, index)

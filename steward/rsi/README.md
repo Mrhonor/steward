@@ -242,7 +242,7 @@ Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior
 
 ## Universal evaluation on v2.1
 
-[Universal (#130)](https://github.com/hengliao1972/steward/pull/130) scored **364/1,728 (21.06%)** across validation and test. The [episode CSV](universal-v21.csv) includes every planned case once. The [v2.1 manifest](../src/steward/benchmark-splits.v2.1.json) supplies the tasks. The run used native rendering, SAM3, World-ICL retrieval and DeepSeek Flash with `medium` reasoning for control and `low` for vision. The time limit was 1,800 seconds per episode, or 720 seconds for LIBERO test.
+[Universal (#130)](https://github.com/hengliao1972/steward/pull/130) scored **634/1,728 (36.69%)** across validation and test using the SimplerEnv verdict at shutdown (`SuccessWithSimplerSnapshot`). The [episode CSV](universal-v21.csv) includes every planned case once. The [v2.1 manifest](../src/steward/benchmark-splits.v2.1.json) supplies the tasks. This full evaluation used native rendering, SAM3, World-ICL retrieval and DeepSeek Flash with `medium` reasoning for control and `low` for vision. The time limit was 1,800 seconds per episode, or 720 seconds for LIBERO test.
 
 | Benchmark | Split | Selection | [#104](https://github.com/hengliao1972/steward/pull/104) | Universal |
 |---|---|---|---:|---:|
@@ -256,14 +256,16 @@ Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior
 | RoboCasa | Test | 50 `target` tasks × seeds 200–204 | 13/250 (5.20%) | 22/250 (8.80%) |
 | Built-in Steward | Validation | 6 scenes × seeds 100–104 | — | 1/30 (3.33%) |
 | Built-in Steward | Test | 6 scenes × seeds 200–204 | — | 3/30 (10.00%) |
-| SimplerEnv | Test | Step 80, one run per `key` and `idx` pair | — | 26/540 (4.81%) |
-| SimplerEnv | Test | Last observation of the same runs | — | 296/540 (54.81%) |
+| SimplerEnv | Test | Last observation, one run per `key` and `idx` pair | — | **296/540 (54.81%)** |
+| SimplerEnv | Test | Step 80 in the same runs | — | 26/540 (4.81%) |
 
 **Scope.** The seven rows with published scores total 199/863 (23.06%) for #104 and 303/863 (35.11%) for Universal. A dash marks an unpublished score. All five original collections together give Universal 338/1,188 (28.45%). RoboCasa’s `pretrain` label identifies the task source. All selections exclude the training split. RoboTwin keys index clean-50 demonstration seeds with unseen instructions. These results cannot be compared with official RoboTwin scores. Differences in initial states and model outputs limit direct comparisons with #104.
 
-**SimplerEnv.** At 3 Hz, 228 episodes reached step 80 and 26/228 (11.40%) succeeded there. The other 312 ended early, leaving their step-80 outcomes unknown. The CSV’s `Success` counts only observed step-80 successes on SimplerEnv. This gives 145/458 (31.66%) on validation and 219/1,270 (17.24%) on test. Using `SuccessWithSimplerSnapshot` instead changes only SimplerEnv and gives 634/1,728 (36.69%) overall.
+**SimplerEnv.** The two rows describe the same 540 episodes at 3 Hz. The last observation gives 145/458 (31.66%) on validation and 489/1,270 (38.50%) on test across all benchmarks. The CSV’s `Success` counts only observed step-80 successes for SimplerEnv. Of the 228 runs that reached step 80, 26/228 (11.40%) succeeded there. The other 312 ended early, leaving their step-80 outcomes unknown. This second measure gives 219/1,270 (17.24%) on test and 364/1,728 (21.06%) overall.
 
-**Counting.** `Index` and `Rep` start at zero. `Attempt` starts at one. Only five cases required retries after eight infrastructure failures. SimplerEnv ran once per case. The primary score includes 568 agent exits, 295 horizon limits and 501 timeouts as failures, including one Steward timeout with a satisfied goal. In 1,712/1,728 episodes (99.07%), logs confirm a successful online Python call with SAM, plugin installation and all three live callbacks.
+For its six SimplerEnv cases, the [36-case CI check](../ci/README.md) stops on the first official success from step 1 through 80. Neither historical column captures every intermediate step, so the CSV cannot reconstruct the CI result.
+
+**Counting.** `Index` and `Rep` start at zero. `Attempt` starts at one. Only five cases required retries after eight infrastructure failures. Of the 568 rows with `State=agent_done`, 270 had a successful SimplerEnv snapshot. The remaining 298 agent exits, 295 horizon limits and 501 timeouts count as failures, including one Steward timeout with a satisfied goal. In 1,712/1,728 episodes (99.07%), logs confirm a successful online Python call with SAM, plugin installation and all three live callbacks.
 
 ## Steward performance baseline V0
 

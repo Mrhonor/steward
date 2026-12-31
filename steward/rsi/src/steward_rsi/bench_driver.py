@@ -223,6 +223,10 @@ class DriverConfig:
     def __post_init__(self) -> None:
         if self._google_80 and (type(self.seed) is not int or not 0 <= self.seed < _GOOGLE_EPISODES.get(self.task, 0)):
             raise ValueError("Expected a SimplerEnv Google Robot key and a valid zero-based idx")
+        if self._google_80:
+            mode = self.port_env.get("SX_STOP_ON_SUCCESS", "0")
+            if mode not in ("0", "1") or (mode == "1" and not self.stop_on_success):
+                raise ValueError("Invalid SimplerEnv stop-on-success configuration")
         if not all(math.isfinite(t) and t > 0 for t in (self.wall_s, self.startup_timeout_s)):
             raise ValueError("wall and startup timeouts must be finite and positive")
         offset = 2 if self.bench == "steward_bot" and not self.port_cmd_template else 1
@@ -235,7 +239,7 @@ class DriverConfig:
 
     @property
     def _google_80(self) -> bool:
-        """Only an explicit Google Robot body opts into fixed-step SimplerEnv scoring."""
+        """Only an explicit Google Robot body uses the validated 80-step SimplerEnv grid."""
         return (self.bench == "simplerenv" and self.body_override == "simplerenv-google-robot"
                 and self.baseline_params is None)
 
@@ -433,12 +437,33 @@ def _read_eval_json(out_dir: Path) -> dict[str, Any]:
 
 def _google_report(cfg: DriverConfig, report: dict[str, Any],
                    phase: Literal["initial", "running", "final"]) -> dict[str, Any]:
-    """Validate the Google port. SIGTERM also writes a final record before the official endpoint."""
+    """Check the Google Robot episode, including the configured scoring rule and renderer."""
+    env = cfg.port_env
+    selection = (env.get("STEWARD_BENCH_RENDERER"), env.get("STEWARD_RENDER_PIPELINE"),
+                 env.get("STEWARD_RENDER_REQUESTED"))
+    t3 = selection == ("tex_lit", "t3", "t3")
+    if t3:
+        card = env.get("NPU_DEVICE")
+        runtime = report.get("renderer_runtime")
+        if (not isinstance(card, str) or not card.isascii() or not card.isdecimal()
+                or env.get("STEWARD_RENDER_FALLBACK") or env.get("STEWARD_RENDER_FAILURE")
+                or not isinstance(runtime, dict) or runtime.get("ready") is not True
+                or runtime.get("fallback") is not False or runtime.get("device") != "npu:0"
+                or runtime.get("physical_card") != card or runtime.get("mode") != "tex_lit"
+                or runtime.get("camera") != "overhead_camera" or runtime.get("resolution") != [512, 640]
+                or any(type(d) is not int for d in runtime["resolution"])
+                or type(runtime.get("captures")) is not int or runtime["captures"] < 1):
+            raise ValueError(f"Unverified SimplerEnv T3 renderer in {phase} report")
+    elif "t3" in selection or "tex_lit" in selection:
+        raise ValueError("Incomplete SimplerEnv T3 renderer selection")
+    early = env.get("SX_STOP_ON_SUCCESS") == "1"
+    if report.get("stop_on_success", False) is not early:
+        raise ValueError(f"Unexpected SimplerEnv stop_on_success in {phase} report")
     expected = dict(key=cfg.task, idx=cfg.seed, body=cfg.body_override, robot="google_robot_static",
                     env_name=("MoveNearGoogleBakedTexInScene-v0" if cfg.task == "move_near"
                               else "GraspSingleOpenedCokeCanInScene-v0"),
-                    control_hz=3, max_steps=_GOOGLE_STEPS, renderer="native", step_count="all",
-                    official_comparable=True)
+                    control_hz=3, max_steps=_GOOGLE_STEPS, renderer="tex_lit" if t3 else "native",
+                    step_count="all", official_comparable=not (t3 or early))
     for key, value in expected.items():
         if type(report.get(key)) is not type(value) or report[key] != value:
             raise ValueError(f"Unexpected SimplerEnv {key} in {phase} report")
@@ -455,7 +480,8 @@ def _google_report(cfg: DriverConfig, report: dict[str, Any],
     at_limit = steps == _GOOGLE_STEPS
     adapted = dict(report, horizon_steps=_GOOGLE_STEPS, done=at_limit)
     if final:
-        adapted.update(port_snapshot=report["success"], end_at_80=at_limit, success=at_limit and report["success"])
+        passed = report["success"] and (at_limit or (early and steps > 0))
+        adapted.update(port_snapshot=report["success"], end_at_80=at_limit, success=passed)
     return adapted
 
 
@@ -1054,6 +1080,7 @@ def _run_port_episode(cfg: DriverConfig) -> int:
     end_reason = "port_startup_failed"
     error = ""
     dsh_rc: int | None = None
+    endpoint_steps: int | None = None
 
     try:
         p_env = _base_child_env(port_extra_env)
@@ -1209,7 +1236,7 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         deadline = time.monotonic() + cfg.wall_s
         while True:
             ev = _read_eval_json(cfg.out_dir)
-            if cfg._google_80 and ev:
+            if cfg._google_80 and (ev or cfg.port_env.get("STEWARD_RENDER_PIPELINE") == "t3"):
                 try:
                     ev = _google_report(cfg, ev, "running")
                 except ValueError as exc:
@@ -1234,6 +1261,8 @@ def _run_port_episode(cfg: DriverConfig) -> int:
             )
             if reason is not None:
                 end_reason = reason
+                if cfg._google_80 and reason in (END_SUCCESS, END_HORIZON):
+                    endpoint_steps = ev["steps"]
                 break
             time.sleep(0.5)
         dsh_rc = dsh_proc.poll()
@@ -1260,7 +1289,8 @@ def _run_port_episode(cfg: DriverConfig) -> int:
         try:
             ev = _google_report(cfg, ev, "final")
             if end_reason in (END_SUCCESS, END_HORIZON) and (
-                    not ev["end_at_80"] or (cfg.stop_on_success and ev["success"] != (end_reason == END_SUCCESS))):
+                    ev["steps"] != endpoint_steps or (end_reason == END_HORIZON and not ev["end_at_80"])
+                    or (cfg.stop_on_success and ev["success"] != (end_reason == END_SUCCESS))):
                 raise ValueError("SimplerEnv verdict changed during shutdown")
         except ValueError as exc:
             if end_reason not in INFRA_END_REASONS:
@@ -1294,6 +1324,9 @@ def _run_port_episode(cfg: DriverConfig) -> int:
     _write_json_atomic(cfg.out_dir / "driver.json", driver_record)
     marked = dict(ev) if ev else {"benchmark": cfg.bench, "task": cfg.task, "seed": cfg.seed}
     marked["endReason"] = end_reason
+    if cfg._google_80:
+        passed = end_reason == END_SUCCESS and ev.get("success") is True and not infra
+        marked.update(success_within_80=passed, success_at_80=passed and ev.get("end_at_80") is True)
     if "STEWARD_RENDER_REQUESTED" in cfg.port_env:
         marked["renderer_requested"] = cfg.port_env["STEWARD_RENDER_REQUESTED"]
     if "STEWARD_RENDER_PIPELINE" in cfg.port_env:

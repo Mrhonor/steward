@@ -29,11 +29,17 @@
 
 在服务器的私密终端执行 `sudo python3 /opt/steward-ci/configure_status.py --deepseek`，输入专用 DeepSeek API 密钥。命令会重启扩展服务。缺少密钥时扩展检查会报错，配置完成后更新或重新打开 PR。来自复刻仓库的 PR 也会产生 API 费用。[转发服务](relay.py)原样转发项目配置的 DeepSeek Flash 输出和推理词元预算。每局同时只处理一个模型请求，流式响应沿用提供方的 300 秒空闲超时。CI 不额外限制词元预算、请求间隔、流总时长或单局请求次数。SAM 沿用项目的超时、并发和批量配置。
 
-本仓库的[串行执行脚本](episode.sh)为每个样例启动独立容器，使用 CPU 原生渲染。密钥只保留在主机上，容器使用占位密钥。分割请求转发至本机 SAM 服务。[CI 适配器](driver.py)将 v2.1 参数交给[评测执行器](../rsi/src/steward_rsi/bench_driver.py)。外部模拟器和 Ego 各有最多 240 秒启动时间，智能体执行时限为 1,800 秒。内置场景的 1,800 秒包含启动。容器另设 45 分钟保护时限，超时按基础设施故障处理。
+**托管评测。** 正式受信部署默认对六个基准全部使用 NPU 渲染。RoboTwin 和 Steward 内置场景用 T4，LIBERO、RoboCasa 和 MetaWorld 用 T5。SimplerEnv 的 Google Robot 用 T3（`tex_lit`），与官方原生渲染器不同。这些成绩用于 CI 回归检查。
+
+**独立评测。** 本仓库的[串行执行脚本](episode.sh)为每个样例启动独立容器，使用 CPU 原生渲染。密钥只保留在主机上，容器使用占位密钥。分割请求转发至本机 SAM 服务。[CI 适配器](driver.py)将 v2.1 参数交给[评测执行器](../rsi/src/steward_rsi/bench_driver.py)。外部模拟器和 Ego 各有最多 240 秒启动时间，智能体执行时限为 1,800 秒。内置场景的 1,800 秒包含启动。容器另设 45 分钟保护时限，超时按基础设施故障处理。
+
+[Python 执行代理](../experiments/agentic/research_cells.py)接收的 RGB-D 数据单帧上限为 32 MiB，整组观测上限为 160 MiB。大帧传输时，若 `f0.npz` 和主相机的数据相同，只传一次，计算总大小时仍计两份。小帧沿用原有 JSON 格式。
 
 通过 `GET /steward_data/ci/jobs/<id>/extensions` 查看当前任务、两种服务的响应次数、模拟器步数及官方步数上限。只有官方判定成功且两种服务均有响应才通过。模拟器结束或步数耗尽（`horizon_done`）、智能体自行结束（`agent_done`）、智能体用时耗尽（`timeout`）时，尚未成功的样例记为任务未完成。缺少响应、启动失败和进程崩溃单独记为错误。详细日志保存在 `/var/cache/steward-ci/extensions` 下。新投递 ID 会重新执行，重复投递相同 ID 会复用结果。
 
-SimplerEnv 每条用例只执行一次。`port_snapshot` 表示停止时端口判定是否成功，`end_at_80` 表示计数和仿真步数均达到 80。`success_at_80` 表示两者同时为真。通过还要求无超时或运行故障。提前达标的快照单独保留，未跑满时第 80 步结果未知。完整评测见 [Universal 逐局数据](../rsi/universal-v21.csv)。
+CI 为 SimplerEnv 的 Google Robot 显式设置 `SX_STOP_ON_SUCCESS=1`，每个样例只执行一次。在第 1 至 80 步内，官方环境首次判定成功即结束本局。`success_within_80` 记录按此规则及上述服务响应要求判定的通过结果。超时、崩溃或执行零步均无法通过。
+
+`port_snapshot` 记录停止时的环境判定。终局记录中的动作和仿真步数必须一致。`end_at_80` 表示两者均达到 80，`success_at_80` 则要求在第 80 步通过 CI。提前成功的样例可以通过 CI，第 80 步的结果仍未知。[Universal 历史全量评测](../rsi/README.zh.md)分别报告停止时和第 80 步的结果。
 
 ## 运行与恢复
 
@@ -51,4 +57,4 @@ SimplerEnv 每条用例只执行一次。`port_snapshot` 表示停止时端口�
 
 依赖变更经审查后，在执行服务空闲时进入可信 CI 目录运行 `bash build.sh /path/to/reviewed/steward`。Linux ARM64 主机需要 Docker、Python 3.11 slim 镜像、curl、tar 和 xz。构建过程校验 Node 24 和锁定的安装包，准备 USD 动态库链接并生成 SAM 输入。禁止直接用未经审查的 PR 重建镜像。在已审核源码的 `steward/ci` 目录运行 `/opt/steward-ci/venv/bin/python -B -m unittest -v test_api test_report test_sam test_optional test_prepare test_relay` 可用临时数据库测试接入和回写逻辑，期间不会写入 GitHub。
 
-构建必需检查的镜像后，在启动 `steward-ci-extensions.service` 前运行 `bash build-extensions.sh /path/to/reviewed/steward`。它使用 `/mnt/sfs_steward/steward-benchmarks` 下受信任的 ARM64 运行库和锁定的数据压缩包。重建时保持扩展执行服务空闲。SimplerEnv 的 SAPIEN 2 单独使用 NumPy 1.26.4。更换运行库后应走完 80 步，核对终局记录，首帧渲染无法覆盖逆运动学运算。每个任务用离线依赖编译提交的 Harness。锁定依赖有变更时，需经审查后重建。
+构建必需检查的镜像后，在启动 `steward-ci-extensions.service` 前运行 `bash build-extensions.sh /path/to/reviewed/steward`。它使用 `/mnt/sfs_steward/steward-benchmarks` 下受信任的 ARM64 运行库和锁定的数据压缩包。重建时保持扩展执行服务空闲。SimplerEnv 的 SAPIEN 2 单独使用 NumPy 1.26.4。更换运行库后，单独做一次 80 步兼容性检查并核对终局记录，首帧渲染无法覆盖逆运动学运算。每个任务用离线依赖编译提交的 Harness。锁定依赖有变更时，需经审查后重建。

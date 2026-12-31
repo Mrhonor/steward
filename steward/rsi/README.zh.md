@@ -248,7 +248,7 @@ curl -s localhost:7400/wca/scene > "$EP/world_state.json"
 
 ## Universal 在 v2.1 上的评测
 
-[Universal（#130）](https://github.com/hengliao1972/steward/pull/130) 在验证集和测试集合计成功 **364/1,728（21.06%）**。[逐局 CSV](universal-v21.csv) 收录全部计划项，每项只计一次。任务取自 [v2.1 清单](../src/steward/benchmark-splits.v2.1.json)。评测使用原生渲染、SAM3、World-ICL 经验检索和 DeepSeek Flash，控制推理强度为 `medium`，视觉推理强度为 `low`。单局时限为 1,800 秒，LIBERO 测试集为 720 秒。
+[Universal（#130）](https://github.com/hengliao1972/steward/pull/130) 按 SimplerEnv 停止时的环境判定（`SuccessWithSimplerSnapshot`）统计，验证集和测试集合计成功 **634/1,728（36.69%）**。[逐局 CSV](universal-v21.csv) 收录全部计划项，每项只计一次。任务取自 [v2.1 清单](../src/steward/benchmark-splits.v2.1.json)。这次全量评测使用原生渲染、SAM3、World-ICL 经验检索和 DeepSeek Flash，控制推理强度为 `medium`，视觉推理强度为 `low`。单局时限为 1,800 秒，LIBERO 测试集为 720 秒。
 
 | 评测基准 | 划分 | 取样方式 | [#104](https://github.com/hengliao1972/steward/pull/104) | Universal |
 |---|---|---|---:|---:|
@@ -262,14 +262,16 @@ curl -s localhost:7400/wca/scene > "$EP/world_state.json"
 | RoboCasa | 测试 | 50 项 `target` 任务 × 种子 200–204 | 13/250（5.20%） | 22/250（8.80%） |
 | Steward 内置 | 验证 | 6 个场景 × 种子 100–104 | — | 1/30（3.33%） |
 | Steward 内置 | 测试 | 6 个场景 × 种子 200–204 | — | 3/30（10.00%） |
-| SimplerEnv | 测试 | 每组 `key` 和 `idx` 运行一次，取第 80 步结果 | — | 26/540（4.81%） |
-| SimplerEnv | 测试 | 同一批样例结束时的最后一次观测 | — | 296/540（54.81%） |
+| SimplerEnv | 测试 | 每组 `key` 和 `idx` 运行一次，取停止时的最后一次观测 | — | **296/540（54.81%）** |
+| SimplerEnv | 测试 | 同一批样例的第 80 步结果 | — | 26/540（4.81%） |
 
 **统计范围。** 有历史成绩的七行按局合计，#104 为 199/863（23.06%），Universal 为 303/863（35.11%）。横线表示未公布成绩。原五个集合全部计入后，Universal 为 338/1,188（28.45%）。RoboCasa 的 `pretrain` 表示任务来源，所有集合均只取验证集和测试集。RoboTwin 的 key 指向 clean-50 演示种子表中的位置，指令采用未见过的表述，成绩不能与 RoboTwin 官方分数比较。与 #104 对照时还需考虑初态和模型输出的差异。
 
-**SimplerEnv。** 控制频率为 3 Hz，228 局跑到第 80 步，其中 26/228（11.40%）达标。另有 312 局提前结束，第 80 步结果未知。CSV 的 `Success` 在 SimplerEnv 上只计入实测第 80 步达标的局数。按此口径，验证集为 145/458（31.66%），测试集为 219/1,270（17.24%）。改用 `SuccessWithSimplerSnapshot` 只替换 SimplerEnv 的判定，全量为 634/1,728（36.69%）。
+**SimplerEnv。** 两行来自同一批 540 局，控制频率为 3 Hz。采用停止时的判定，全体基准的验证集为 145/458（31.66%），测试集为 489/1,270（38.50%）。CSV 的 `Success` 在 SimplerEnv 上只计入实测第 80 步达标的局数。228 局跑到第 80 步，其中 26/228（11.40%）达标。另有 312 局提前结束，第 80 步结果未知。按这一口径，测试集为 219/1,270（17.24%），全量为 364/1,728（21.06%）。
 
-**计数规则。** `Index` 和 `Rep` 从 0 开始，`Attempt` 从 1 开始。仅 5 个计划项因 8 次基础设施故障重试，SimplerEnv 每项只跑一次。主口径保留 568 局主动结束、295 局达到步数或仿真上限和 501 局超时，均计为失败，其中 1 局 Steward 在超时停止时已满足目标。1,712/1,728 局（99.07%）的日志同时记录了成功调用 SAM 的在线 Python 程序、插件安装和三种实际回调。
+[36 局 CI 检查](../ci/README.zh.md)中的六个 SimplerEnv 样例在第 1 至 80 步内首次获得官方成功判定即停止。历史两列均未逐步记录中间结果，无法据此还原 CI 口径的成绩。
+
+**计数规则。** `Index` 和 `Rep` 从 0 开始，`Attempt` 从 1 开始。仅 5 个计划项因 8 次基础设施故障重试。568 条 `State=agent_done` 记录中，270 局 SimplerEnv 在停止时已达标。其余 298 局主动结束、295 局达到步数或仿真上限和 501 局超时均计为失败，其中 1 局 Steward 在超时停止时已满足目标。1,712/1,728 局（99.07%）的日志同时记录了成功调用 SAM 的在线 Python 程序、插件安装和三种实际回调。
 
 ## Steward 性能基线 V0
 

@@ -95,13 +95,21 @@ def check_selection(group, index, result):
         raise ValueError(f"Wrong episode or split: {group}/{index}")
 
 
-def valid_simpler_metrics(metrics, success):
-    """The stop snapshot counts only if the port also reached step 80."""
+SIMPLER_FLAGS = ("final", "port_snapshot", "end_at_80", "success_at_80", "success_within_80")
+
+
+def valid_simpler_metrics(metrics, code):
+    """Match the final Google Robot control and simulation counters to the driver's exit code."""
     steps, limit = metrics.get("steps"), metrics.get("limit")
-    snapshot, reached = metrics.get("port_snapshot"), metrics.get("end_at_80")
+    sim_steps, snapshot = metrics.get("sim_steps"), metrics.get("port_snapshot")
+    passed = code == 0
     return (type(steps) is int and type(limit) is int and 0 <= steps <= limit == 80
-            and type(snapshot) is bool and reached is (steps == limit)
-            and (not success or (reached and snapshot)))
+            and type(sim_steps) is int and sim_steps == steps and metrics.get("final") is True
+            and type(snapshot) is bool and metrics.get("end_at_80") is (steps == limit)
+            and code in (0, 10, 11, 12) and (code != 11 or steps == limit)
+            and (code == 12 or passed == (steps > 0 and snapshot))
+            and metrics.get("success_within_80") is passed
+            and metrics.get("success_at_80") is (passed and steps == limit))
 
 
 def verdict(result):

@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import sys
 from tempfile import TemporaryDirectory
@@ -17,6 +16,14 @@ import driver
 import jobs
 import optional
 import report
+
+
+def google_result(steps, *, reason="success", snapshot=True):
+    passed = reason == "success"
+    return dict(steps=steps, sim_steps=steps, horizon_steps=80, max_steps=80, final=True,
+                stop_on_success=True, official_comparable=False,
+                endReason=reason, success=passed, port_snapshot=snapshot, end_at_80=steps == 80,
+                success_within_80=passed, success_at_80=passed and steps == 80)
 
 
 class ExtensionsTests(unittest.TestCase):
@@ -84,27 +91,52 @@ class ExtensionsTests(unittest.TestCase):
             self.assertEqual(driver.score(cfg, {**result, **change})[0], 1)
         self.assertEqual(driver.score(cfg, dict(result, status="timeout", success=False, endReason="timeout"))[0], 12)
 
-    def test_snapshot_does_not_pass_early_or_spawn_a_second_episode(self):
+    def test_google_success_at_any_control_step_keeps_the_step_80_diagnostic(self):
         cfg = SimpleNamespace(bench="simplerenv")
-        result = dict(success=False, endReason="agent_done", port_snapshot=True, end_at_80=False,
-                      steps=12, horizon_steps=80)
-        code, metrics = driver.score(cfg, result)
-        self.assertEqual(code, 10)
-        self.assertEqual(optional.metrics(b"STEWARD_METRICS " + json.dumps(metrics).encode()), metrics)
-        self.assertEqual(driver.score(cfg, dict(result, success=True, endReason="success"))[0], 1)
-        full = dict(result, steps=80, end_at_80=True, success=True, endReason="success")
-        self.assertEqual(driver.score(cfg, full)[0], 0)
-        for change in (dict(steps=79), dict(horizon_steps=81), dict(port_snapshot=1), dict(end_at_80=None)):
-            self.assertEqual(driver.score(cfg, {**full, **change})[0], 1)
+        for steps in (1, 12, 79, 80):
+            with self.subTest(steps=steps):
+                code, metrics = driver.score(cfg, google_result(steps))
+                self.assertEqual(code, 0)
+                self.assertTrue(metrics["success_within_80"])
+                self.assertEqual(metrics["success_at_80"], steps == 80)
+                self.assertEqual(optional.metrics(b"STEWARD_METRICS " + json.dumps(metrics).encode()), metrics)
+
+    def test_google_snapshot_never_overrides_a_timeout_or_crash(self):
+        cfg = SimpleNamespace(bench="simplerenv")
+        for reason, code in (("timeout", 12), ("agent_done", 1), ("horizon_done", 1), ("port_crash", 1),
+                             ("ego_crash", 1), ("dsh_crash", 1)):
+            for steps in (12, 80):
+                with self.subTest(reason=reason, steps=steps):
+                    self.assertEqual(driver.score(cfg, google_result(steps, reason=reason))[0], code)
+                    self.assertEqual(driver.score(cfg, dict(google_result(steps), endReason=reason))[0], 1)
+        miss = google_result(80, reason="horizon_done", snapshot=False)
+        self.assertEqual(driver.score(cfg, miss)[0], 11)
+        self.assertEqual(driver.score(cfg, google_result(12, reason="agent_done", snapshot=False))[0], 10)
+        self.assertEqual(driver.score(cfg, google_result(0, reason="agent_done"))[0], 10)
+        self.assertEqual(driver.score(cfg, google_result(79, reason="horizon_done", snapshot=False))[0], 1)
+
+    def test_google_success_requires_a_consistent_final_snapshot(self):
+        cfg = SimpleNamespace(bench="simplerenv")
+        for steps in (0, True, 81):
+            self.assertEqual(driver.score(cfg, google_result(steps))[0], 1)
+        for change in (dict(steps=11), dict(sim_steps=None), dict(sim_steps=12.0), dict(final=False),
+                       dict(horizon_steps=81), dict(max_steps=79), dict(port_snapshot=1), dict(port_snapshot=False),
+                       dict(end_at_80=True), dict(success_at_80=True), dict(success_within_80=None),
+                       dict(stop_on_success=False), dict(official_comparable=True),
+                       dict(success=False), dict(infra_error=True)):
+            with self.subTest(change=change):
+                self.assertEqual(driver.score(cfg, dict(google_result(12), **change))[0], 1)
 
     def test_driver_applies_replica_parameters_to_all_36_catalog_rows(self):
         checkout = Path(__file__).resolve().parents[1]
-        scenarios = self.root / "scenarios"
+        root = self.root.resolve() / "bench {offline}"
+        root.mkdir()
+        scenarios = root / "scenarios"
         scenarios.mkdir()
         shutil.copy(checkout / "config/examples/benchmark-scenes.toml", scenarios)
         source = checkout / "src/steward/benchmark-splits.v2.1.json"
-        (self.root / "config").mkdir()
-        shutil.copy(source, self.root / "config")
+        (root / "config").mkdir()
+        shutil.copy(source, root / "config")
         worlds = json.loads(source.read_bytes())["benchmarks"]["steward"]
         # Only the published World names and seed fields are needed to select scenes offline.
         with (scenarios / "steward.toml").open("w", encoding="utf-8") as catalog:
@@ -115,24 +147,34 @@ class ExtensionsTests(unittest.TestCase):
                           'port=["unused"]\nsmoke=["unused"]\nparams={seed="0"}', file=catalog)
         paths = [str(checkout / "src"), str(checkout / "rsi/src"), *sys.path]
         with patch.object(sys, "path", paths), patch.dict(os.environ, DSH_HOME="fixture"):
+            from steward_rsi.bench_driver import build_port_command
+
             for group, rows in cases.CASES.items():
                 for index, row in rows.items():
-                    cfg = driver.configuration(group, index, checkout, self.root)
+                    cfg = driver.configuration(group, index, checkout, root)
                     self.assertEqual(cfg.ego_engine, "universal")
                     self.assertIsNone(cfg.baseline_params)
+                    self.assertEqual(cfg._google_80, group == "simplerenv")
+                    self.assertEqual(cfg.port_env.get("SX_STOP_ON_SUCCESS"), "1" if group == "simplerenv" else None)
                     if group == "steward":
                         self.assertEqual((cfg.bench, cfg.task, cfg.seed), ("steward_bot", row["task"], 100))
                         self.assertFalse(cfg.port_cmd_template)
                         self.assertEqual(cfg.extra_port_args, ["--controller", "robot-1"])
                         continue
-                    argv = shlex.split(cfg.port_cmd_template)
+                    argv, _, env, body = build_port_command(cfg)
                     for name, value in row["params"].items():
                         self.assertEqual(argv[argv.index("--" + name) + 1], value)
                     if group == "metaworld":
                         self.assertTrue(cfg.port_env["MW_LANG"])
                     if group == "simplerenv":
-                        self.assertEqual(cfg.port_env["SX_STEP_COUNT"], "all")
-                        self.assertNotIn("LD_PRELOAD", cfg.port_env)
+                        self.assertEqual(body, "simplerenv-google-robot")
+                        self.assertEqual(argv, ["env", "-C", str(root), str(root / "envs/simplerenv/bin/python"),
+                                                "-u", str(checkout / "benchmarks/simplerenv/simplerenv_port.py"),
+                                                "--key", row["params"]["key"], "--idx", row["params"]["idx"],
+                                                "--port", str(cfg.port), "--out", str(cfg.out_dir)])
+                        self.assertEqual(env["SX_STOP_ON_SUCCESS"], "1")
+                        self.assertEqual(env["SX_STEP_COUNT"], "all")
+                        self.assertNotIn("LD_PRELOAD", env)
                         self.assertEqual((cfg.task, cfg.seed), (row["params"]["key"], int(row["params"]["idx"])))
 
     def test_kitchen_seed_must_match_the_reviewed_episode(self):
@@ -192,7 +234,7 @@ class ExtensionsTests(unittest.TestCase):
 
     def test_all_cases_run_after_errors_and_report_only_the_latest_sha(self):
         ok = {"deepseek": 1, "sam": 2}
-        full = dict(ok, steps=80, limit=80, end_at_80=True, port_snapshot=True)
+        full = dict(ok, **driver.score(SimpleNamespace(bench="simplerenv"), google_result(80))[1])
         calls = [OSError("fixture"), (124, ok), (0, dict(ok, sam=0)), (10, ok)] + [(0, ok)] * 26 + [(0, full)] * 6
         with patch.object(optional.worker, "download"), patch.object(optional, "episode", side_effect=calls), \
                 self.assertLogs(level="ERROR"):
@@ -217,17 +259,22 @@ class ExtensionsTests(unittest.TestCase):
         self.assertEqual((optional_status["context"], optional_status["state"]), ("Steward extensions", "error"))
         self.assertEqual(optional_status["target_url"], required["target_url"] + "/extensions")
 
-    def test_success_exit_cannot_turn_an_early_simpler_snapshot_into_a_pass(self):
+    def test_host_requires_matching_google_evidence_and_live_responses_before_credit(self):
         ok = dict(deepseek=1, sam=1)
-        early = dict(ok, steps=12, limit=80, port_snapshot=True, end_at_80=False)
-        calls = [(0, ok)] * 30 + [(10, early)] * 5 + [(0, early)]
+        cfg = SimpleNamespace(bench="simplerenv")
+        early = dict(ok, **driver.score(cfg, google_result(12))[1])
+        timeout = dict(ok, **driver.score(cfg, google_result(80, reason="timeout"))[1])
+        calls = [(0, ok)] * 30 + [(0, early), (12, timeout), (0, dict(early, sim_steps=13)),
+                                  (0, dict(early, steps=0, sim_steps=0)), (0, dict(early, sam=0)), (1, early)]
         with patch.object(optional.worker, "download"), patch.object(optional, "episode", side_effect=calls):
             optional.execute(jobs.claim_extension(), "placeholder")
         rows = jobs.extension_result(self.id)["cases"]
         self.assertEqual(len(rows), 36)
-        self.assertEqual(rows[-2]["status"], "agent_done")
-        self.assertFalse(rows[-2]["success_at_80"])
-        self.assertEqual(rows[-1]["status"], "error")
+        self.assertEqual([r["status"] for r in rows[-6:]],
+                         ["passed", "timeout", "error", "error", "missing_live_response", "error"])
+        self.assertEqual([r["success_within_80"] for r in rows[-6:]], [True] + [False] * 5)
+        self.assertTrue(rows[-5]["port_snapshot"] and rows[-5]["end_at_80"])
+        self.assertFalse(any(r["success_at_80"] for r in rows[-6:]))
 
     def test_slow_queue_preserves_each_matrix_and_its_final_publication(self):
         with jobs.transaction() as db:

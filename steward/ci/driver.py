@@ -40,32 +40,35 @@ def configuration(group, index, checkout, root):
     values = dict(params, root=str(root), python=str(root / spec["python"]), body=body)
     env = {k: v.format_map(values) for k, v in spec.get("env", {}).items()}
     env.update(STEWARD_BODY=body, STEWARD_BENCH_RENDERER="native")
+    argv = ["env", "-C", str(root), *(a.format_map(values) for a in spec["port"])]
     if group == "metaworld":
         taxonomy = json.loads((checkout / "src/steward/world/scene_taxonomy.json").read_bytes())
         env["MW_LANG"] = cases.label(taxonomy, case)["description"].strip()
         if not env["MW_LANG"]:
             raise ValueError("Missing MetaWorld instruction")
     elif group == "simplerenv":
+        if body != "simplerenv-google-robot":
+            raise ValueError("Expected the SimplerEnv Google Robot")
+        # Keep the port's stop condition in sync with the submitted episode driver.
+        script = "benchmarks/simplerenv/simplerenv_port.py"
+        argv[argv.index("adapters/" + script)] = str(checkout / script)
         # The CI simulator supplies its own SAPIEN 2 runtime and Vulkan loader.
         for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "PYTHONPATH"):
             env.pop(name, None)
-        env["SX_STEP_COUNT"] = "all"
-    argv = ["env", "-C", str(root), *(a.format_map(values) for a in spec["port"]),
-            "--port", "{port}", "--out", "{out}"]
+        env.update(SX_STEP_COUNT="all", SX_STOP_ON_SUCCESS="1")
     seed_field = {"libero": "init", "robotwin": "key", "robocasa": "seed",
                   "metaworld": "variant", "simplerenv": "idx"}[group]
+    # The episode driver formats only the two trailing arguments. Paths can contain literal braces.
+    command = shlex.join(argv).replace("{", "{{").replace("}", "}}")
     return DriverConfig(
         **common, bench=group, task=params["key"] if group == "simplerenv" else case["task"],
-        seed=int(params[seed_field]), body_override=body, port_env=env, port_cmd_template=shlex.join(argv),
+        seed=int(params[seed_field]), body_override=body, port_env=env,
+        port_cmd_template=command + " --port {port} --out {out}",
     )
 
 
 def score(cfg, result):
-    """Require a usable World goal and retain both observations of one SimplerEnv run."""
-    metrics = {
-        "steps": result.get("steps", result.get("take_action_cnt")),
-        "limit": result.get("horizon_steps", result.get("step_lim")),
-    }
+    """Require a usable World goal and verify the final SimplerEnv verdict against its counters."""
     if cfg.bench == "steward_bot":
         if result.get("task") != cfg.task or result.get("seed") != cfg.seed:
             return 1, {}
@@ -74,11 +77,20 @@ def score(cfg, result):
             if (status not in {"passed", "incomplete", "violated"} or type(total) is not int or total <= 0
                     or result.get("worker_rc") != 0 or result.get("success") != (status == "passed")):
                 return 1, {}
+    code = cases.verdict(result)
     if cfg.bench == "simplerenv":
-        metrics.update(port_snapshot=result.get("port_snapshot"), end_at_80=result.get("end_at_80"))
-        if not cases.valid_simpler_metrics(metrics, result.get("success")):
+        metrics = dict(steps=result.get("steps"), sim_steps=result.get("sim_steps"), limit=result.get("horizon_steps"))
+        metrics.update({key: result.get(key) for key in cases.SIMPLER_FLAGS})
+        if (result.get("stop_on_success") is not True or result.get("official_comparable") is not False
+                or not cases.valid_simpler_metrics(metrics, code)
+                or type(result.get("max_steps")) is not int or result["max_steps"] != metrics["limit"]):
             return 1, {}
-    return cases.verdict(result), metrics
+    else:
+        metrics = {
+            "steps": result.get("steps", result.get("take_action_cnt")),
+            "limit": result.get("horizon_steps", result.get("step_lim")),
+        }
+    return code, metrics
 
 
 def run(group, index):
