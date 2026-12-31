@@ -1,5 +1,7 @@
 # Steward on SimplerEnv
 
+English | [中文](README.zh.md)
+
 `simplerenv_port.py` serves Steward's HTTP robot port on one official SimplerEnv Google Robot visual-matching episode.
 It only translates between Steward and the benchmark.
 
